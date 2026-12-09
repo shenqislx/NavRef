@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.11. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.12. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -425,6 +425,105 @@ B_{P,IF}^{s}=c\left(T_{GD}-\frac{\gamma ISC_1-ISC_5}{\gamma-1}\right).
 $$
 
 Do not assume that a missing ISC is zero or that combining two frequencies removes all hardware bias. LNAV TGD-only L1 C/A is a separately documented baseline approximation; future bias selection must preserve source, time, signal and clock-reference compatibility. Do not combine broadcast and precise OSB/DCB corrections without reconciling their reference conventions. The parser does not apply these equations or establish eligibility of the data. RAWX satellite group-delay corrections are provisionally modeled as unapplied pending receiver-specific validation. See [IS-GPS-705J Section 20.3.3.3.1.2](https://www.gps.gov/sites/default/files/2025-07/IS-GPS-705J.pdf), IS-GPS-200 and RINEX Tables A10/A11.
+
+### Oracle: GPS broadcast orbit, velocity and clock (Phase 1.4)
+
+The input is one complete broadcast record and physical GPST evaluation time $t$. Use the GPS-specific ICD constants $\mu=3.986005\times10^{14}\,\mathrm{m^3/s^2}$, $\omega_e=7.2921151467\times10^{-5}\,\mathrm{rad/s}$ and $F=-4.442807633\times10^{-10}\,\mathrm{s/\sqrt m}$, not the distinct WGS84 constants used for INS. RINEX already supplies full $\dot\Omega$ and $\sqrt{A_0}$: do not add the CNAV wire-format reference rates or axes again. Compute full-week differences $k=t-t_{oe}$ and $\tau=t-t_{oc}$ with integer time subtraction before conversion to seconds. Reject $|k|\ge302400$ or $|\tau|\ge302400$; never turn a stale full-week record into a current one by wrapping. Selection applies narrower age limits.
+
+#### Keplerian motion and analytic rates
+
+For LNAV set $\dot A=0$, $\Delta\dot n_0=0$, $A_0=A$ and $\Delta n_0=\Delta n$. For modern GPS:
+
+$$
+A_0=(\sqrt{A_0})^2,\quad A_k=A_0+\dot A k,\quad
+n_0=\sqrt{\mu/A_0^3},\quad
+M_k=M_0+(n_0+\Delta n_0)k+\tfrac12\Delta\dot n_0 k^2.
+$$
+
+The instantaneous derivative (not interval-average mean motion) is
+
+$$
+\dot M_k=n_0+\Delta n_0+\Delta\dot n_0 k.
+$$
+
+Solve $E-e\sin E=M_k$ on the principal branch. Since the derivative is positive for $0\le e<1$, bracket the solution in $[M-e,M+e]$ after reducing $M$ modulo $2\pi$. Use safeguarded Newton steps and bisection, with finite iteration cap and explicit nonconvergence status. For GPS eccentricities the near-circular solution converges rapidly. Differentiate implicitly:
+
+$$
+D=1-e\cos E,\quad \dot E=\dot M_k/D,\quad
+\nu=\operatorname{atan2}(\sqrt{1-e^2}\sin E,\cos E-e),\quad
+\dot\nu=\sqrt{1-e^2}\dot E/D.
+$$
+
+#### Harmonic corrections and ECEF mapping
+
+Set $\phi=\nu+\omega$, $S=\sin(2\phi)$, $C=\cos(2\phi)$, where $\omega$ is argument of perigee:
+
+$$
+\begin{aligned}
+u&=\phi+C_{us}S+C_{uc}C,\\
+r&=A_kD+C_{rs}S+C_{rc}C,\\
+i&=i_0+\dot i_0 k+C_{is}S+C_{ic}C,\\
+\Omega&=\Omega_0+(\dot\Omega-\omega_e)k-\omega_e T_{oe}.
+\end{aligned}
+$$
+
+Here $T_{oe}$ is canonical seconds of week, not TOP or absolute epoch seconds. The exact time derivative of this position parameterization is
+
+$$
+\begin{aligned}
+\dot u&=\dot\nu[1+2(C_{us}C-C_{uc}S)],\\
+\dot r&=\dot A D+A_k e\sin E\,\dot E+2\dot\nu(C_{rs}C-C_{rc}S),\\
+\dot i&=\dot i_0+2\dot\nu(C_{is}C-C_{ic}S),\\
+\dot\Omega_k&=\dot\Omega-\omega_e.
+\end{aligned}
+$$
+
+Let $x'=r\cos u$, $y'=r\sin u$, $\dot x'=\dot r\cos u-y'\dot u$, $\dot y'=\dot r\sin u+x'\dot u$. Then
+
+$$
+\begin{aligned}
+x&=x'\cos\Omega-y'\cos i\sin\Omega,\\
+y&=x'\sin\Omega+y'\cos i\cos\Omega,\\
+z&=y'\sin i.
+\end{aligned}
+$$
+
+$$
+\begin{aligned}
+\dot x={}&\dot x'\cos\Omega-x'\sin\Omega\dot\Omega_k
+-\dot y'\cos i\sin\Omega+y'\sin i\dot i\sin\Omega
+-y'\cos i\cos\Omega\dot\Omega_k,\\
+\dot y={}&\dot x'\sin\Omega+x'\cos\Omega\dot\Omega_k
++\dot y'\cos i\cos\Omega-y'\sin i\dot i\cos\Omega
+-y'\cos i\sin\Omega\dot\Omega_k,\\
+\dot z={}&\dot y'\sin i+y'\cos i\dot i.
+\end{aligned}
+$$
+
+This derivative uses $A_k$, not $A_0$, in the radial-rate eccentricity term. The position equations are from IS-GPS-200N Tables 20-IV/30-II and IS-GPS-800J Table 3.5-2. The analytic rates are differentiated from the position formula, avoiding the ambiguity of the mean-motion symbol in the published modern velocity tables. The official [RFC-00544 public-review notice](https://www.gps.gov/news/gps-proposed-change-rfc-00544-eccentric-anomaly-rate-fix-and-no-cost-items-public-review) addresses these rate issues; this implementation does not assume that a proposed revision is already normative.
+
+#### Common satellite clock
+
+Use the eccentricity relativistic expression with instantaneous $A_k$ for the modern orbit and constant $A$ for LNAV. Differentiate that same expression, including the $A$-rate contribution:
+
+$$
+\begin{aligned}
+\Delta t_{\mathrm{rel}}&=F e\sqrt{A_k}\sin E,\\
+\Delta\dot t_{\mathrm{rel}}&=Fe\left(
+  \frac{\dot A}{2\sqrt{A_k}}\sin E+\sqrt{A_k}\cos E\,\dot E
+  \right),\\
+\Delta t_s&=a_{f0}+a_{f1}\tau+a_{f2}\tau^2+\Delta t_{\mathrm{rel}},\\
+\Delta\dot t_s&=a_{f1}+2a_{f2}\tau+\Delta\dot t_{\mathrm{rel}}.
+\end{aligned}
+$$
+
+The chosen modern relativity extension follows the eccentricity formula with the propagated semi-major axis; independently compare with another implementation before claiming validated modern clock accuracy. The alternate $-2\mathbf r^T\mathbf v/c^2$ expression is not additionally applied (and is not exactly identical for arbitrary harmonic and secular corrections). The sign is SV minus GPST. Output seconds and seconds/second; observation models multiply by $c$ and subtract the clock from predicted range. Signal code bias is separate (previous subsection). No Sagnac rotation to receiver epoch is applied here: the result is ECEF at the evaluation instant, not ECEF at reception. Do not conflate Earth's rotation in the broadcast node longitude with the additional propagation-time frame rotation in Section 7.1.
+
+#### Validation and selection limits
+
+Use independent circular-orbit closed forms, high-precision numerical evaluation of the equations (60-decimal-digit Python mpmath root solution and numerical differentiation, synthetic parameters in oracle_test.cpp), and central differences of position/clock over local time as regression tests. They test implementation and analytic derivative consistency, not orbit accuracy against external products. Ephemeris selection is signal-specific, with health/IOD, configurable absolute age and reported-transmission checks; see GNSS conventions. Symmetric age caps approximate nominal fit intervals; TOP-based URA prediction, CEI cutover windows, current health history, bias-aware ranking and comparison against real RINEX/precise orbits remain deferred.
+
+References: [IS-GPS-200N](https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf), Tables 20-IV and 30-II, Sections 20.3.3.3.3.1 and 30.3.4; [IS-GPS-800J](https://www.gps.gov/sites/default/files/2025-07/IS-GPS-800J.pdf), Table 3.5-2; [RINEX 4.02](https://files.igs.org/pub/data/format/rinex_4.02.pdf), Tables A9–A11.
 
 ## 8. Smoothing baseline
 

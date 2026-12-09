@@ -1,0 +1,63 @@
+#pragma once
+
+#include "navref/gnss/gps_cnav_ephemeris.hpp"
+#include "navref/gnss/gps_lnav_ephemeris.hpp"
+
+#include <Eigen/Core>
+
+#include <map>
+#include <optional>
+#include <variant>
+#include <vector>
+
+namespace navref::gnss {
+
+inline constexpr double kGpsGravitationalParameterM3ps2 = 3.986005e14;
+inline constexpr double kGpsEarthRotationRadps = 7.2921151467e-5;
+inline constexpr double kGpsRelativitySPerSqrtM = -4.442807633e-10;
+
+using GpsBroadcastEphemeris = std::variant<GpsLnavEphemeris, GpsCnavEphemeris>;
+
+struct SatelliteState {
+    SatelliteId satellite;
+    GnssTime time;
+    Eigen::Vector3d position_ecef_m;
+    Eigen::Vector3d velocity_ecef_mps;
+    double clock_bias_s;
+    double clock_drift_sps;
+    double relativistic_bias_s;
+    double relativistic_drift_sps;
+};
+
+enum class OrbitStatus { Success, InvalidEphemeris, TimeOutsideDomain, NonConvergence };
+
+struct OrbitResult {
+    OrbitStatus status;
+    std::optional<SatelliteState> state;
+};
+
+[[nodiscard]] OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris,
+                                        GnssTime time);
+
+enum class EphemerisAvailability { ReportedTransmission, Offline };
+
+struct EphemerisSelectionPolicy {
+    double lnav_max_age_s{7200.0};
+    double modern_max_age_s{5400.0};
+    double max_clock_age_s{7200.0};
+    EphemerisAvailability availability{EphemerisAvailability::ReportedTransmission};
+};
+
+class Oracle {
+public:
+    Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris> modern);
+
+    [[nodiscard]] std::optional<GpsBroadcastEphemeris> select(
+        SatelliteId satellite, SignalId signal, GnssTime time,
+        GnssTime available_at, const EphemerisSelectionPolicy& policy = {}) const;
+
+private:
+    std::map<SatelliteId, std::vector<GpsBroadcastEphemeris>> records_;
+};
+
+}

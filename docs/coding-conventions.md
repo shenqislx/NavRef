@@ -25,7 +25,7 @@ Keep one canonical name per concept, distinguish similarly named roles, and docu
 | Oracle | Ephemeris provider | Source of predictions |
 | Ithaca | Reference trajectory result | Destination |
 
-ChronosClockMapper is the first adopted component name, for the single-segment affine clock mapping primitive. Atlas is adopted as the namespace navref::atlas for geodetic and local-frame transformations. Other names remain proposals. Keep established algorithm names such as WLS, ESKF, RTS, LAMBDA and UD identifiable. Prefer descriptive directory names and namespaces at first, and use the glossary for component names. Public data names should not require knowing mythology.
+ChronosClockMapper is the first adopted component name, for the single-segment affine clock mapping primitive. Atlas is adopted as the namespace navref::atlas for geodetic and local-frame transformations. Oracle is adopted as navref::gnss::Oracle, the owning broadcast ephemeris selection index; the pure propagate_gps function remains independently callable. Other names remain proposals. Keep established algorithm names such as WLS, ESKF, RTS, LAMBDA and UD identifiable. Prefer descriptive directory names and namespaces at first, and use the glossary for component names. Public data names should not require knowing mythology.
 
 ## 3. C++17 conventions
 
