@@ -125,3 +125,7 @@ Exact YAML keys/defaults, CLI names, output field dictionaries, manifest canonic
 - Future solve/evaluate, decoded inspection, full schema, globally unique run IDs and full source provenance remain deferred. Tests use synthetic small files, not receiver logs.
 
 Phase 1.1 adds reusable UBX framing independently of experiment inspection. The inspect CLI continues to identify files by hash until decoded inspection is integrated. No format or navigation validity is implied by preparation.
+
+## Planned offline product provenance and comparisons
+
+When auxiliary atmosphere or precise products are implemented, extend the strict schema and manifest together. Record input file hashes, product family/analysis center, product epoch coverage, final/rapid classification, time/frame/bias reference, effective interpolation and mapping settings, selected provider, gap/fallback policy, and whether future products/observations were used. Offline products are allowed even if published after recording; causal replay is a distinct experiment mode. Compare broadcast-only, final GIM, dual-frequency forward, and hybrid offline-smoothed paths on common epochs with correction availability/uncertainty, residuals and independent trajectory metrics. Report coverage differences and failure/degradation counts. No new config keys are accepted by the existing schema until their implementation lands.
