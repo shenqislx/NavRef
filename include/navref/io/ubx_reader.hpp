@@ -33,6 +33,12 @@ class UbxReader {
 public:
     explicit UbxReader(std::istream& stream, std::size_t max_payload_bytes = 65535);
 
+    /* Parser state is inseparable from the borrowed stream's read position. */
+    UbxReader(const UbxReader&) = delete;
+    UbxReader& operator=(const UbxReader&) = delete;
+    UbxReader(UbxReader&&) = delete;
+    UbxReader& operator=(UbxReader&&) = delete;
+
     [[nodiscard]] std::optional<UbxFrame> next();
     [[nodiscard]] const UbxReaderStats& stats() const noexcept;
 

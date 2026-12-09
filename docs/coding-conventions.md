@@ -1,6 +1,6 @@
 # Naming Convention and Coding Style
 
-Status: accepted design v0.3. Names in the candidate glossary are not final APIs. Select concrete identifiers as each module is implemented.
+Status: accepted design v0.4. Names in the candidate glossary are not final APIs. Select concrete identifiers as each module is implemented.
 
 ## 1. Naming philosophy
 
@@ -50,6 +50,7 @@ Proposed formatting: clang-format based on LLVM, four-space indentation, 100-col
 ## 4. C++ design
 
 - Prefer value semantics, RAII, standard library containers and const-correctness. Use unique ownership by default; shared ownership only where actually needed. Raw pointers are non-owning when used; prefer references for required inputs.
+- Classes that maintain mutable state coupled to an external resource (owned or borrowed) must explicitly define their copy and move semantics. Disable copy construction, copy assignment, move construction and move assignment with = delete unless the operation is needed and has well-defined semantics that preserve resource and state invariants. If moving is supported, specify the valid moved-from operations and resource lifetime requirements. Use compile-time type-trait assertions to guard intentional restrictions. Ordinary value types may retain appropriate compiler-generated special members.
 - Use strong domain types at critical boundaries (time, satellite/signal identity, frame/units as appropriate); avoid creating a wrapper for every scalar prematurely. Do not encode invalid measurements as zero.
 - Prefer small pure functions, explicit dependencies and composition. Avoid global mutable state, singleton registries, heavy template metaprogramming and virtual hierarchies without a demonstrated need.
 - Use std::optional for legitimate absence; report invalid configuration, corrupt input and numerical failures with explicit context. Use exceptions for unrecoverable setup/I/O errors at controlled boundaries and explicit result/status for expected algorithm-level failure. C++17 has no std::expected; choose a small result type only if needed. Do not swallow failures. CLI maps failures to nonzero exit codes.

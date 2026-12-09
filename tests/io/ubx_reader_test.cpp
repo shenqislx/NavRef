@@ -8,11 +8,17 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace navref::io {
 namespace {
 
 using Bytes = std::vector<std::uint8_t>;
+
+static_assert(!std::is_copy_constructible_v<UbxReader>);
+static_assert(!std::is_copy_assignable_v<UbxReader>);
+static_assert(!std::is_move_constructible_v<UbxReader>);
+static_assert(!std::is_move_assignable_v<UbxReader>);
 
 /**
  * @brief Construct a synthetic UBX frame with independently calculated checksum.
