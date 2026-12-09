@@ -84,7 +84,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_io PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(navref_gnss STATIC src/gnss/oracle.cpp src/gnss/signal_bias_store.cpp)
+add_library(navref_gnss STATIC src/gnss/oracle.cpp src/gnss/signal_bias_store.cpp src/gnss/observation_model.cpp)
 target_link_libraries(navref_gnss PUBLIC navref_core)
 target_compile_features(navref_gnss PUBLIC cxx_std_17)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
@@ -107,6 +107,7 @@ if(BUILD_TESTING)
         tests/io/ubx_rawx_test.cpp
         tests/io/rinex_nav_test.cpp
         tests/gnss/oracle_test.cpp
+        tests/gnss/observation_model_test.cpp
     )
     target_link_libraries(navref_tests PRIVATE navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)

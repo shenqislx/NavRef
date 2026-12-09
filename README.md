@@ -53,7 +53,9 @@ Use the `release` preset for optimized builds. The CLI exposes help, version, va
 
 - Oracle GPS LNAV/CNAV/CNV2 broadcast position, analytic ECEF velocity, common clock and drift, plus a satellite-level LNAV-first selection, optional CNAV orbit fallback and independent L5 signal bias/health metadata.
 
-No observation prediction, clock calibration, INS propagation or navigation solver is implemented yet. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
+- GPS L1 C/A and L5 I/Q geometric light-time solver and undifferenced code/phase/Doppler prediction, explicit atmospheric inputs, per-observable statuses and local Jacobians.
+
+No atmospheric coefficient ingestion/model, receiver-time calibration, INS propagation or navigation solver is implemented yet. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
 
 ## Prepare an experiment
 
