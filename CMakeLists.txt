@@ -84,7 +84,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_io PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(navref_gnss STATIC src/gnss/oracle.cpp)
+add_library(navref_gnss STATIC src/gnss/oracle.cpp src/gnss/signal_bias_store.cpp)
 target_link_libraries(navref_gnss PUBLIC navref_core)
 target_compile_features(navref_gnss PUBLIC cxx_std_17)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")

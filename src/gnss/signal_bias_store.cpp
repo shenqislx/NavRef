@@ -1,0 +1,253 @@
+#include "navref/gnss/signal_bias_store.hpp"
+
+#include <cmath>
+#include <stdexcept>
+#include <tuple>
+#include <type_traits>
+
+namespace navref::gnss {
+namespace {
+
+/**
+ * @brief Check the supported GPS L5 tracking codes.
+ * @param signal Requested signal.
+ * @return True for L5 I or Q.
+ */
+bool is_l5(SignalId signal) {
+    return signal == SignalId::GpsL5I || signal == SignalId::GpsL5Q;
+}
+
+/**
+ * @brief Validate independent metadata age limits and availability policy.
+ * @param policy Bias and health selection configuration.
+ * @throws std::invalid_argument For nonpositive/nonfinite age caps or invalid mode.
+ */
+void validate(const SignalBiasPolicy& policy) {
+    if (!std::isfinite(policy.l5_bias_max_age_s) || policy.l5_bias_max_age_s <= 0.0 ||
+        !std::isfinite(policy.l5_health_max_age_s) || policy.l5_health_max_age_s <= 0.0 ||
+        (policy.availability != EphemerisAvailability::ReportedTransmission &&
+         policy.availability != EphemerisAvailability::Offline)) {
+        throw std::invalid_argument("Invalid GPS signal bias policy");
+    }
+}
+
+/**
+ * @brief Obtain the metadata freshness label under the explicit availability mode.
+ * @param transmission Reported message transmission time, if known.
+ * @param toc Clock reference epoch used only for unknown TTM in offline mode.
+ * @param time Requested evaluation time.
+ * @param cutoff Information availability cutoff.
+ * @param age_limit Maximum absolute label age in seconds.
+ * @param mode Availability policy.
+ * @return Eligible label, or absence if unavailable or stale.
+ */
+std::optional<GnssTime> eligible_time(
+    const std::optional<GnssTime>& transmission, GnssTime toc, GnssTime time,
+    GnssTime cutoff, double age_limit, EphemerisAvailability mode) {
+    if (mode == EphemerisAvailability::ReportedTransmission &&
+        (!transmission || *transmission > cutoff)) {
+        return std::nullopt;
+    }
+    const auto label = transmission.value_or(toc);
+    try {
+        if (std::abs(time.difference_seconds(label)) > age_limit) {
+            return std::nullopt;
+        }
+    } catch (const std::overflow_error&) {
+        return std::nullopt;
+    }
+    return label;
+}
+
+/**
+ * @brief Check the representable modern broadcast group-delay range.
+ * @param value Delay in seconds, possibly absent.
+ * @return True for a finite, available value within the broadcast range.
+ */
+bool valid_delay(const std::optional<double>& value) {
+    constexpr double max_delay = 4095.0 * 0x1p-35 + 1e-18;
+    return value && std::isfinite(*value) && std::abs(*value) <= max_delay;
+}
+
+/**
+ * @brief Interpret a CNAV L5 health report independently of orbit selection.
+ * @param health Three-bit CNAV health word.
+ * @param flags Optional RINEX 4.02 flags.
+ * @return Unhealthy for a known L5 fault/alert; Unknown for malformed metadata.
+ */
+SignalHealth report_health(std::uint8_t health, std::optional<std::uint8_t> flags) {
+    if (health > 7 || (flags && *flags > 7)) {
+        return SignalHealth::Unknown;
+    }
+    if ((health & 1) != 0 || (flags && (*flags & 4) != 0)) {
+        return SignalHealth::Unhealthy;
+    }
+    return SignalHealth::Healthy;
+}
+
+/**
+ * @brief Assign a conservative priority when equally recent health reports disagree.
+ * @param health Health classification.
+ * @return Larger priority for Unhealthy, then Unknown, then Healthy.
+ */
+int health_priority(SignalHealth health) {
+    switch (health) {
+        case SignalHealth::Unhealthy: return 2;
+        case SignalHealth::Unknown: return 1;
+        case SignalHealth::Healthy: return 0;
+    }
+    return 1;
+}
+
+}
+
+/**
+ * @brief Extract only signal-bias and health metadata from modern GPS records.
+ * @param modern Parsed CNAV/CNV2 records; no orbit coefficients are retained here.
+ * @throws std::invalid_argument For invalid satellite identity or message family.
+ */
+SignalBiasStore::SignalBiasStore(const std::vector<GpsCnavEphemeris>& modern) {
+    for (const auto& e : modern) {
+        if (e.satellite.constellation != Constellation::Gps || e.satellite.number < 1 ||
+            e.satellite.number > 32 ||
+            (e.message != GpsCnavMessage::Cnav && e.message != GpsCnavMessage::Cnav2)) {
+            throw std::invalid_argument("Invalid GPS bias metadata identity");
+        }
+        records_[e.satellite].push_back({
+            e.message, e.toc, e.transmission_time, e.sv_health, e.flags,
+            e.code_biases.tgd_s, e.code_biases.isc_l5i5_s, e.code_biases.isc_l5q5_s,
+            e.source_id, e.source_line});
+    }
+}
+
+/**
+ * @brief Check the newest eligible CNAV L5 health report, including unhealthy reports.
+ * @param satellite GPS satellite.
+ * @param time GPST evaluation time.
+ * @param available_at Information cutoff.
+ * @param policy Independent health age limit and availability mode.
+ * @return Healthy, Unhealthy or Unknown; CNV2 is not an L5 health source.
+ * @note This is broadcast metadata, not an integrity or actual page-reception guarantee.
+ */
+SignalHealth SignalBiasStore::l5_health(
+    SatelliteId satellite, GnssTime time, GnssTime available_at,
+    const SignalBiasPolicy& policy) const {
+    validate(policy);
+    const auto found = records_.find(satellite);
+    if (found == records_.end()) {
+        return SignalHealth::Unknown;
+    }
+    std::optional<GnssTime> newest;
+    SignalHealth result = SignalHealth::Unknown;
+    for (const auto& record : found->second) {
+        if (record.message != GpsCnavMessage::Cnav) {
+            continue;
+        }
+        const auto label = eligible_time(record.transmission_time, record.toc, time,
+            available_at, policy.l5_health_max_age_s, policy.availability);
+        if (!label) {
+            continue;
+        }
+        const auto health = report_health(record.sv_health, record.flags);
+        if (!newest || *label > *newest ||
+            (*label == *newest && health_priority(health) > health_priority(result))) {
+            newest = label;
+            result = health;
+        }
+    }
+    return result;
+}
+
+/**
+ * @brief Select the most recent available ISC for the requested L5 code.
+ * @param satellite GPS satellite.
+ * @param signal GPS L5 I or Q; other signals are outside the initial bias scope.
+ * @param time GPST evaluation time.
+ * @param available_at Information cutoff.
+ * @param policy Independent bias age limit and availability mode.
+ * @return Owning ISC metadata with optional modern TGD, or absence.
+ * @note Bias availability is not signal health. Call l5_health separately for all
+ * L5 observables. CNV2 may supply ISC but never L5 health. No I/Q substitution.
+ */
+std::optional<L5BiasRecord> SignalBiasStore::select_l5(
+    SatelliteId satellite, SignalId signal, GnssTime time, GnssTime available_at,
+    const SignalBiasPolicy& policy) const {
+    validate(policy);
+    const auto found = records_.find(satellite);
+    if (!is_l5(signal) || found == records_.end()) {
+        return std::nullopt;
+    }
+    std::optional<L5BiasRecord> result;
+    std::optional<GnssTime> newest;
+    for (const auto& record : found->second) {
+        const auto label = eligible_time(record.transmission_time, record.toc, time,
+            available_at, policy.l5_bias_max_age_s, policy.availability);
+        const auto isc = signal == SignalId::GpsL5I ? record.isc_l5i5_s : record.isc_l5q5_s;
+        if (!label || !valid_delay(isc)) {
+            continue;
+        }
+        if (record.message == GpsCnavMessage::Cnav &&
+            report_health(record.sv_health, record.flags) != SignalHealth::Healthy) {
+            continue;
+        }
+        if (record.message == GpsCnavMessage::Cnav2 && record.flags && *record.flags > 1) {
+            continue;
+        }
+        const auto rank = std::make_tuple(record.message, record.source_id, record.source_line);
+        if (!newest || *label > *newest ||
+            (*label == *newest && rank <
+                std::make_tuple(result->message, result->source_id, result->source_line))) {
+            newest = label;
+            result = L5BiasRecord{satellite, signal, record.message, record.toc,
+                record.transmission_time, *isc,
+                valid_delay(record.tgd_s) ? record.tgd_s : std::nullopt,
+                record.source_id, record.source_line};
+        }
+    }
+    return result;
+}
+
+/**
+ * @brief Compute the satellite code bias relative to the selected common orbit/clock.
+ * @param orbit Selected LNAV or modern record; its TGD is authoritative.
+ * @param signal GPS L1 C/A or L5 I/Q.
+ * @param l5 Independently selected L5 ISC metadata for the same satellite/signal.
+ * @return Predicted pseudorange bias in meters plus provenance, or absence.
+ * @note L1 is explicitly TGD-only. L5 requires ISC; never substitute zero.
+ * The caller must enforce health and time eligibility, and add this term only to code.
+ * Modern-minus-orbit TGD is diagnostic only, not another correction.
+ */
+std::optional<GpsCodeBias> gps_code_bias(
+    const GpsBroadcastEphemeris& orbit, SignalId signal,
+    const std::optional<L5BiasRecord>& l5) {
+    const auto satellite = std::visit([](const auto& e) { return e.satellite; }, orbit);
+    const auto tgd = std::visit([](const auto& e) -> std::optional<double> {
+        using Record = std::decay_t<decltype(e)>;
+        if constexpr (std::is_same_v<Record, GpsLnavEphemeris>) {
+            return e.tgd_s;
+        } else {
+            return e.code_biases.tgd_s;
+        }
+    }, orbit);
+    if (satellite.constellation != Constellation::Gps ||
+        satellite.number < 1 || satellite.number > 32 || !valid_delay(tgd)) {
+        return std::nullopt;
+    }
+    if (signal == SignalId::GpsL1Ca) {
+        return GpsCodeBias{CodeBiasConvention::L1TgdOnly, kSpeedOfLightMps * *tgd,
+                           *tgd, std::nullopt, std::nullopt};
+    }
+    if (!is_l5(signal) || !l5 || !(l5->satellite == satellite) || l5->signal != signal ||
+        !valid_delay(l5->isc_s) ||
+        (l5->message != GpsCnavMessage::Cnav && l5->message != GpsCnavMessage::Cnav2)) {
+        return std::nullopt;
+    }
+    std::optional<double> difference;
+    if (valid_delay(l5->modern_tgd_s)) {
+        difference = *l5->modern_tgd_s - *tgd;
+    }
+    return GpsCodeBias{CodeBiasConvention::L5TgdAndIsc,
+                       kSpeedOfLightMps * (*tgd - l5->isc_s), *tgd, l5, difference};
+}
+
+}

@@ -230,36 +230,24 @@ OrbitResult evaluate(const OrbitParameters& p, GnssTime time) {
 }
 
 /**
- * @brief Check LNAV eligibility for the initial GPS L1 C/A baseline.
+ * @brief Check legacy orbit/clock record eligibility, independent of observation signal.
  * @param e LNAV record.
- * @param signal Requested observation signal.
- * @return True for a healthy, matching-IOD L1 C/A record.
+ * @return True for zero health word and consistent issue of data.
  */
-bool healthy(const GpsLnavEphemeris& e, SignalId signal) {
-    return signal == SignalId::GpsL1Ca && e.sv_health == 0 &&
-           e.iode <= 255 && e.iodc <= 1023 && e.iode == (e.iodc & 0xff);
+bool healthy(const GpsLnavEphemeris& e) {
+    return e.sv_health == 0 && e.iode <= 255 && e.iodc <= 1023 &&
+           e.iode == (e.iodc & 0xff);
 }
 
 /**
- * @brief Check modern signal-specific health and the CNAV alert flag.
- * @param e Modern record.
- * @param signal Requested observation signal.
- * @return True for an eligible CNAV signal with healthy bit and no known alert.
- * @note CNV2 has only L1C health, which cannot certify current catalog signals.
+ * @brief Check conservative eligibility of a CNAV common-orbit fallback.
+ * @param e Modern GPS record.
+ * @return True for CNAV with all three health bits clear and no known alert.
+ * @note CNV2 does not establish health of current catalog signals.
  */
-bool healthy(const GpsCnavEphemeris& e, SignalId signal) {
-    if (e.message != GpsCnavMessage::Cnav || e.sv_health > 7 ||
-        (e.flags && (*e.flags > 7 || (*e.flags & 4) != 0))) {
-        return false;
-    }
-    unsigned mask = 0;
-    switch (signal) {
-        case SignalId::GpsL1Ca: mask = 4; break;
-        case SignalId::GpsL2Cl: case SignalId::GpsL2Cm: mask = 2; break;
-        case SignalId::GpsL5I: case SignalId::GpsL5Q: mask = 1; break;
-        default: return false;
-    }
-    return (e.sv_health & mask) == 0;
+bool healthy(const GpsCnavEphemeris& e) {
+    return e.message == GpsCnavMessage::Cnav && e.sv_health == 0 &&
+           (!e.flags || (*e.flags <= 7 && (*e.flags & 4) == 0));
 }
 
 /**
@@ -354,31 +342,32 @@ Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris>
 }
 
 /**
- * @brief Select the nearest eligible ephemeris for a GPS observation signal.
+ * @brief Select one common GPS orbit/clock record per satellite, preferring LNAV.
  * @param satellite Requested GPS satellite.
- * @param signal Requested GPS catalog signal.
  * @param time GPST evaluation instant.
  * @param available_at Information cutoff for reported message transmission time.
- * @param policy Health-independent age caps and availability mode.
+ * @param policy Age caps, optional CNAV fallback and availability mode.
  * @return Owning copy of the selected record, or absence if none is eligible.
  * @throws std::invalid_argument If the policy is invalid.
  * @note This is not a real-time integrity service. TTM is reported broadcast metadata,
  * not proven reception of all required pages. Offline mode may use future/unknown TTM.
  */
 std::optional<GpsBroadcastEphemeris> Oracle::select(
-    SatelliteId satellite, SignalId signal, GnssTime time, GnssTime available_at,
+    SatelliteId satellite, GnssTime time, GnssTime available_at,
     const EphemerisSelectionPolicy& policy) const {
     validate_policy(policy);
     const auto it = records_.find(satellite);
     if (it == records_.end()) {
         return std::nullopt;
     }
-    using Rank = std::tuple<double, double, int, std::uint64_t, std::string, std::uint64_t>;
+    using Rank = std::tuple<int, double, double, std::uint64_t, std::string, std::uint64_t>;
     std::optional<Rank> best_rank;
     const GpsBroadcastEphemeris* best = nullptr;
     for (const auto& record : it->second) {
         std::visit([&](const auto& e) {
-            if (!healthy(e, signal)) {
+            using Record = std::decay_t<decltype(e)>;
+            constexpr bool legacy = std::is_same_v<Record, GpsLnavEphemeris>;
+            if ((!legacy && !policy.allow_cnav_fallback) || !healthy(e)) {
                 return;
             }
             const double age = std::abs(elapsed(time, e.toe));
@@ -393,14 +382,13 @@ std::optional<GpsBroadcastEphemeris> Oracle::select(
             if (!valid_parameters(orbit_parameters(e))) {
                 return;
             }
-            using Record = std::decay_t<decltype(e)>;
-            const int family = std::is_same_v<Record, GpsLnavEphemeris> ? 0 : 1;
+            const int family = legacy ? 0 : 1;
             /* Prefer the most recent TOE on an exact age tie, without negating int64_min. */
             const auto week_time = e.toe.gpst_ns();
             const auto reverse_time =
                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) -
                 static_cast<std::uint64_t>(week_time);
-            const Rank rank{age, clock_age, family, reverse_time, e.source_id, e.source_line};
+            const Rank rank{family, age, clock_age, reverse_time, e.source_id, e.source_line};
             if (!best_rank || rank < *best_rank) {
                 if (propagate_gps(record, time).status != OrbitStatus::Success) {
                     return;

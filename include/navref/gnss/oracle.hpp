@@ -45,6 +45,7 @@ struct EphemerisSelectionPolicy {
     double lnav_max_age_s{7200.0};
     double modern_max_age_s{5400.0};
     double max_clock_age_s{7200.0};
+    bool allow_cnav_fallback{false};
     EphemerisAvailability availability{EphemerisAvailability::ReportedTransmission};
 };
 
@@ -53,7 +54,7 @@ public:
     Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris> modern);
 
     [[nodiscard]] std::optional<GpsBroadcastEphemeris> select(
-        SatelliteId satellite, SignalId signal, GnssTime time,
+        SatelliteId satellite, GnssTime time,
         GnssTime available_at, const EphemerisSelectionPolicy& policy = {}) const;
 
 private:

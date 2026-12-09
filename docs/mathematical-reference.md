@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.12. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.13. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -519,9 +519,28 @@ $$
 
 The chosen modern relativity extension follows the eccentricity formula with the propagated semi-major axis; independently compare with another implementation before claiming validated modern clock accuracy. The alternate $-2\mathbf r^T\mathbf v/c^2$ expression is not additionally applied (and is not exactly identical for arbitrary harmonic and secular corrections). The sign is SV minus GPST. Output seconds and seconds/second; observation models multiply by $c$ and subtract the clock from predicted range. Signal code bias is separate (previous subsection). No Sagnac rotation to receiver epoch is applied here: the result is ECEF at the evaluation instant, not ECEF at reception. Do not conflate Earth's rotation in the broadcast node longitude with the additional propagation-time frame rotation in Section 7.1.
 
+#### Common orbit and independent signal code bias
+
+Use a single selected orbit and clock record for all signals of a satellite at the evaluation epoch. Different signals may still require different physical signal transmit times, evaluated using that same record. This avoids introducing differences in the broadcast orbit/clock fits into frequency-dependent observation models. For the initial LNAV-preferred GPS L1/L5 path,
+
+$$
+B_{P,1}^s=cT_{GD}^{\mathrm{orbit}},\qquad
+B_{P,5j}^s=c(T_{GD}^{\mathrm{orbit}}-ISC_{5j}^{\mathrm{modern}}),\quad j\in\{I,Q\}.
+$$
+
+The selected orbit record's TGD is used (LNAV by default, CNAV only if fallback is explicitly enabled). L1 C/A intentionally omits its ISC; it is a baseline approximation, not an assertion of zero L1 hardware bias. The modern source can be CNAV/CNV2; only CNAV supplies L5 health. Require matching satellite and signal, available TGD and L5 ISC, independent bias freshness and information cutoff; no zero filling. The code-only API returns the predicted-range bias with provenance; it does not change the observed values or the common clock. It is not a phase or Doppler correction.
+
+For LNAV orbit/clock with modern ISC, the nominal broadcast clock reference is shared, but the fitted clocks need not coincide. This mixed-message convention is an engineering approximation, not a guaranteed ICD pairing. Record the optional diagnostic
+
+$$
+\Delta T_{GD}=T_{GD}^{\mathrm{modern}}-T_{GD}^{\mathrm{orbit}}.
+$$
+
+Do not apply this diagnostic as a second correction or impose an unvalidated rejection threshold. Using this L1 TGD-only approximation in an L1/L5 ionosphere-free combination leaves the omitted L1 ISC residual, amplified by the L1 combination coefficient. Compare against real contemporaneous LNAV/CNAV and independent bias products before declaring high-precision validity. Separate provisional ISC age (24 h) and health age (2 h) policies do not establish formal ICD validity. An unavailable ISC alone disqualifies L5 code in strict mode, not phase or Doppler; all L5 observables still require acceptable independent health.
+
 #### Validation and selection limits
 
-Use independent circular-orbit closed forms, high-precision numerical evaluation of the equations (60-decimal-digit Python mpmath root solution and numerical differentiation, synthetic parameters in oracle_test.cpp), and central differences of position/clock over local time as regression tests. They test implementation and analytic derivative consistency, not orbit accuracy against external products. Ephemeris selection is signal-specific, with health/IOD, configurable absolute age and reported-transmission checks; see GNSS conventions. Symmetric age caps approximate nominal fit intervals; TOP-based URA prediction, CEI cutover windows, current health history, bias-aware ranking and comparison against real RINEX/precise orbits remain deferred.
+Use independent circular-orbit closed forms, high-precision numerical evaluation of the equations (60-decimal-digit Python mpmath root solution and numerical differentiation, synthetic parameters in oracle_test.cpp), and central differences of position/clock over local time as regression tests. They test implementation and analytic derivative consistency, not orbit accuracy against external products. Ephemeris selection is satellite-level, with absolute LNAV priority, health/IOD, configurable absolute age and reported-transmission checks; see GNSS conventions. Symmetric age caps approximate nominal fit intervals; TOP-based URA prediction, CEI cutover windows, current health history, bias-aware ranking and comparison against real RINEX/precise orbits remain deferred.
 
 References: [IS-GPS-200N](https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf), Tables 20-IV and 30-II, Sections 20.3.3.3.3.1 and 30.3.4; [IS-GPS-800J](https://www.gps.gov/sites/default/files/2025-07/IS-GPS-800J.pdf), Table 3.5-2; [RINEX 4.02](https://files.igs.org/pub/data/format/rinex_4.02.pdf), Tables A9–A11.
 
