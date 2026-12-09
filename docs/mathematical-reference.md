@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.10. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.11. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -395,6 +395,36 @@ $$
 Do not substitute TOC for TOE or infer a modulo-1024 week. The GPS LNAV table's message transmission time is an adjusted seconds value relative to the same week (possibly outside the canonical week); this is separate from the satellite signal transmit time $t_s$ in Section 7.1. The decoder preserves its relative value and absolute time when known. Blank and standard sentinel transmission fields are absent; a known zero is valid. Fit interval is retained in hours; blank/legacy zero is absent, not a chosen default. RINEX angles are already radians; retain $\sqrt A$ in $\sqrt{\mathrm m}$, clock coefficients in seconds-based units and TGD in seconds. Do not apply TGD during parsing. Orbit/clock equations, relativistic terms, signal-specific clock corrections and selection windows will be defined with Oracle.
 
 References: [RINEX 3.05 Table A6](https://files.igs.org/pub/data/format/rinex305.pdf), [RINEX 4.02 Table A9 and Section 6.11](https://files.igs.org/pub/data/format/rinex_4.02.pdf).
+
+### GPS modern navigation and signal code biases (Phase 1.3.2)
+
+For RINEX GPS CNAV/CNV2, the orbit reference time equals the clock reference time, $t_{oe}=t_{oc}$. The data prediction time is independent:
+
+$$
+t_{op,\mathrm{ns}}=WN_{op}\,(604800\cdot 10^9)+\operatorname{round}(T_{op}10^9).
+$$
+
+The message transmission time is instead relative to the week containing $t_{oc}$; $WN_{op}$ must not be substituted for that week. Preserve both time labels. The modern orbit includes $\dot A$ in m/s and $\Delta\dot n_0$ in rad/s², with $\sqrt{A_0}$ in $\sqrt{\mathrm m}$. Do not interpret the first orbit-row field as IODE or treat the data prediction epoch as the orbit epoch. URAI fields are indices, not meter-valued LNAV SV accuracy. Modern orbit evaluation is deferred to Oracle.
+
+With the broadcast GPS clock $\Delta t_s$ (including relativistic correction, excluding signal code bias), the single-frequency code clock for the civil signals with a corresponding ISC is
+
+$$
+\Delta t_{s,j}=\Delta t_s-T_{GD}+ISC_j.
+$$
+
+Equivalently, retain a common clock in the physical model and add the following satellite code term to predicted pseudorange:
+
+$$
+B_{P,j}^{s}=c(T_{GD}-ISC_j).
+$$
+
+Use exactly one convention, never both. This is a code group-delay correction, not a carrier-phase bias model. For L1 C/A and L5 I or Q, use the respective signal ISC, not a frequency-squared scaling of TGD. For a dual-frequency L1/L5 ionosphere-free combination, with $\gamma=f_1^2/f_5^2$, the corresponding code bias is
+
+$$
+B_{P,IF}^{s}=c\left(T_{GD}-\frac{\gamma ISC_1-ISC_5}{\gamma-1}\right).
+$$
+
+Do not assume that a missing ISC is zero or that combining two frequencies removes all hardware bias. LNAV TGD-only L1 C/A is a separately documented baseline approximation; future bias selection must preserve source, time, signal and clock-reference compatibility. Do not combine broadcast and precise OSB/DCB corrections without reconciling their reference conventions. The parser does not apply these equations or establish eligibility of the data. RAWX satellite group-delay corrections are provisionally modeled as unapplied pending receiver-specific validation. See [IS-GPS-705J Section 20.3.3.3.1.2](https://www.gps.gov/sites/default/files/2025-07/IS-GPS-705J.pdf), IS-GPS-200 and RINEX Tables A10/A11.
 
 ## 8. Smoothing baseline
 

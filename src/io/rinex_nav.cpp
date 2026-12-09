@@ -12,7 +12,10 @@
 namespace navref::io {
 namespace {
 
+using gnss::GpsCnavEphemeris;
+using gnss::GpsCnavMessage;
 using gnss::GpsLnavEphemeris;
+using NavRows = std::array<std::string, 10>;
 constexpr std::int64_t kSecondsPerWeek = 604800;
 
 /**
@@ -123,7 +126,7 @@ bool leap_year(int year) {
 
 /**
  * @brief Convert a GPS-calendar epoch to exact GPST, without UTC or leap-second conversion.
- * @param line First line of a GPS LNAV record.
+ * @param line First line of a GPS ephemeris record.
  * @return Clock reference epoch.
  * @throws std::exception If the date is invalid or outside the int64 GPST range.
  */
@@ -198,13 +201,13 @@ void check_continuation(std::string_view line, bool final_line) {
 
 /**
  * @brief Decode one GPS LNAV record using the common RINEX 3/4 field layout.
- * @param rows Eight data lines excluding any RINEX 4 record marker.
+ * @param rows First eight data lines in row storage, excluding any RINEX 4 marker.
  * @param source_id Input identity.
  * @param source_line One-based first data line.
  * @return Parsed broadcast parameters; not selected or evaluated ephemeris.
  * @throws std::exception On invalid required data or time.
  */
-GpsLnavEphemeris decode_gps(const std::array<std::string, 8>& rows,
+GpsLnavEphemeris decode_gps(const NavRows& rows,
                             const std::string& source_id, std::uint64_t source_line) {
     const auto& first = rows[0];
     if (first.size() < 23 || first[0] != 'G') {
@@ -270,6 +273,112 @@ GpsLnavEphemeris decode_gps(const std::array<std::string, 8>& rows,
 }
 
 /**
+ * @brief Decode a modern GPS group delay, distinguishing unavailable from zero.
+ * @param value Fixed-width RINEX field, in seconds.
+ * @return Delay in seconds, or nullopt for an unavailable value.
+ * @throws std::invalid_argument For malformed or out-of-range numeric values.
+ * @note Accept the legacy RINEX 4.00 example sentinel, blank fields and the
+ * historical 13-bit unavailable pattern (allowing decimal serialization rounding).
+ * @see RINEX 4.00 Table A12, 4.01 Table A12, IS-GPS-200M Table 30-IV.
+ */
+std::optional<double> modern_delay(std::string_view value) {
+    const auto parsed = optional_real(value);
+    constexpr double unavailable = -0x1p-23;
+    constexpr double decimal_tolerance = 1e-18;
+    constexpr double maximum = 4095.0 * 0x1p-35;
+    if (!parsed || *parsed == 9999000000.0 || *parsed == 999999999.999 ||
+        std::abs(*parsed - unavailable) <= decimal_tolerance) {
+        return std::nullopt;
+    }
+    if (std::abs(*parsed) > maximum + decimal_tolerance) {
+        throw std::invalid_argument("GPS modern group delay outside broadcast range");
+    }
+    return parsed;
+}
+
+/**
+ * @brief Decode a GPS CNAV or CNAV-2 record without mixing clock and prediction weeks.
+ * @param rows Nine CNAV or ten CNAV-2 data rows, excluding the marker.
+ * @param message Modern GPS message family.
+ * @param version RINEX version string.
+ * @param source_id Input identity.
+ * @param source_line One-based first data line.
+ * @return Modern GPS ephemeris and optional code biases.
+ * @throws std::exception On malformed fields or unrepresentable time.
+ * @see RINEX 4.00–4.02 Tables A10 and A11.
+ */
+GpsCnavEphemeris decode_modern_gps(const NavRows& rows, GpsCnavMessage message,
+                                  const std::string& version, const std::string& source_id,
+                                  std::uint64_t source_line) {
+    const bool cnav2 = message == GpsCnavMessage::Cnav2;
+    const std::size_t last = cnav2 ? 9 : 8;
+    const auto& first = rows[0];
+    if (first.size() < 23 || first[0] != 'G') {
+        throw std::invalid_argument("Expected modern GPS epoch line");
+    }
+    const int prn = decimal(field(first, 1, 2), 1, 32);
+    const auto toc = calendar_gpst(first);
+    const auto at = [&rows](std::size_t row, std::size_t column) {
+        return real(field(rows[row], 4 + 19 * column, 19));
+    };
+    const auto delay = [&rows](std::size_t row, std::size_t column) {
+        return modern_delay(field(rows[row], 4 + 19 * column, 19));
+    };
+    const int prediction_week = integer(at(last, 1), 0, 15250);
+    const double top_s = at(3, 0);
+    const double eccentricity = at(2, 1);
+    const double sqrt_a0 = at(2, 3);
+    if (top_s < 0.0 || top_s >= kSecondsPerWeek ||
+        eccentricity < 0.0 || eccentricity >= 1.0 || sqrt_a0 <= 0.0) {
+        throw std::invalid_argument("Invalid GPS modern orbit parameters");
+    }
+    const auto top_ns = std::llround(top_s * kNanosecondsPerSecond);
+    const auto top = GnssTime::from_week_tow(prediction_week, top_ns);
+
+    auto transmission_s = optional_real(field(rows[last], 4, 19));
+    if (transmission_s && (*transmission_s == 999999999.999 ||
+                           *transmission_s == 9999000000.0)) {
+        transmission_s.reset();
+    }
+    std::optional<GnssTime> transmission;
+    if (transmission_s) {
+        if (*transmission_s < -kSecondsPerWeek || *transmission_s >= 2 * kSecondsPerWeek) {
+            throw std::invalid_argument("GPS modern transmission time outside adjusted week range");
+        }
+        transmission = GnssTime::from_week_tow(toc.week_tow().week, 0).add_ns(
+            std::llround(*transmission_s * kNanosecondsPerSecond));
+    }
+    std::optional<std::uint8_t> flags;
+    if (const auto raw = optional_real(field(rows[last], 42, 19))) {
+        if (version != "4.02") {
+            throw std::invalid_argument("Modern GPS flags require RINEX 4.02");
+        }
+        flags = static_cast<std::uint8_t>(integer(*raw, 0, cnav2 ? 1 : 7));
+    }
+    gnss::GpsModernCodeBiases biases{
+        delay(6, 2), delay(7, 0), delay(7, 1), delay(7, 2), delay(7, 3),
+        std::nullopt, std::nullopt};
+    if (cnav2) {
+        biases.isc_l1cd_s = delay(8, 0);
+        biases.isc_l1cp_s = delay(8, 1);
+    }
+    return GpsCnavEphemeris{
+        {Constellation::Gps, static_cast<std::uint16_t>(prn)}, message,
+        toc, toc, top, prediction_week, top_s,
+        real(field(first, 23, 19)), real(field(first, 42, 19)), real(field(first, 61, 19)),
+        at(1, 0), at(1, 1), at(1, 2), at(1, 3),
+        at(2, 0), eccentricity, at(2, 2), sqrt_a0,
+        at(3, 1), at(3, 2), at(3, 3), at(4, 0), at(4, 1), at(4, 2), at(4, 3),
+        at(5, 0), at(5, 1),
+        static_cast<std::int8_t>(integer(at(5, 2), -16, 15)),
+        static_cast<std::uint8_t>(integer(at(5, 3), 0, 7)),
+        static_cast<std::int8_t>(integer(at(6, 0), -16, 15)),
+        static_cast<std::uint8_t>(integer(at(6, 1), 0, cnav2 ? 1 : 7)),
+        static_cast<std::uint8_t>(integer(at(6, 3), 0, 7)),
+        biases, transmission_s, transmission, flags, source_id, source_line};
+}
+
+/**
  * @brief Determine the number of data rows in a known RINEX 3 satellite record.
  * @param system RINEX constellation code.
  * @param version RINEX file version.
@@ -290,30 +399,32 @@ std::size_t record_rows(char system, const std::string& version) {
  * @param stream Input stream.
  * @param number In/out one-based line counter.
  * @param rows Output row storage; first row is already present.
- * @param count Total expected rows, from one through eight.
+ * @param count Total expected rows, from one through ten.
+ * @param modern Whether modern GPS optional bias rows may be entirely blank.
  * @throws std::exception For truncation, invalid row boundaries or I/O failure.
  */
 void read_rows(std::istream& stream, std::uint64_t& number,
-               std::array<std::string, 8>& rows, std::size_t count) {
+               NavRows& rows, std::size_t count, bool modern = false) {
     for (std::size_t i = 1; i < count; ++i) {
         if (!read_line(stream, rows[i], number)) {
             throw std::invalid_argument("Truncated RINEX navigation record");
         }
-        check_continuation(rows[i], i + 1 == count);
+        const bool optional_bias_row = modern && (i == 7 || (count == 10 && i == 8));
+        check_continuation(rows[i], i + 1 == count || optional_bias_row);
     }
 }
 
 }
 
 /**
- * @brief Read GPS LNAV ephemerides from a supported RINEX navigation text stream.
+ * @brief Read GPS LNAV and modern GPS ephemerides from a supported RINEX navigation stream.
  * @param stream Input stream positioned at the first header line.
  * @param source_id Nonempty input provenance identifier.
- * @return Header lines, decoded GPS LNAV records in file order, and skipped record count.
+ * @return Header lines, GPS records in file order within each collection, and skipped count.
  * @throws std::runtime_error With source/line context on malformed input or I/O failure.
- * @note Only GPS LNAV is decoded. RINEX 3 known non-GPS records are skipped by
+ * @note GPS LNAV, CNAV and CNAV-2 are decoded. RINEX 3 known non-GPS records are skipped by
  * version-dependent row count; RINEX 4 unsupported records are skipped by record marker.
- * @see IGS RINEX 3.05 Table A6 and RINEX 4.02 Table A9.
+ * @see IGS RINEX 3.05 Table A6 and RINEX 4.02 Tables A9–A11.
  */
 RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) {
     std::uint64_t number = 0;
@@ -357,7 +468,7 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                 available = read_line(stream, line, number);
                 continue;
             }
-            std::array<std::string, 8> rows;
+            NavRows rows;
             if (v3) {
                 if (line.size() < 3) {
                     throw std::invalid_argument("Truncated RINEX 3 epoch line");
@@ -391,18 +502,28 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                     satellite[0] != result.file_system) {
                     throw std::invalid_argument("Record constellation differs from file header");
                 }
-                const bool gps_lnav = type == "EPH" && satellite[0] == 'G' && message == "LNAV";
-                if (gps_lnav) {
+                const bool gps = type == "EPH" && satellite[0] == 'G';
+                const bool gps_lnav = gps && message == "LNAV";
+                const bool gps_modern = gps && (message == "CNAV" || message == "CNV2");
+                if (gps_lnav || gps_modern) {
                     if (marker >> subtype) {
-                        throw std::invalid_argument("Unexpected GPS LNAV subtype");
+                        throw std::invalid_argument("Unexpected GPS ephemeris subtype");
                     }
                     if (!read_line(stream, rows[0], number) ||
                         rows[0].compare(0, 3, satellite) != 0) {
                         throw std::invalid_argument("RINEX 4 marker/epoch satellite mismatch");
                     }
                     const auto start = number;
-                    read_rows(stream, number, rows, 8);
-                    result.gps_lnav.push_back(decode_gps(rows, source_id, start));
+                    if (gps_lnav) {
+                        read_rows(stream, number, rows, 8);
+                        result.gps_lnav.push_back(decode_gps(rows, source_id, start));
+                    } else {
+                        const auto family = message == "CNAV" ? GpsCnavMessage::Cnav :
+                                                               GpsCnavMessage::Cnav2;
+                        read_rows(stream, number, rows, family == GpsCnavMessage::Cnav ? 9 : 10, true);
+                        result.gps_cnav.push_back(
+                            decode_modern_gps(rows, family, result.version, source_id, start));
+                    }
                     available = read_line(stream, line, number);
                 } else {
                     bool body_seen = false;

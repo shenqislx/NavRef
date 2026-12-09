@@ -99,6 +99,49 @@ std::string opaque_record(const std::string& satellite, int rows) {
     return text;
 }
 
+/**
+ * @brief Construct a modern GPS navigation fixture with distinct prediction and clock weeks.
+ * @param cnav2 Whether the record is CNAV-2.
+ * @param common_bias_row Complete row of four common ISC fields, possibly blank.
+ * @param l1c_bias_row Complete row of two CNAV-2 ISC fields, possibly blank.
+ * @param tgd TGD field (19 characters or blank field).
+ * @param flags Optional RINEX 4.02 integer flags field.
+ * @param transmission Transmission time field relative to the TOC week.
+ * @return Record including the RINEX 4 marker and all data rows.
+ */
+std::string modern_record(bool cnav2, const std::string& common_bias_row =
+                              "    " + number(1.0e-9) + number(-2.0e-9) +
+                              number(3.0e-9) + number(-4.0e-9),
+                          const std::string& l1c_bias_row =
+                              "    " + number(5.0e-9) + number(-6.0e-9),
+                          const std::string& tgd = number(-7.0e-9),
+                          const std::string& flags = "",
+                          const std::string& transmission = number(-30.0)) {
+    std::string result = cnav2 ? "> EPH G12 CNV2\n" : "> EPH G12 CNAV\n";
+    result += "G12 2020 01 05 00 00 00" + number(-2.5e-4) +
+              number(3.0e-12) + number(-1.0e-18) + "\n";
+    const std::array<std::array<double, 4>, 5> rows{{
+        {{0.002, -32, 4.0e-9, -0.75}},
+        {{1.2e-6, 0.01, -2.3e-6, 5153.795}},
+        {{603000, -4.0e-8, 1.1, 5.0e-8}},
+        {{0.94, 225, -1.2, -8.0e-9}},
+        {{2.0e-10, -3.0e-14, -2, 3}}
+    }};
+    for (const auto& row : rows) {
+        result += "    ";
+        for (const auto value : row) {
+            result += number(value);
+        }
+        result += "\n";
+    }
+    result += "    " + number(-4) + number(cnav2 ? 1 : 5) + tgd + number(6) + "\n";
+    result += common_bias_row + "\n";
+    if (cnav2) {
+        result += l1c_bias_row + "\n";
+    }
+    return result + "    " + transmission + number(2086) + flags + "\n";
+}
+
 /** @brief Verify all GPS LNAV fields, units, source identity and exact week-boundary time. */
 TEST(RinexNav, GpsLnavFields) {
     const auto result = parse(header("3.05", 'G') + gps_record());
@@ -164,13 +207,136 @@ TEST(RinexNav, MixedRinex3) {
 TEST(RinexNav, MixedRinex4) {
     for (const std::string version : {"4.00", "4.01", "4.02"}) {
         const auto result = parse(header(version) + "> ION G   LNAV\n    opaque\n" +
-            "> EPH G07 CNAV\n" + opaque_record("G07", 9) +
+            "> EPH J01 CNAV\n" + opaque_record("J01", 9) +
             "> EPH E01 INAV\n" + opaque_record("E01", 8) +
             "> EPH G12 LNAV\n" + gps_record());
         EXPECT_EQ(result.skipped_records, 3u);
         ASSERT_EQ(result.gps_lnav.size(), 1u);
         EXPECT_EQ(result.gps_lnav.front().satellite.number, 12);
     }
+}
+
+/** @brief Verify modern GPS field mappings and distinct TOC, TOP and message transmission epochs. */
+TEST(RinexNav, ModernGpsFields) {
+    for (const std::string version : {"4.00", "4.01", "4.02"}) {
+        const auto result = parse(header(version) + modern_record(false) +
+                                  modern_record(true) + "> EPH G12 LNAV\n" + gps_record());
+        ASSERT_EQ(result.gps_cnav.size(), 2u);
+        ASSERT_EQ(result.gps_lnav.size(), 1u);
+        EXPECT_EQ(result.skipped_records, 0u);
+        for (std::size_t i = 0; i < result.gps_cnav.size(); ++i) {
+            const auto& e = result.gps_cnav[i];
+            EXPECT_EQ(e.satellite, (SatelliteId{Constellation::Gps, 12}));
+            EXPECT_EQ(e.message, i == 0 ? gnss::GpsCnavMessage::Cnav :
+                                         gnss::GpsCnavMessage::Cnav2);
+            EXPECT_EQ(e.toc, GnssTime::from_week_tow(2087, 0));
+            EXPECT_EQ(e.toe, e.toc);
+            EXPECT_EQ(e.top, GnssTime::from_week_tow(2086, 603000000000000LL));
+            EXPECT_EQ(e.prediction_week, 2086);
+            EXPECT_DOUBLE_EQ(e.top_s, 603000);
+            EXPECT_DOUBLE_EQ(e.af0_s, -2.5e-4);
+            EXPECT_DOUBLE_EQ(e.af1_sps, 3.0e-12);
+            EXPECT_DOUBLE_EQ(e.af2_sps2, -1.0e-18);
+            EXPECT_DOUBLE_EQ(e.a_dot_mps, 0.002);
+            EXPECT_DOUBLE_EQ(e.crs_m, -32);
+            EXPECT_DOUBLE_EQ(e.delta_n0_radps, 4.0e-9);
+            EXPECT_DOUBLE_EQ(e.m0_rad, -0.75);
+            EXPECT_DOUBLE_EQ(e.cuc_rad, 1.2e-6);
+            EXPECT_DOUBLE_EQ(e.eccentricity, 0.01);
+            EXPECT_DOUBLE_EQ(e.cus_rad, -2.3e-6);
+            EXPECT_DOUBLE_EQ(e.sqrt_a0_sqrt_m, 5153.795);
+            EXPECT_DOUBLE_EQ(e.cic_rad, -4.0e-8);
+            EXPECT_DOUBLE_EQ(e.omega0_rad, 1.1);
+            EXPECT_DOUBLE_EQ(e.cis_rad, 5.0e-8);
+            EXPECT_DOUBLE_EQ(e.i0_rad, 0.94);
+            EXPECT_DOUBLE_EQ(e.crc_m, 225);
+            EXPECT_DOUBLE_EQ(e.argument_of_perigee_rad, -1.2);
+            EXPECT_DOUBLE_EQ(e.omega_dot_radps, -8.0e-9);
+            EXPECT_DOUBLE_EQ(e.idot_radps, 2.0e-10);
+            EXPECT_DOUBLE_EQ(e.delta_n0_dot_radps2, -3.0e-14);
+            EXPECT_EQ(e.urai_ned0, -2);
+            EXPECT_EQ(e.urai_ned1, 3);
+            EXPECT_EQ(e.urai_ed, -4);
+            EXPECT_EQ(e.sv_health, i == 0 ? 5 : 1);
+            EXPECT_EQ(e.urai_ned2, 6);
+            EXPECT_EQ(e.code_biases.tgd_s, -7.0e-9);
+            EXPECT_EQ(e.code_biases.isc_l1ca_s, 1.0e-9);
+            EXPECT_EQ(e.code_biases.isc_l2c_s, -2.0e-9);
+            EXPECT_EQ(e.code_biases.isc_l5i5_s, 3.0e-9);
+            EXPECT_EQ(e.code_biases.isc_l5q5_s, -4.0e-9);
+            EXPECT_EQ(e.transmission_time_s, -30.0);
+            EXPECT_EQ(e.transmission_time, GnssTime::from_week_tow(2086, 604770000000000LL));
+            EXPECT_FALSE(e.flags.has_value());
+            EXPECT_EQ(e.source_id, "fixture");
+            EXPECT_EQ(e.source_line, i == 0 ? 4u : 14u);
+        }
+        EXPECT_FALSE(result.gps_cnav[0].code_biases.isc_l1cd_s);
+        EXPECT_FALSE(result.gps_cnav[0].code_biases.isc_l1cp_s);
+        EXPECT_EQ(result.gps_cnav[1].code_biases.isc_l1cd_s, 5.0e-9);
+        EXPECT_EQ(result.gps_cnav[1].code_biases.isc_l1cp_s, -6.0e-9);
+    }
+}
+
+/** @brief Distinguish absent delays from valid zero and handle legacy unavailable encodings. */
+TEST(RinexNav, ModernBiasAvailability) {
+    const auto result = parse(header("4.02") + modern_record(true,
+        "    " + number(0) + number(9999000000.0) + std::string(19, ' ') +
+            number(-0x1p-23),
+        "    " + number(999999999.999) + number(0),
+        std::string(19, ' '), number(0), number(0)));
+    ASSERT_EQ(result.gps_cnav.size(), 1u);
+    const auto& e = result.gps_cnav.front();
+    EXPECT_FALSE(e.code_biases.tgd_s);
+    EXPECT_EQ(e.code_biases.isc_l1ca_s, 0.0);
+    EXPECT_FALSE(e.code_biases.isc_l2c_s);
+    EXPECT_FALSE(e.code_biases.isc_l5i5_s);
+    EXPECT_FALSE(e.code_biases.isc_l5q5_s);
+    EXPECT_FALSE(e.code_biases.isc_l1cd_s);
+    EXPECT_EQ(e.code_biases.isc_l1cp_s, 0.0);
+    EXPECT_EQ(e.flags, 0);
+    EXPECT_EQ(e.transmission_time, e.toc);
+    const auto blank = parse(header("4.01") + modern_record(true, "", ""));
+    ASSERT_EQ(blank.gps_cnav.size(), 1u);
+    EXPECT_FALSE(blank.gps_cnav.front().code_biases.isc_l1ca_s);
+    EXPECT_FALSE(blank.gps_cnav.front().code_biases.isc_l5q5_s);
+    EXPECT_FALSE(blank.gps_cnav.front().code_biases.isc_l1cp_s);
+    EXPECT_FALSE(blank.gps_cnav.front().flags);
+}
+
+/** @brief Verify modern RINEX 4.02 flags and adjusted transmission times use the correct week. */
+TEST(RinexNav, ModernFlagsAndTransmission) {
+    const std::string bias = "    " + number(0) + number(0) + number(0) + number(0);
+    const auto result = parse(header("4.02") + modern_record(false, bias, "",
+        number(0), number(7), number(604810)) + modern_record(true, bias, "",
+        number(0), number(1), std::string(19, ' ')));
+    ASSERT_EQ(result.gps_cnav.size(), 2u);
+    EXPECT_EQ(result.gps_cnav[0].flags, 7);
+    EXPECT_EQ(result.gps_cnav[0].transmission_time,
+              GnssTime::from_week_tow(2088, 10000000000LL));
+    EXPECT_EQ(result.gps_cnav[1].flags, 1);
+    EXPECT_FALSE(result.gps_cnav[1].transmission_time_s);
+    EXPECT_FALSE(result.gps_cnav[1].transmission_time);
+}
+
+/** @brief Reject malformed modern GPS records instead of falling back to LNAV or skipping. */
+TEST(RinexNav, RejectMalformedModernGps) {
+    const std::string bias = "    " + number(0) + number(0) + number(0) + number(0);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02") +
+        modern_record(false, bias, "", number(1.0)))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02") +
+        modern_record(false, bias, "", number(0), number(8)))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02") +
+        modern_record(true, bias, "", number(0), number(2)))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.01") +
+        modern_record(false, bias, "", number(0), number(1)))), std::runtime_error);
+    auto truncated = modern_record(true);
+    truncated.erase(truncated.find_last_of('\n', truncated.size() - 2) + 1);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02") + truncated)), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02") + truncated +
+        "> EPH G12 LNAV\n" + gps_record())), std::runtime_error);
+    auto mismatch = modern_record(false);
+    mismatch.replace(mismatch.find("G12", 10), 3, "G13");
+    EXPECT_THROW(static_cast<void>(parse(header("4.02") + mismatch)), std::runtime_error);
 }
 
 /** @brief Verify blank, legacy zero, sentinel and known zero time/fit semantics. */
