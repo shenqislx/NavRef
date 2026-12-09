@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.7. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.8. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -361,6 +361,18 @@ Differencing is an observation-composition operation; the shared physical predic
 For independent equal-variance undifferenced measurements with variance $\sigma^2$ at both receivers, same-reference double differences have diagonal $4\sigma^2$ and off-diagonal $2\sigma^2$. In general use the full covariance. For correlated observations or rank-deficient transformations use a rank-aware factorization; do not invert a singular covariance.
 
 A phase double-difference ambiguity is integer only under compatible signals, continuous arcs and appropriate hardware bias handling. GLONASS FDMA wavelength/inter-frequency biases require dedicated treatment; exclude unsupported cases from the initial fixing baseline. Changing the reference satellite requires a consistent ambiguity basis transformation and covariance/cross-covariance mapping, or explicit reinitialization.
+
+### RAWX decoding scales (Phase 1.2)
+
+Receiver-reported RAWX code, carrier phase and Doppler remain in meters, cycles and Hz, respectively. Positive Doppler denotes approach; the existing range-rate convention is $-\lambda D$. Let $n_p,n_\phi,n_D$ be the low four bits of the respective receiver uncertainty fields. Decode
+
+$
+\sigma_p=0.01\,2^{n_p}\;\mathrm{m},\qquad
+\sigma_\phi=0.004\,n_\phi\;\mathrm{cycles},\qquad
+\sigma_D=0.002\,2^{n_D}\;\mathrm{Hz}.
+$
+
+Phase uncertainty code 15 is unavailable. Code zero represents a reported zero phase uncertainty, not an admissible positive weighting variance. These are receiver indicators, not calibrated measurement covariances. No phase correction or new cycle-slip inference is performed. For the local receiver time label, round seconds of week to integer nanoseconds before adding the GPS week boundary; time quality remains Approximate, not calibrated. See GNSS conventions and data pipeline for the exact source-policy details.
 
 ## 8. Smoothing baseline
 

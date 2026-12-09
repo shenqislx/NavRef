@@ -76,7 +76,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_experiment PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(navref_io STATIC src/io/ubx_reader.cpp src/io/ubx_payload.cpp)
+add_library(navref_io STATIC src/io/ubx_reader.cpp src/io/ubx_payload.cpp src/io/ubx_rawx.cpp)
+target_link_libraries(navref_io PUBLIC navref_core)
 target_include_directories(navref_io PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_features(navref_io PUBLIC cxx_std_17)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
@@ -96,6 +97,7 @@ if(BUILD_TESTING)
         tests/math/nav_state_test.cpp
         tests/experiment/experiment_test.cpp
         tests/io/ubx_reader_test.cpp
+        tests/io/ubx_rawx_test.cpp
     )
     target_link_libraries(navref_tests PRIVATE navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)

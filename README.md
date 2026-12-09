@@ -46,7 +46,9 @@ Use the `release` preset for optimized builds. The CLI exposes help, version, va
 
 - UBX binary framing, checksum validation, source offsets and safe little-endian payload field access.
 
-No message-specific UBX decoder, RINEX parser, clock calibration, INS propagation or navigation solver is implemented yet.
+- RXM-RAWX v1 decoding to GNSS epochs, including multi-GNSS signal identities, receiver-local time and tracking metadata.
+
+No RINEX parser, clock calibration, INS propagation or navigation solver is implemented yet. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
 
 ## Prepare an experiment
 

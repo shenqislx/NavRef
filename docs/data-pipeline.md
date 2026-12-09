@@ -104,4 +104,12 @@ UbxReader is non-copyable and non-movable: its lookahead, offsets, EOF state and
 
 The payload view reads U1/U2/U4/U8, I1/I2/I4/I8, R4/R8 by offset without struct casts or alignment assumptions. Floating-point values require IEEE-754 and preserve nonfinite values for decoder-level validation. Bounds violations throw. The view borrows a stable payload vector. Neither frame validity nor scalar decoding establishes semantic measurement validity. Tests cover known bytes, frame boundaries, checksum recovery, corrupted length, EOF, maximum length, stream failure, signed fields, IEEE-754 and bounds checks.
 
-RXM-RAWX, NAV-PVT, ESF messages, receiver-specific dispatch, input indexing and actual F9K log validation remain deferred.
+NAV-PVT, ESF messages, generalized message dispatch, input indexing and actual F9K log validation remain deferred.
+
+## Phase 1.2 RAWX decoding
+
+Use is_rawx(frame) and decode_rawx(frame, receiver_id, source_id) after framing. Only message 02/15 version 1 is accepted; require an exact payload size of 16 + 32*numMeas, including zero-measurement epochs. Wrong IDs, versions, sizes and empty provenance identifiers throw invalid_argument. A result contains GnssEpoch plus original RAWX header status and leap-second metadata and a parallel per-record vendor metadata vector; the latter preserves raw GNSS/SV/signal/frequency identifiers, lock counter, uncertainty codes and tracking flags in the original order. Source byte offset refers to the enclosing frame. No checksum is repeated by the decoder. The original input file remains authoritative for reserved bytes.
+
+The native week and rcvTow describe receiver-local GPS-aligned time, not a verified common GPST clock. A finite canonical TOW with nonzero representable week maps to approximate GPST nanoseconds by rounding the relative TOW, carrying into the next week if necessary. Week zero, noncanonical/nonfinite TOW or representation overflow leaves time unresolved with native fields preserved. RAWX has no dedicated clock-valid bit: receiver_clock_valid remains absent. Leap validity and clock reset are separate flags. Do not equate approximate time or resolved() with acceptance for fusion; actual time calibration, uncertainty, reset segmentation, ambiguity arcs and chronological ordering remain future preprocessing work. The caller must provide nonempty receiver/source IDs. Decoder output does not imply firmware or signal hardware capability; verify actual logs and MON-VER before supporting other protocol versions.
+
+The CLI inspect command still identifies input files only; decoded inspection and integration with DatasetLoader are not implemented in this change.
