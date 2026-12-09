@@ -48,7 +48,9 @@ Use the `release` preset for optimized builds. The CLI exposes help, version, va
 
 - RXM-RAWX v1 decoding to GNSS epochs, including multi-GNSS signal identities, receiver-local time and tracking metadata.
 
-No RINEX parser, clock calibration, INS propagation or navigation solver is implemented yet. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
+- RINEX 3.04/3.05 and 4.00–4.02 GPS LNAV navigation parser with source-line provenance and mixed-record skipping.
+
+No satellite orbit/clock evaluation, clock calibration, INS propagation or navigation solver is implemented yet. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
 
 ## Prepare an experiment
 

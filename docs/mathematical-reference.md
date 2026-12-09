@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.9. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.10. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -377,6 +377,24 @@ Phase uncertainty code 15 is unavailable. Code zero represents a reported zero p
 ### RAWX receiver-applied corrections
 
 The F9 LAP 1.50 RAWX specification (Section 3.17.6.1, pp. 168–169) describes pseudorange output with the receiver's internal GLONASS inter-frequency-channel calibration already applied. Reported code and phase also include the receiver's clock resets, and subHalfCyc identifies a half-cycle subtraction already made to phase. Preserve the reported values. Do not apply those same channel-delay, clock-reset or half-cycle corrections a second time in observation models or preprocessing. Residual hardware biases, including receiver-dependent GLONASS biases in differential processing, may still require separately justified models or calibration. Retain reset and half-cycle flags for clock-state/arc continuity decisions; a reset flag alone does not quantify a clock jump or prove a phase slip. These conventions apply to this RAWX source, not automatically to other receivers or observation formats. See the linked interface description in GNSS conventions.
+
+### GPS LNAV input time and units (Phase 1.3)
+
+The GPS clock epoch $t_{oc}$ is a Gregorian calendar label in GPST. Let $d$ be the integer number of days since 1980-01-06, and $h,m,s$ the GPS hour, minute and second (no UTC leap seconds):
+
+$$
+t_{oc,\mathrm{ns}}=(86400d+3600h+60m+s)10^9.
+$$
+
+The ephemeris epoch $t_{oe}$ uses the continuous GPS week $w$ and the file's seconds-of-week value $T_{oe}$:
+
+$$
+t_{oe,\mathrm{ns}}=w\,(604800\cdot10^9)+\operatorname{round}(T_{oe}10^9).
+$$
+
+Do not substitute TOC for TOE or infer a modulo-1024 week. The GPS LNAV table's message transmission time is an adjusted seconds value relative to the same week (possibly outside the canonical week); this is separate from the satellite signal transmit time $t_s$ in Section 7.1. The decoder preserves its relative value and absolute time when known. Blank and standard sentinel transmission fields are absent; a known zero is valid. Fit interval is retained in hours; blank/legacy zero is absent, not a chosen default. RINEX angles are already radians; retain $\sqrt A$ in $\sqrt{\mathrm m}$, clock coefficients in seconds-based units and TGD in seconds. Do not apply TGD during parsing. Orbit/clock equations, relativistic terms, signal-specific clock corrections and selection windows will be defined with Oracle.
+
+References: [RINEX 3.05 Table A6](https://files.igs.org/pub/data/format/rinex305.pdf), [RINEX 4.02 Table A9 and Section 6.11](https://files.igs.org/pub/data/format/rinex_4.02.pdf).
 
 ## 8. Smoothing baseline
 

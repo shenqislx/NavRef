@@ -1,0 +1,22 @@
+#pragma once
+
+#include "navref/gnss/gps_lnav_ephemeris.hpp"
+
+#include <cstdint>
+#include <istream>
+#include <string>
+#include <vector>
+
+namespace navref::io {
+
+struct RinexNavData {
+    std::string version;
+    char file_system;
+    std::vector<std::string> header_lines;
+    std::vector<gnss::GpsLnavEphemeris> gps_lnav;
+    std::uint64_t skipped_records{0};
+};
+
+[[nodiscard]] RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id);
+
+}

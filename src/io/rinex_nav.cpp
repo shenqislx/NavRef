@@ -1,0 +1,426 @@
+#include "navref/io/rinex_nav.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace navref::io {
+namespace {
+
+using gnss::GpsLnavEphemeris;
+constexpr std::int64_t kSecondsPerWeek = 604800;
+
+/**
+ * @brief Remove surrounding ASCII spaces from a fixed-width field.
+ * @param value Input field.
+ * @return Trimmed view.
+ */
+std::string_view trim(std::string_view value) {
+    const auto first = value.find_first_not_of(" ");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return value.substr(first, value.find_last_not_of(" ") - first + 1);
+}
+
+/**
+ * @brief Extract a field allowing omitted trailing blanks.
+ * @param line Input record line.
+ * @param start Zero-based field start.
+ * @param width Maximum field width.
+ * @return Available characters or an empty view.
+ */
+std::string_view field(std::string_view line, std::size_t start, std::size_t width) {
+    return start >= line.size() ? std::string_view{} : line.substr(start, width);
+}
+
+/**
+ * @brief Parse a finite locale-independent RINEX real or a blank optional field.
+ * @param value Fixed-width numeric field.
+ * @return Parsed value, or nullopt for blanks.
+ * @throws std::invalid_argument On malformed or nonfinite numeric data.
+ */
+std::optional<double> optional_real(std::string_view value) {
+    value = trim(value);
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    std::string normalized(value);
+    std::replace(normalized.begin(), normalized.end(), 'D', 'E');
+    std::replace(normalized.begin(), normalized.end(), 'd', 'e');
+    std::istringstream input(normalized);
+    input.imbue(std::locale::classic());
+    double parsed = 0.0;
+    if (!(input >> parsed) || !input.eof() || !std::isfinite(parsed)) {
+        throw std::invalid_argument("Invalid RINEX numeric field: " + normalized);
+    }
+    return parsed;
+}
+
+/**
+ * @brief Parse a required finite real field.
+ * @param value Fixed-width numeric field.
+ * @return Numeric value.
+ * @throws std::invalid_argument If blank or malformed.
+ */
+double real(std::string_view value) {
+    const auto parsed = optional_real(value);
+    if (!parsed) {
+        throw std::invalid_argument("Missing required RINEX numeric field");
+    }
+    return *parsed;
+}
+
+/**
+ * @brief Validate an integral numeric field before narrowing.
+ * @param value Parsed real field.
+ * @param minimum Inclusive minimum.
+ * @param maximum Inclusive maximum.
+ * @return Integer value.
+ * @throws std::invalid_argument If nonintegral or outside the permitted range.
+ */
+int integer(double value, int minimum, int maximum) {
+    if (!std::isfinite(value) || std::trunc(value) != value ||
+        value < minimum || value > maximum) {
+        throw std::invalid_argument("RINEX integer field out of range");
+    }
+    return static_cast<int>(value);
+}
+
+/**
+ * @brief Decode a decimal calendar or satellite field without exponent notation.
+ * @param value Fixed-width integer field.
+ * @param minimum Inclusive minimum.
+ * @param maximum Inclusive maximum.
+ * @return Integer value.
+ * @throws std::invalid_argument For malformed or out-of-range text.
+ */
+int decimal(std::string_view value, int minimum, int maximum) {
+    value = trim(value);
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string_view::npos) {
+        throw std::invalid_argument("Invalid RINEX decimal field");
+    }
+    int result = 0;
+    for (const char digit : value) {
+        result = result * 10 + digit - '0';
+    }
+    return integer(result, minimum, maximum);
+}
+
+/**
+ * @brief Check the Gregorian leap-year rule.
+ * @param year Gregorian calendar year.
+ * @return True for a leap year.
+ */
+bool leap_year(int year) {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+/**
+ * @brief Convert a GPS-calendar epoch to exact GPST, without UTC or leap-second conversion.
+ * @param line First line of a GPS LNAV record.
+ * @return Clock reference epoch.
+ * @throws std::exception If the date is invalid or outside the int64 GPST range.
+ */
+GnssTime calendar_gpst(std::string_view line) {
+    if (line.size() < 23 || line[3] != ' ' || line[8] != ' ' ||
+        line[11] != ' ' || line[14] != ' ' || line[17] != ' ' || line[20] != ' ') {
+        throw std::invalid_argument("Malformed GPS calendar epoch");
+    }
+    const int year = decimal(field(line, 4, 4), 1980, 2272);
+    const int month = decimal(field(line, 9, 2), 1, 12);
+    const int day = decimal(field(line, 12, 2), 1, 31);
+    const int hour = decimal(field(line, 15, 2), 0, 23);
+    const int minute = decimal(field(line, 18, 2), 0, 59);
+    const int second = decimal(field(line, 21, 2), 0, 59);
+    std::array<int, 12> months{31, leap_year(year) ? 29 : 28, 31, 30, 31, 30,
+                               31, 31, 30, 31, 30, 31};
+    if (day > months[month - 1]) {
+        throw std::invalid_argument("Invalid Gregorian day of month");
+    }
+    std::int64_t days = -5;
+    for (int y = 1980; y < year; ++y) {
+        days += leap_year(y) ? 366 : 365;
+    }
+    for (int m = 1; m < month; ++m) {
+        days += months[m - 1];
+    }
+    days += day - 1;
+    if (days < 0) {
+        throw std::invalid_argument("GPS epoch precedes GPS time origin");
+    }
+    const auto seconds = days * 86400 + hour * 3600 + minute * 60 + second;
+    return GnssTime::from_week_tow(seconds / kSecondsPerWeek,
+        (seconds % kSecondsPerWeek) * kNanosecondsPerSecond);
+}
+
+/**
+ * @brief Read a text line and count its one-based source position.
+ * @param stream Input stream.
+ * @param line Output line, with a trailing carriage return removed.
+ * @param number In/out line counter.
+ * @return True for a line, false at clean EOF.
+ * @throws std::runtime_error On a non-EOF I/O failure.
+ */
+bool read_line(std::istream& stream, std::string& line, std::uint64_t& number) {
+    if (!std::getline(stream, line)) {
+        if (stream.bad() || !stream.eof()) {
+            throw std::runtime_error("RINEX input read failed");
+        }
+        return false;
+    }
+    ++number;
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+    return true;
+}
+
+/**
+ * @brief Check a RINEX 3/4 continuation line's required four-space prefix.
+ * @param line Record continuation.
+ * @param final_line Whether an entirely blank trailing optional row is allowed.
+ * @throws std::invalid_argument If a record boundary or malformed prefix is encountered.
+ */
+void check_continuation(std::string_view line, bool final_line) {
+    if (final_line && trim(line).empty()) {
+        return;
+    }
+    if (line.size() < 4 || line.substr(0, 4) != "    ") {
+        throw std::invalid_argument("Missing RINEX continuation line");
+    }
+}
+
+/**
+ * @brief Decode one GPS LNAV record using the common RINEX 3/4 field layout.
+ * @param rows Eight data lines excluding any RINEX 4 record marker.
+ * @param source_id Input identity.
+ * @param source_line One-based first data line.
+ * @return Parsed broadcast parameters; not selected or evaluated ephemeris.
+ * @throws std::exception On invalid required data or time.
+ */
+GpsLnavEphemeris decode_gps(const std::array<std::string, 8>& rows,
+                            const std::string& source_id, std::uint64_t source_line) {
+    const auto& first = rows[0];
+    if (first.size() < 23 || first[0] != 'G') {
+        throw std::invalid_argument("Expected GPS LNAV epoch line");
+    }
+    const auto prn = decimal(field(first, 1, 2), 1, 32);
+    const auto toc = calendar_gpst(first);
+    const auto at = [&rows](std::size_t row, std::size_t column) {
+        return real(field(rows[row], 4 + 19 * column, 19));
+    };
+    const int week = integer(at(5, 2), 0, 15250);
+    const double toe_s = at(3, 0);
+    const double eccentricity = at(2, 1);
+    const double sqrt_a = at(2, 3);
+    if (toe_s < 0.0 || toe_s >= kSecondsPerWeek ||
+        eccentricity < 0.0 || eccentricity >= 1.0 || sqrt_a <= 0.0) {
+        throw std::invalid_argument("Invalid GPS LNAV orbit parameters");
+    }
+    const auto toe_ns = std::llround(toe_s * kNanosecondsPerSecond);
+    if (toe_ns >= kNanosecondsPerGpsWeek) {
+        throw std::invalid_argument("GPS TOE rounds outside its reported week");
+    }
+    const auto toe = GnssTime::from_week_tow(week, toe_ns);
+    if (std::abs(static_cast<std::int64_t>(week) - toc.week_tow().week) > 1 ||
+        std::abs(toe.difference_seconds(toc)) > kSecondsPerWeek) {
+        throw std::invalid_argument("GPS TOE full week inconsistent with TOC calendar");
+    }
+
+    auto transmission_s = optional_real(field(rows[7], 4, 19));
+    if (transmission_s && *transmission_s == 999999999.999) {
+        transmission_s.reset();
+    }
+    std::optional<GnssTime> transmission;
+    if (transmission_s) {
+        if (*transmission_s < -kSecondsPerWeek || *transmission_s >= 2 * kSecondsPerWeek) {
+            throw std::invalid_argument("GPS message transmission time outside adjusted week range");
+        }
+        transmission = GnssTime::from_week_tow(week, 0).add_ns(
+            std::llround(*transmission_s * kNanosecondsPerSecond));
+    }
+    auto fit = optional_real(field(rows[7], 23, 19));
+    if (fit && *fit < 0.0) {
+        throw std::invalid_argument("Negative GPS fit interval");
+    }
+    if (fit && *fit == 0.0) {
+        fit.reset();
+    }
+    const double accuracy = at(6, 0);
+    if (accuracy < 0.0) {
+        throw std::invalid_argument("Negative GPS SV accuracy");
+    }
+    return GpsLnavEphemeris{
+        {Constellation::Gps, static_cast<std::uint16_t>(prn)}, toc, toe, week, toe_s,
+        real(field(first, 23, 19)), real(field(first, 42, 19)), real(field(first, 61, 19)),
+        static_cast<std::uint16_t>(integer(at(1, 0), 0, 255)),
+        at(1, 1), at(1, 2), at(1, 3), at(2, 0), eccentricity, at(2, 2), sqrt_a,
+        at(3, 1), at(3, 2), at(3, 3), at(4, 0), at(4, 1), at(4, 2), at(4, 3), at(5, 0),
+        static_cast<std::uint8_t>(integer(at(5, 1), 0, 3)),
+        static_cast<std::uint8_t>(integer(at(5, 3), 0, 1)),
+        accuracy, static_cast<std::uint8_t>(integer(at(6, 1), 0, 63)),
+        at(6, 2), static_cast<std::uint16_t>(integer(at(6, 3), 0, 1023)),
+        transmission_s, transmission, fit, source_id, source_line};
+}
+
+/**
+ * @brief Determine the number of data rows in a known RINEX 3 satellite record.
+ * @param system RINEX constellation code.
+ * @param version RINEX file version.
+ * @return Number of rows including the first epoch row.
+ * @throws std::invalid_argument For an unknown constellation.
+ */
+std::size_t record_rows(char system, const std::string& version) {
+    switch (system) {
+        case 'G': case 'E': case 'C': case 'J': case 'I': return 8;
+        case 'R': return version == "3.05" ? 5 : 4;
+        case 'S': return 4;
+        default: throw std::invalid_argument("Unknown RINEX 3 constellation");
+    }
+}
+
+/**
+ * @brief Read exactly the remaining lines of a fixed-length navigation record.
+ * @param stream Input stream.
+ * @param number In/out one-based line counter.
+ * @param rows Output row storage; first row is already present.
+ * @param count Total expected rows, from one through eight.
+ * @throws std::exception For truncation, invalid row boundaries or I/O failure.
+ */
+void read_rows(std::istream& stream, std::uint64_t& number,
+               std::array<std::string, 8>& rows, std::size_t count) {
+    for (std::size_t i = 1; i < count; ++i) {
+        if (!read_line(stream, rows[i], number)) {
+            throw std::invalid_argument("Truncated RINEX navigation record");
+        }
+        check_continuation(rows[i], i + 1 == count);
+    }
+}
+
+}
+
+/**
+ * @brief Read GPS LNAV ephemerides from a supported RINEX navigation text stream.
+ * @param stream Input stream positioned at the first header line.
+ * @param source_id Nonempty input provenance identifier.
+ * @return Header lines, decoded GPS LNAV records in file order, and skipped record count.
+ * @throws std::runtime_error With source/line context on malformed input or I/O failure.
+ * @note Only GPS LNAV is decoded. RINEX 3 known non-GPS records are skipped by
+ * version-dependent row count; RINEX 4 unsupported records are skipped by record marker.
+ * @see IGS RINEX 3.05 Table A6 and RINEX 4.02 Table A9.
+ */
+RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) {
+    std::uint64_t number = 0;
+    try {
+        if (source_id.empty()) {
+            throw std::invalid_argument("RINEX source identity must not be empty");
+        }
+        std::string line;
+        if (!read_line(stream, line, number) ||
+            trim(field(line, 60, 20)) != "RINEX VERSION / TYPE" ||
+            line.size() < 41 || line[20] != 'N') {
+            throw std::invalid_argument("Expected RINEX navigation version/type header");
+        }
+        RinexNavData result{};
+        result.version = std::string(trim(field(line, 0, 9)));
+        result.file_system = line[40];
+        if (std::string_view("GREJCISM").find(result.file_system) == std::string_view::npos) {
+            throw std::invalid_argument("Unsupported RINEX file system");
+        }
+        const bool v3 = result.version == "3.04" || result.version == "3.05";
+        const bool v4 = result.version == "4.00" || result.version == "4.01" ||
+                        result.version == "4.02";
+        if (!v3 && !v4) {
+            throw std::invalid_argument("Unsupported RINEX navigation version");
+        }
+        result.header_lines.push_back(line);
+        bool end_header = false;
+        while (read_line(stream, line, number)) {
+            result.header_lines.push_back(line);
+            if (trim(field(line, 60, 20)) == "END OF HEADER") {
+                end_header = true;
+                break;
+            }
+        }
+        if (!end_header) {
+            throw std::invalid_argument("Missing RINEX END OF HEADER");
+        }
+        bool available = read_line(stream, line, number);
+        while (available) {
+            if (trim(line).empty()) {
+                available = read_line(stream, line, number);
+                continue;
+            }
+            std::array<std::string, 8> rows;
+            if (v3) {
+                if (line.size() < 3) {
+                    throw std::invalid_argument("Truncated RINEX 3 epoch line");
+                }
+                const char system = line[0];
+                if (result.file_system != 'M' && result.file_system != system) {
+                    throw std::invalid_argument("Record constellation differs from file header");
+                }
+                const auto count = record_rows(system, result.version);
+                const auto start = number;
+                rows[0] = line;
+                read_rows(stream, number, rows, count);
+                if (system == 'G') {
+                    result.gps_lnav.push_back(decode_gps(rows, source_id, start));
+                } else {
+                    ++result.skipped_records;
+                }
+                available = read_line(stream, line, number);
+            } else {
+                if (line[0] != '>') {
+                    throw std::invalid_argument("Expected RINEX 4 record marker");
+                }
+                std::istringstream marker(line.substr(1));
+                marker.imbue(std::locale::classic());
+                std::string type, satellite, message, subtype;
+                if (!(marker >> type >> satellite >> message) ||
+                    (satellite.size() != 3 && (type == "EPH" || satellite.size() != 1))) {
+                    throw std::invalid_argument("Malformed RINEX 4 record marker");
+                }
+                if (type == "EPH" && result.file_system != 'M' &&
+                    satellite[0] != result.file_system) {
+                    throw std::invalid_argument("Record constellation differs from file header");
+                }
+                const bool gps_lnav = type == "EPH" && satellite[0] == 'G' && message == "LNAV";
+                if (gps_lnav) {
+                    if (marker >> subtype) {
+                        throw std::invalid_argument("Unexpected GPS LNAV subtype");
+                    }
+                    if (!read_line(stream, rows[0], number) ||
+                        rows[0].compare(0, 3, satellite) != 0) {
+                        throw std::invalid_argument("RINEX 4 marker/epoch satellite mismatch");
+                    }
+                    const auto start = number;
+                    read_rows(stream, number, rows, 8);
+                    result.gps_lnav.push_back(decode_gps(rows, source_id, start));
+                    available = read_line(stream, line, number);
+                } else {
+                    bool body_seen = false;
+                    while ((available = read_line(stream, line, number)) &&
+                           (line.empty() || line[0] != '>')) {
+                        body_seen |= !trim(line).empty();
+                    }
+                    if (!body_seen) {
+                        throw std::invalid_argument("Empty RINEX 4 navigation record");
+                    }
+                    ++result.skipped_records;
+                }
+            }
+        }
+        return result;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(source_id + ":" + std::to_string(number) + ": " + error.what());
+    }
+}
+
+}
