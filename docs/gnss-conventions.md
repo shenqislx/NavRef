@@ -79,4 +79,21 @@ The initial RAWX v1 decoder follows [F9 LAP 1.50 Interface Description (UBXDOC-9
 
 BDS B2I (2/3) is unsupported. D1/D2 share their corresponding B1I or B3I catalog identity; preserve native sigId. QZSS numbering is constellation-local 1–10, not broadcast PRN 193–202. SBAS/NavIC identities are recognized but their signals are outside the catalog. Invalid satellite numbers map to zero, including unknown GLONASS svId 255; raw values remain in decoder metadata. GLONASS freqId is converted to channel freqId-7, including invalid raw values so the catalog rejects them. CDMA ignores freqId. Unknown signals are retained as Unknown, not guessed or silently dropped. Duplicate observations remain in source order for quality control.
 
+### Deliberately unsupported Table 4 signals
+
+The decoder supports the existing 22 catalog identities only. The following other Table 4 identifiers are recognized as out of scope; their observations and original gnssId/sigId are retained, but SignalId is Unknown and has_supported_signal() is false.
+
+| Signal | UBX gnssId | UBX sigId |
+| --- | ---: | --- |
+| SBAS L1 C/A | 1 | 0 |
+| Galileo E6 B / C / A | 2 | 8 / 9 / 10 |
+| BeiDou B2I D1 / D2 | 3 | 2 / 3 |
+| QZSS L1S | 5 | 1 |
+| QZSS L2 CM / CL | 5 | 4 / 5 |
+| NavIC L5 A | 7 | 0 |
+
+In particular, QZSS L2C can occur in LAP 1.50 L1/L2 recordings with the corresponding signal enabled (see CFG-SIGNAL in Section 6.9.20). Do not confuse a supported satellite identity with a supported signal, or the generic identifier table with a product-specific RF capability list.
+
+Satellite ranges use the UBX gnssId:svId columns of Table 2, not the single-svid or NMEA numbering columns. GLONASS accepts 1–31 (32 and 255 are not valid satellite identities); SBAS accepts 120–158; QZSS accepts 1–10 (not 193–202). Out-of-range svId maps to satellite number zero with native ID preserved.
+
 Pseudorange and phase validity use trkStat bits 0 and 1 plus finiteness. Half-cycle flags are retained independently (bits 2 and 3); do not apply another half-cycle correction or infer cycle slips. Doppler and C/N0 have no dedicated validity flag in RAWX v1; finite values are marked available, not guaranteed physically good. Preserve Doppler sign (positive for approaching satellites). Standard-deviation low-nibble codes use the scales in the mathematical reference; carrier phase code 15 yields absent uncertainty, and code 0 yields zero reported sigma, not a usable positive variance. Receiver uncertainty is not the estimator stochastic model. Lock time is converted to seconds; saturation and continuity decisions belong to preprocessing.

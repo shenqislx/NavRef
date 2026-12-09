@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.8. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.9. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -366,13 +366,17 @@ A phase double-difference ambiguity is integer only under compatible signals, co
 
 Receiver-reported RAWX code, carrier phase and Doppler remain in meters, cycles and Hz, respectively. Positive Doppler denotes approach; the existing range-rate convention is $-\lambda D$. Let $n_p,n_\phi,n_D$ be the low four bits of the respective receiver uncertainty fields. Decode
 
-$
+$$
 \sigma_p=0.01\,2^{n_p}\;\mathrm{m},\qquad
 \sigma_\phi=0.004\,n_\phi\;\mathrm{cycles},\qquad
 \sigma_D=0.002\,2^{n_D}\;\mathrm{Hz}.
-$
+$$
 
 Phase uncertainty code 15 is unavailable. Code zero represents a reported zero phase uncertainty, not an admissible positive weighting variance. These are receiver indicators, not calibrated measurement covariances. No phase correction or new cycle-slip inference is performed. For the local receiver time label, round seconds of week to integer nanoseconds before adding the GPS week boundary; time quality remains Approximate, not calibrated. See GNSS conventions and data pipeline for the exact source-policy details.
+
+### RAWX receiver-applied corrections
+
+The F9 LAP 1.50 RAWX specification (Section 3.17.6.1, pp. 168–169) describes pseudorange output with the receiver's internal GLONASS inter-frequency-channel calibration already applied. Reported code and phase also include the receiver's clock resets, and subHalfCyc identifies a half-cycle subtraction already made to phase. Preserve the reported values. Do not apply those same channel-delay, clock-reset or half-cycle corrections a second time in observation models or preprocessing. Residual hardware biases, including receiver-dependent GLONASS biases in differential processing, may still require separately justified models or calibration. Retain reset and half-cycle flags for clock-state/arc continuity decisions; a reset flag alone does not quantify a clock jump or prove a phase slip. These conventions apply to this RAWX source, not automatically to other receivers or observation formats. See the linked interface description in GNSS conventions.
 
 ## 8. Smoothing baseline
 

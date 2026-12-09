@@ -176,6 +176,104 @@ TEST(Rawx, UnsupportedIdentitiesAndGlonassChannel) {
     EXPECT_EQ(result.records[4].signal_id, 22);
 }
 
+/** @brief Verify the UBX Table 2 satellite ranges, independent of NMEA and single-svid numbering. */
+TEST(Rawx, UbxSatelliteNumberBoundaries) {
+    struct Case {
+        std::uint8_t gnss_id;
+        std::uint8_t sv_id;
+        Constellation constellation;
+        std::uint16_t number;
+        std::uint8_t freq_id;
+    };
+    const Case cases[] = {
+        {6, 1, Constellation::Glonass, 1, 7},
+        {6, 31, Constellation::Glonass, 31, 7},
+        {6, 32, Constellation::Glonass, 0, 7},
+        {6, 255, Constellation::Glonass, 0, 7},
+        {1, 119, Constellation::Sbas, 0, 0},
+        {1, 120, Constellation::Sbas, 120, 0},
+        {1, 158, Constellation::Sbas, 158, 0},
+        {1, 159, Constellation::Sbas, 0, 0},
+        {5, 1, Constellation::Qzss, 1, 0},
+        {5, 10, Constellation::Qzss, 10, 0},
+        {5, 11, Constellation::Qzss, 0, 0},
+        {5, 193, Constellation::Qzss, 0, 0}
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(::testing::Message() << "gnssId=" << +item.gnss_id
+                                          << " svId=" << +item.sv_id);
+        auto frame = make_rawx();
+        frame.payload[36] = item.gnss_id;
+        frame.payload[37] = item.sv_id;
+        frame.payload[39] = item.freq_id;
+        const auto result = decode_rawx(frame, "r", "s");
+        ASSERT_EQ(result.epoch.observations.size(), 1u);
+        ASSERT_EQ(result.records.size(), 1u);
+        const auto& observation = result.epoch.observations.front();
+        EXPECT_EQ(observation.satellite.constellation, item.constellation);
+        EXPECT_EQ(observation.satellite.number, item.number);
+        EXPECT_EQ(observation.satellite.valid(), item.number != 0);
+        EXPECT_EQ(observation.has_supported_signal(),
+                  item.number != 0 && item.constellation != Constellation::Sbas);
+        EXPECT_EQ(result.records.front().sv_id, item.sv_id);
+    }
+}
+
+/** @brief Verify all deliberately unsupported Table 4 signals retain their native identity. */
+TEST(Rawx, UnsupportedTable4Signals) {
+    struct Case {
+        std::uint8_t gnss_id;
+        std::uint8_t sv_id;
+        std::uint8_t sig_id;
+    };
+    const Case cases[] = {
+        {1, 120, 0},
+        {2, 1, 8}, {2, 1, 9}, {2, 1, 10},
+        {3, 1, 2}, {3, 1, 3},
+        {5, 1, 1}, {5, 1, 4}, {5, 1, 5},
+        {7, 1, 0}
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(::testing::Message() << "gnssId=" << +item.gnss_id
+                                          << " sigId=" << +item.sig_id);
+        auto frame = make_rawx();
+        frame.payload[36] = item.gnss_id;
+        frame.payload[37] = item.sv_id;
+        frame.payload[38] = item.sig_id;
+        const auto result = decode_rawx(frame, "r", "s");
+        ASSERT_EQ(result.epoch.observations.size(), 1u);
+        ASSERT_EQ(result.records.size(), 1u);
+        const auto& observation = result.epoch.observations.front();
+        EXPECT_TRUE(observation.satellite.valid());
+        EXPECT_EQ(observation.signal, SignalId::Unknown);
+        EXPECT_FALSE(observation.has_supported_signal());
+        EXPECT_EQ(observation.native_signal_id, item.sig_id);
+        EXPECT_EQ(result.records.front().gnss_id, item.gnss_id);
+        EXPECT_EQ(result.records.front().sv_id, item.sv_id);
+        EXPECT_EQ(result.records.front().signal_id, item.sig_id);
+        EXPECT_EQ(observation.pseudorange_m.value, 22345678.125);
+        EXPECT_EQ(observation.carrier_phase_cycles.value, 117432100.5);
+    }
+}
+
+/** @brief Verify receiver-applied corrections are not repeated when decoding GLONASS RAWX. */
+TEST(Rawx, PreserveReceiverCorrectedMeasurements) {
+    auto frame = make_rawx();
+    frame.payload[36] = 6;
+    frame.payload[37] = 31;
+    frame.payload[38] = 0;
+    frame.payload[39] = 0;
+    const auto result = decode_rawx(frame, "r", "s");
+    ASSERT_EQ(result.epoch.observations.size(), 1u);
+    const auto& observation = result.epoch.observations.front();
+    EXPECT_TRUE(observation.has_supported_signal());
+    EXPECT_EQ(observation.frequency_channel, -7);
+    EXPECT_EQ(result.epoch.receiver_clock_reset, true);
+    EXPECT_EQ(observation.tracking.half_cycle_subtracted, true);
+    EXPECT_EQ(observation.pseudorange_m.value, 22345678.125);
+    EXPECT_EQ(observation.carrier_phase_cycles.value, 117432100.5);
+}
+
 /** @brief Verify flags do not erase raw measurements or conflate phase and Doppler validity. */
 TEST(Rawx, InvalidMeasurementsAndHalfCycle) {
     auto frame = make_rawx(2);
