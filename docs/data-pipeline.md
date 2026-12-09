@@ -91,3 +91,15 @@ The exact F9K firmware and available timing fields must be verified using a repr
 - `ChronosClockMapper` implements one calibrated affine clock segment; fitting anchors, counter unwrapping and segment validity remain outside this primitive.
 - `MeasurementTime` stores time provenance and quality. `ImuSample` retains per-axis time and measurement validity. `ImuIncrement` is a separate type. Completeness alone is not synchronization; no integration is implemented.
 - Implementation and test references: `src/core/gnss_time.cpp`, `src/core/chronos_clock_mapper.cpp`, `include/navref/core/observations.hpp`, `tests/core/gnss_time_test.cpp`, `tests/core/observations_test.cpp`.
+
+## Phase 1.1 UBX framing
+
+The protocol-neutral observation structures remain independent of the vendor protocol. The initial vendor I/O module is `navref::io::UbxReader`, an offline pull reader over a binary std::istream, and `UbxPayloadView`, a bounds-checked little-endian field reader.
+
+UBX frames consist of B5 62 synchronization bytes, class, ID, unsigned 16-bit little-endian payload length, payload, CK_A and CK_B. The checksum accumulates class through the last payload byte: initialize A=B=0, then A=(A+byte) mod 256 and B=(B+A) mod 256. Sync and checksum bytes are excluded. Reference: [u-blox F9 HPG L1L5 1.40 Interface Description, UBX protocol](https://content.u-blox.com/sites/default/files/documents/u-blox-F9-HPG-L1L5-1.40_InterfaceDescription_UBX-23006991.pdf). This is a framing reference, not an assertion that F9K uses identical message layouts.
+
+The reader returns checksum-valid frames with source-relative byte offsets, class/ID and raw payload. Unknown class/ID values are preserved; semantic dispatch by class/ID belongs to the next decoding layer. A successful candidate consumes the entire frame; a rejected candidate discards only its first byte and scans the retained lookahead, including after EOF. A configurable payload cap defaults to the wire maximum (65535). Buffer memory is bounded by one maximum frame, although pathological streams with many overlapping false preambles may require repeated checksum work. Mixed NMEA/RTCM/noise bytes are skipped, not decoded. Accidental checksum-valid candidates cannot be ruled out with a two-byte checksum. A lone trailing B5 is counted as a truncated candidate. Diagnostic counters describe candidates, not necessarily distinct corrupted physical messages. Non-EOF I/O failures throw.
+
+The payload view reads U1/U2/U4/U8, I1/I2/I4/I8, R4/R8 by offset without struct casts or alignment assumptions. Floating-point values require IEEE-754 and preserve nonfinite values for decoder-level validation. Bounds violations throw. The view borrows a stable payload vector. Neither frame validity nor scalar decoding establishes semantic measurement validity. Tests cover known bytes, frame boundaries, checksum recovery, corrupted length, EOF, maximum length, stream failure, signed fields, IEEE-754 and bounds checks.
+
+RXM-RAWX, NAV-PVT, ESF messages, receiver-specific dispatch, input indexing and actual F9K log validation remain deferred.

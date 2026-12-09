@@ -76,6 +76,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_experiment PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_library(navref_io STATIC src/io/ubx_reader.cpp src/io/ubx_payload.cpp)
+target_include_directories(navref_io PUBLIC "${PROJECT_SOURCE_DIR}/include")
+target_compile_features(navref_io PUBLIC cxx_std_17)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(navref_io PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_executable(navref apps/navref.cpp)
 target_link_libraries(navref PRIVATE navref_experiment CLI11::CLI11 fmt::fmt)
 
@@ -88,8 +95,9 @@ if(BUILD_TESTING)
         tests/math/so3_test.cpp
         tests/math/nav_state_test.cpp
         tests/experiment/experiment_test.cpp
+        tests/io/ubx_reader_test.cpp
     )
-    target_link_libraries(navref_tests PRIVATE navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
+    target_link_libraries(navref_tests PRIVATE navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)
     gtest_discover_tests(navref_tests)
     add_test(NAME cli_version COMMAND navref --version)

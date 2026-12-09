@@ -1,6 +1,6 @@
 # Naming Convention and Coding Style
 
-Status: accepted design v0.2. Names in the candidate glossary are not final APIs. Select concrete identifiers as each module is implemented.
+Status: accepted design v0.3. Names in the candidate glossary are not final APIs. Select concrete identifiers as each module is implemented.
 
 ## 1. Naming philosophy
 
@@ -94,3 +94,9 @@ Each algorithm change that alters math, assumptions, units, signs or numerical a
 4. Minimal configuration validation and diagnostics, then Phase 1 parser and standalone GNSS work.
 
 Only create directories and dependency declarations as needed. Keep commits reviewable. Build and test both configurations before claiming cross-platform support. No build, CI or algorithm implementation is included in this document.
+
+## 9. Git and pull-request workflow
+
+From Phase 1 onward, all changes to main (including code, documentation, tests, configuration and CI) must be introduced through a pull request. Never push directly to main or use an API to update the main ref. Start from the current main in a dedicated branch: feat/, fix/, refactor/, docs/, test/ or chore/ followed by a concise description.
+
+Open a PR targeting main with the scope, implementation decisions, theoretical changes if applicable, tests, CI status, and known limitations. All required CI jobs must pass. Obtain explicit repository-owner approval before merging; CI success alone does not authorize an agent to merge. Prefer squash merge and delete the completed branch after merge. Do not bypass repository protection rules. Record experiments and development discussions in issues or experiment artifacts rather than source comments.

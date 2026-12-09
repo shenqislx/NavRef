@@ -4,7 +4,7 @@
 
 NavRef aims to generate ground-truth-grade reference trajectories from native GNSS and inertial measurements recorded by the u-blox ZED-F9K module, using off-receiver tightly coupled sensor fusion, carrier-phase positioning, and offline smoothing.
 
-The project is in Phase 0 (engineering infrastructure). Navigation algorithms are not implemented yet. Reference trajectory accuracy must be validated against an independent reference system before the results can be treated as ground truth.
+The project is entering Phase 1 (standalone GNSS). Navigation algorithms are not implemented yet. Reference trajectory accuracy must be validated against an independent reference system before the results can be treated as ground truth.
 
 ## Programming language and tooling
 
@@ -44,7 +44,9 @@ Use the `release` preset for optimized builds. The CLI exposes help, version, va
 
 - Strict initial YAML configuration, SHA-256 input identities, structured logs and preparation manifests.
 
-No UBX/RINEX parser, clock calibration, INS propagation or navigation solver is implemented yet.
+- UBX binary framing, checksum validation, source offsets and safe little-endian payload field access.
+
+No message-specific UBX decoder, RINEX parser, clock calibration, INS propagation or navigation solver is implemented yet.
 
 ## Prepare an experiment
 
