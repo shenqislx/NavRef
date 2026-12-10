@@ -20,7 +20,8 @@ struct SppPathTerms {
 };
 using SppPathEvaluator = std::function<std::optional<SppPathTerms>(const gnss::EpochProductLink&)>;
 /* Absolute independent code sigma in metres (excluding explicit receiver
- * calibration residual), evaluated at outer screening boundaries. */
+ * calibration residual and, for a filtered ionosphere context, its ionosphere
+ * error), evaluated at outer screening boundaries. */
 using SppNoiseEvaluator = std::function<std::optional<double>(const gnss::EpochProductLink&)>;
 /* Correlated noise terms evaluated at outer screening boundaries, with the
  * deterministic correction's independence provenance and replacement budgets. */
@@ -28,7 +29,8 @@ using SppStochasticEvaluator = std::function<gnss::CodeNoiseResult(const gnss::E
     const gnss::CodeCorrectionContext&)>;
 
 enum class SppExclusionReason { MissingPath, InvalidWeight, PredictionFailure, DuplicateSatellite,
-    DuplicateFrequency, UncalibratedReceiverBias, UnsupportedCorrectionProvenance };
+    DuplicateFrequency, UncalibratedReceiverBias, UnsupportedCorrectionProvenance,
+    RedundantIonosphereFreeCode };
 
 struct SppReceiverBiasCalibration {
     std::string source_id;
@@ -112,6 +114,9 @@ struct SppResult {
     std::size_t context_refreshes{0};
     std::optional<SppSolution> solution;
     std::vector<gnss::CodeNoiseTerms> accepted_noise;
+    std::vector<gnss::CodeCorrectionContext> accepted_correction_contexts;
+    std::vector<gnss::IonosphereCovarianceDiagnostic> ionosphere_covariance_diagnostics;
+    std::vector<gnss::IonosphereCovarianceDiagnostic> final_ionosphere_covariance_diagnostics;
     std::vector<SppNoiseDiagnostic> noise_diagnostics;
     std::vector<SppNoiseDiagnostic> final_noise_diagnostics;
     std::vector<SppExclusion> final_screen_exclusions;

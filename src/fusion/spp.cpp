@@ -66,11 +66,15 @@ std::optional<std::pair<double,double>> receiver_bias(SignalId signal,GnssTime t
     return std::make_pair(b.additive_range_bias_m,b.residual_sigma_m);
 }
 
-/** @brief Check a supported independent correction, including explicit neglected delay.
- * @param terms Path terms. @return True when independence contract is satisfied. */
-bool valid_provenance(const SppPathTerms& terms) {
+/** @brief Check correction validity and exact filtered delay/epoch/receiver binding.
+ * @param terms Path terms. @param sat Satellite. @param epoch Reception GPST.
+ * @param receiver Receiver identity. @return True for an admissible correction. */
+bool valid_provenance(const SppPathTerms& terms,SatelliteId sat,GnssTime epoch,const std::string& receiver) {
     const auto& c=terms.correction_context;
-    if(!independent_code_correction(c)) return false;
+    if(!valid_code_correction(c)) return false;
+    if(c.filtered) return c.filtered->satellite==sat && c.filtered->time==epoch &&
+        c.filtered->receiver_id==receiver && terms.corrections.ionosphere_l1_m &&
+        *terms.corrections.ionosphere_l1_m==c.filtered->delay_l1_m;
     if(c.ionosphere_source==IonosphereCorrectionSource::ExplicitlyNeglected)
         return terms.corrections.ionosphere_l1_m && *terms.corrections.ionosphere_l1_m==0.0 &&
             c.slant_iono_l1_sigma_m && *c.slant_iono_l1_sigma_m>0;
@@ -81,7 +85,8 @@ bool valid_provenance(const SppPathTerms& terms) {
  * @param a Frozen provenance. @param b Trial provenance. @return Same correction sources. */
 bool same_provenance(const CodeCorrectionContext& a,const CodeCorrectionContext& b) {
     return a.ionosphere_source==b.ionosphere_source &&
-        a.ionosphere_source_id==b.ionosphere_source_id && a.troposphere_source_id==b.troposphere_source_id;
+        a.ionosphere_source_id==b.ionosphere_source_id && a.troposphere_source_id==b.troposphere_source_id &&
+        a.filtered.has_value()==b.filtered.has_value() && (!a.filtered || same_filtered_ionosphere(*a.filtered,*b.filtered));
 }
 
 struct ScreenedEpoch {
@@ -90,6 +95,8 @@ struct ScreenedEpoch {
     std::vector<CodeCorrectionContext> contexts;
     std::vector<double> bias_means;
     std::vector<SppNoiseDiagnostic> diagnostics;
+    std::vector<IonosphereCovarianceDiagnostic> ionosphere_diagnostics;
+    std::string receiver_id;
     std::vector<SppExclusion> exclusions;
     std::optional<Eigen::MatrixXd> R;
     std::optional<estimation::MeasurementWhitening> whitening;
@@ -106,6 +113,7 @@ struct ScreenedEpoch {
 ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductPlan& pool,double clock,
     const SppPathEvaluator& path,const SppStochasticEvaluator& noise,bool multicode,const SppPolicy& policy) {
     ScreenedEpoch out;
+    out.receiver_id=policy.receiver_id;
     std::vector<std::size_t> indices;
     std::set<SatelliteId> satellites;
     std::set<std::pair<SatelliteId,int>> bands;
@@ -122,7 +130,7 @@ ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductPlan& pool
             out.exclusions.push_back({o.satellite,o.signal,SppExclusionReason::MissingPath,ObservationStatus::MissingPathCorrection});
             continue;
         }
-        if(!valid_provenance(*terms)) {
+        if(!valid_provenance(*terms,o.satellite,pool.reception_time(),policy.receiver_id)) {
             out.exclusions.push_back({o.satellite,o.signal,SppExclusionReason::UnsupportedCorrectionProvenance,std::nullopt});
             continue;
         }
@@ -139,7 +147,13 @@ ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductPlan& pool
                 report.status=CodeNoiseStatus::InvalidInput;report.terms.reset();
             } else {
                 report.terms->receiver_bias_loading_m=bias->second;
-                if(!assemble_code_covariance({*report.terms})) {
+                const auto& c=terms->correction_context.filtered;
+                // Path owns the coupling. A callback may not add an independent
+                // copy of the filtered ionosphere uncertainty.
+                const bool mismatch=report.terms->filtered_ionosphere &&
+                    (!c || !same_filtered_ionosphere(*report.terms->filtered_ionosphere,*c));
+                report.terms->filtered_ionosphere=c;
+                if(mismatch || !assemble_code_covariance({*report.terms})) {
                     report.status=CodeNoiseStatus::InvalidInput;report.terms.reset();
                 }
             }
@@ -163,10 +177,46 @@ ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductPlan& pool
     }
     out.distinct_satellites=satellites.size();
     if(satellites.size()<4) return out;
+    out.R=assemble_code_covariance(out.noise,&out.ionosphere_diagnostics);
+    if(!out.R) {out.status=SppStatus::InvalidCovariance;return out;}
+    // A direct GF-code anchor makes the two corrected paired codes the same
+    // information direction in the common-geometry approximation. Retain
+    // the first preferred code using the already propagated marginal R.
+    std::vector<std::size_t> keep;
+    std::set<SatelliteId> direct_anchor_retained;
+    for(std::size_t i=0;i<out.noise.size();++i) {
+        const auto& row=out.noise[i];
+        const auto& c=row.filtered_ionosphere;
+        const bool pair_code=c && (row.signal==SignalId::GpsL1Ca || row.signal==c->l5_signal);
+        const bool direct=pair_code && std::abs(1-kGpsL1L5Kappa*c->current_code_sensitivity)<=1e-12 &&
+            c->initialized_this_epoch;
+        if(direct && !direct_anchor_retained.insert(row.satellite).second) {
+            out.exclusions.push_back({row.satellite,row.signal,
+                SppExclusionReason::RedundantIonosphereFreeCode,std::nullopt});
+            continue;
+        }
+        keep.push_back(i);
+    }
+    if(keep.size()!=out.noise.size()) {
+        const auto n=static_cast<Eigen::Index>(keep.size());
+        Eigen::MatrixXd marginal(n,n);
+        std::vector<std::size_t> selected;
+        std::vector<CodeNoiseTerms> selected_noise;
+        std::vector<CodeCorrectionContext> selected_contexts;
+        std::vector<double> selected_bias;
+        for(Eigen::Index i=0;i<n;++i) {
+            const auto k=keep[static_cast<std::size_t>(i)];
+            selected.push_back(indices[k]);selected_noise.push_back(out.noise[k]);
+            selected_contexts.push_back(out.contexts[k]);selected_bias.push_back(out.bias_means[k]);
+            for(Eigen::Index j=0;j<n;++j) marginal(i,j)=(*out.R)(k,keep[static_cast<std::size_t>(j)]);
+        }
+        indices=std::move(selected);out.noise=std::move(selected_noise);
+        out.contexts=std::move(selected_contexts);out.bias_means=std::move(selected_bias);
+        out.R=std::move(marginal);
+    }
     out.plan=selector.restrict_links(pool,indices);
     if(!out.plan) {out.status=SppStatus::LocalContextChanged;return out;}
-    out.R=assemble_code_covariance(out.noise);
-    if(out.R) out.whitening=estimation::make_measurement_whitening(*out.R,policy.wls.measurement_covariance);
+    out.whitening=estimation::make_measurement_whitening(*out.R,policy.wls.measurement_covariance);
     if(!out.whitening) {out.status=SppStatus::InvalidCovariance;return out;}
     out.status=SppStatus::Success;return out;
 }
@@ -204,7 +254,8 @@ std::optional<Linearization> linearize(const EpochProductPlan& plan,
         const auto row=static_cast<std::size_t>(i);
         const auto& link=plan.links()[row];
         auto terms=path(link);
-        if(!terms || !valid_terms(*terms) || !valid_provenance(*terms) ||
+        if(!terms || !valid_terms(*terms) || !valid_provenance(*terms,link.request.observation.satellite,
+           plan.reception_time(),model.receiver_id) ||
            !same_provenance(model.contexts[row],terms->correction_context)) return std::nullopt;
         terms->corrections.other_code_m+=model.bias_means[row];
         const auto p=predict_epoch_link(link,{clock},terms->corrections,std::nullopt).pseudorange;
@@ -289,6 +340,8 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
     auto model=screen(selector,initial,clock,path,noise,multicode,policy);
     for(;;) {
         result.accepted_noise=model.noise;
+        result.accepted_correction_contexts=model.contexts;
+        result.ionosphere_covariance_diagnostics=model.ionosphere_diagnostics;
         result.noise_diagnostics=model.diagnostics;
         result.exclusions=model.exclusions;
         if(model.status!=SppStatus::Success) {result.status=model.status;return result;}
@@ -310,6 +363,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 ScreenedEpoch final_model;
                 if(refreshed.plan) final_model=screen(selector,*refreshed.plan,clock,path,noise,multicode,policy);
                 result.final_noise_diagnostics=final_model.diagnostics;
+                result.final_ionosphere_covariance_diagnostics=final_model.ionosphere_diagnostics;
                 result.final_screen_exclusions=final_model.exclusions;
                 result.final_relative_covariance_change=covariance_change(model,final_model);
                 result.final_weight_consistent=result.final_relative_covariance_change &&

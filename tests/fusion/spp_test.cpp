@@ -505,6 +505,60 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     for(const auto& e:rejected.exclusions)
         EXPECT_EQ(e.reason,fusion::SppExclusionReason::UnsupportedCorrectionProvenance);
 
+    // The actual filter estimates can be shared by L1/L5 code at the same epoch.
+    const auto filtered_path=[&](const EpochProductLink& link) {
+        auto p=path(link);
+        const auto sat=link.request.observation.satellite;
+        const double g=0.02/kGpsL1L5Kappa;
+        IonosphereEstimate e{t,1,5.0,0,0,Eigen::Matrix3d::Zero(),
+            IonosphereAnchor::ExternalPrior,"synthetic-gim","synthetic-gf",g,false,2.0,
+            "synthetic",sat,SignalId::GpsL5Q};
+        e.covariance(0,0)=0.36+g*g*2.0;
+        p->correction_context=filtered_ionosphere_context(e,"synthetic-kf","synthetic-tropo");
+        return p;
+    };
+    auto filtered_selector=selector(ProductMode::Precise,b);
+    const auto filtered=fusion::solve_spp_epoch_correlated(filtered_selector,t,t,seed,0,requests,
+        filtered_path,noise,spp_policy);
+    ASSERT_EQ(filtered.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(filtered.solution);
+    EXPECT_EQ(filtered.solution->rows.size(),12u);
+    EXPECT_LT((filtered.solution->position_ecef_m-truth).norm(),1e-3);
+    EXPECT_EQ(filtered.ionosphere_covariance_diagnostics.size(),6u);
+    for(const auto& d:filtered.ionosphere_covariance_diagnostics)
+        EXPECT_EQ(d.method,IonosphereCovarianceMethod::MatchedPairPropagation);
+    EXPECT_FALSE(filtered.solution->measurement_covariance_m2.isApprox(R,1e-6));
+
+    const auto initialized_path=[&](const EpochProductLink& link) {
+        auto p=filtered_path(link);
+        auto& c=*p->correction_context.filtered;
+        c.current_code_sensitivity=1/kGpsL1L5Kappa;
+        c.posterior_variance_m2=2/(kGpsL1L5Kappa*kGpsL1L5Kappa);
+        c.initialized_this_epoch=true;
+        return p;
+    };
+    auto init_selector=selector(ProductMode::Precise,b);
+    const auto init=fusion::solve_spp_epoch_correlated(init_selector,t,t,seed,0,requests,
+        initialized_path,noise,spp_policy);
+    ASSERT_EQ(init.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(init.solution);
+    EXPECT_EQ(init.solution->rows.size(),6u);
+    EXPECT_LT((init.solution->position_ecef_m-truth).norm(),1e-3);
+    EXPECT_EQ(std::count_if(init.exclusions.begin(),init.exclusions.end(),[](const auto& e){
+        return e.reason==fusion::SppExclusionReason::RedundantIonosphereFreeCode;
+    }),6);
+    // Unknown provenance alone is not a hard rejection.
+    auto unknown_selector=selector(ProductMode::Precise,b);
+    const auto unknown_path=[&](const EpochProductLink& link) {
+        auto p=path(link);p->correction_context={};return p;
+    };
+    const auto unknown=fusion::solve_spp_epoch_correlated(unknown_selector,t,t,seed,0,requests,
+        unknown_path,noise,spp_policy);
+    ASSERT_EQ(unknown.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(unknown.solution);
+    EXPECT_EQ(unknown.solution->rows.size(),12u);
+    EXPECT_EQ(unknown.accepted_correction_contexts[0].ionosphere_source,IonosphereCorrectionSource::Unknown);
+
     // A masked link may re-enter ONLY at an outer boundary, and weights may change.
     auto reweighted=selector(ProductMode::Precise,b);
     const auto moving_noise=[&](const EpochProductLink& link,const CodeCorrectionContext& context) {

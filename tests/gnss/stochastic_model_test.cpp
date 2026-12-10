@@ -63,7 +63,7 @@ TEST(StochasticModel, CommonSources) {
     EXPECT_TRUE(assemble_code_covariance({other}));
 }
 
-/** @brief Reject endogenous/unknown ionosphere corrections and verify source-specific overrides. */
+/** @brief Reject unsupported endogenous ionosphere corrections and verify source-specific overrides. */
 TEST(StochasticModel, IonosphereProvenanceAndIndependentMappings) {
     auto c=kIndependent;
     auto p=CodeNoisePolicy{};
@@ -96,6 +96,8 @@ TEST(StochasticModel, IonosphereProvenanceAndIndependentMappings) {
         EXPECT_EQ(evaluate_code_noise(o,e,ProductMode::Precise,c,p).status,
             CodeNoiseStatus::UnsupportedCorrectionProvenance);
     }
+    c={};
+    EXPECT_EQ(evaluate_code_noise(o,e,ProductMode::Precise,c,p).status,CodeNoiseStatus::Success);
 }
 
 /** @brief Receiver calibration residual is shared across satellites, not independent row noise. */
