@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.19. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.20. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -733,6 +733,38 @@ F(a+b)=F(b)F(a),\qquad Q(a+b)=F(b)Q(a)F(b)^T+Q(b).
 $$
 
 Thus inserting empty epochs or processing one larger time interval gives the same recovered prediction in exact arithmetic, provided no intervening discontinuity evidence or arc expiry is present. Saturated counters and a passing innovation gate do not prove uninterrupted tracking. Prediction horizon, arc horizon and NIS limits are engineering policies, not statistical guarantees. This forward-only filter consumes only current/past receiver observations, although final GIM may itself be noncausal relative to recording. Comprehensive unflagged-slip detection, robust loss models beyond scalar gating, shared receiver DCB states, cross-arc/product uncertainty and backward smoothing are deferred. The conditional covariance cannot be inserted as independent noise alongside its own source PR/CP in a navigation filter.
+
+### Native precise orbit and clock interpolation (Phase 1.5.3a)
+
+The SP3 positions are Cartesian coordinates in the declared terrestrial frame, converted from km to m. They are not yet converted to the broadcast model's antenna reference. For a query GPST epoch $t$, scale node times by the declared sampling interval $s$:
+
+$$
+x_i=(t_i-t)/s.
+$$
+
+Build vector Newton divided differences $d_i$ in-place from the position samples. For distinct ordered nodes the polynomial is
+
+$$
+p(x)=d_0+(x-x_0)(d_1+\cdots+(x-x_{n-2})d_{n-1}).
+$$
+
+Evaluate at $x=0$ by nested multiplication. If the current suffix is $(p,p',p'')$, prepending coefficient $d_i$ and factor $a=x-x_i$ gives
+
+$$
+p_{\rm new}=d_i+ap,\quad p'_{\rm new}=p+ap',\quad
+p''_{\rm new}=2p'+ap''.
+$$
+
+Therefore native ECEF coordinate velocity and acceleration are $p'(0)/s$ and $p''(0)/s^2$. No finite-difference step, no extra Earth rotation term and no reception-time Sagnac are used in this interpolation. The default local stencil has nine nodes (degree at most eight), supports odd counts 3–11, and is clamped to the source file's available interval. It must contain the query; all nodes must be available and free of maneuver/predicted-orbit flags. Adjacent time intervals must agree with the declared cadence within $10^{-6}$ s and obey the configured maximum. No extrapolation or cross-file interpolation. Local stencil changes can introduce derivative discontinuities; validate on real products before high-precision use.
+
+For CLK bracket $t_a\le t\le t_b$, use native satellite clock bias $b$ in seconds and
+
+$$
+\alpha=\frac{t-t_a}{t_b-t_a},\quad b(t)=(1-\alpha)b_a+\alpha b_b,\quad
+\dot b(t)=\frac{b_b-b_a}{t_b-t_a}.
+$$
+
+Exact interior nodes use the right derivative, the last node the left derivative. Require an eligible segment, including gap and clock-jump checks and conservative rejection of overlap with a flagged SP3 clock-event interval. The clock slope is a piecewise-constant interpolation derivative, not a guarantee of true oscillator drift. Optional sigma is interpolated linearly as an indicator only. The native clock is not the observation-model clock until its relativity convention, clock datum and signal bias compatibility are resolved. For example, if the product excludes the periodic relativity term and its position/velocity reference supports it, the usual correction is $-2r^Tv/c^2$, with derivative $-2(v^Tv+r^Ta)/c^2$; no such correction is automatically applied here. Verify the product convention and avoid double correction. The later integration must also reconcile satellite antenna reference and terrestrial frame. Reference: [IGS SP3-d](https://files.igs.org/pub/data/format/sp3d.pdf) and [IGS format directory](https://files.igs.org/pub/data/format/).
 
 ## 8. Smoothing baseline
 

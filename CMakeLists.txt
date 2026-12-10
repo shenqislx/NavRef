@@ -76,7 +76,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_experiment PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(navref_io STATIC src/io/ubx_reader.cpp src/io/ubx_payload.cpp src/io/ubx_rawx.cpp src/io/rinex_nav.cpp src/io/ionex_reader.cpp)
+add_library(navref_io STATIC src/io/ubx_reader.cpp src/io/ubx_payload.cpp src/io/ubx_rawx.cpp src/io/rinex_nav.cpp src/io/ionex_reader.cpp src/io/precise_products_reader.cpp)
 target_link_libraries(navref_io PUBLIC navref_core)
 target_include_directories(navref_io PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_features(navref_io PUBLIC cxx_std_17)
@@ -84,7 +84,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_io PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(navref_gnss STATIC src/gnss/oracle.cpp src/gnss/signal_bias_store.cpp src/gnss/observation_model.cpp src/gnss/gim.cpp src/gnss/ionosphere.cpp)
+add_library(navref_gnss STATIC src/gnss/oracle.cpp src/gnss/signal_bias_store.cpp src/gnss/observation_model.cpp src/gnss/gim.cpp src/gnss/ionosphere.cpp src/gnss/precise_products.cpp)
 target_link_libraries(navref_gnss PUBLIC navref_core)
 target_compile_features(navref_gnss PUBLIC cxx_std_17)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
@@ -110,6 +110,7 @@ if(BUILD_TESTING)
         tests/gnss/observation_model_test.cpp
         tests/gnss/gim_test.cpp
         tests/gnss/ionosphere_test.cpp
+        tests/gnss/precise_products_test.cpp
     )
     target_link_libraries(navref_tests PRIVATE navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)

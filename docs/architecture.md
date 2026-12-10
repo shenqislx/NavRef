@@ -128,10 +128,12 @@ Phase 1 includes the following ordered workstreams after the broadcast observati
 
 - 1.5.2a: IONEX GIM and baseline atmosphere.
 - 1.5.2b: Bias-aware dual-frequency ionosphere preprocessing and estimation.
-- 1.5.3: Precise orbit/clock and compatible observable bias products, including explicit Precise-to-Broadcast fallback.
+- 1.5.3a: Native SP3/CLK readers and interpolation.
+- 1.5.3b: Bias-SINEX OSB/DCB ingestion and clock/bias datum compatibility.
+- 1.5.3c: Common observation-model integration and explicit Precise-to-Broadcast fallback.
 - 1.6–1.8: WLS SPP, Doppler velocity and NAV-PVT comparison.
 
-Phase 1.5.3 is an accepted planned requirement, not an implemented capability. Generalize the current broadcast-specific geometry context to an orbit/clock provider and compatible bias provider; share one physical observation model. Provide exactly two user-facing product modes: Broadcast (LNAV-first with CNAV TGD/ISC metadata) and Precise Orbit & Clock (SP3 + CLK + compatible OSB/DCB). Precise mode may explicitly degrade to Broadcast, including all associated clock and code-bias conventions; Broadcast mode must not automatically upgrade to Precise. Do not introduce a third hybrid product mode or silently mix incompatible products. See GNSS conventions and experiment protocol.
+Phase 1.5.3a implements only native orbit/clock input and interpolation. The complete product modes are an accepted planned requirement, not an implemented capability. Generalize the current broadcast-specific geometry context to an orbit/clock provider and compatible bias provider; share one physical observation model. Provide exactly two user-facing product modes: Broadcast (LNAV-first with CNAV TGD/ISC metadata) and Precise Orbit & Clock (SP3 + CLK + compatible OSB/DCB). Precise mode may explicitly degrade to Broadcast, including all associated clock and code-bias conventions; Broadcast mode must not automatically upgrade to Precise. Do not introduce a third hybrid product mode or silently mix incompatible products. See GNSS conventions and experiment protocol.
 
 Validation and regression tests are required throughout the phases, not only at the end.
 
