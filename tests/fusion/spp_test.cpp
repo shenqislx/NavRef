@@ -351,6 +351,8 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     for(std::size_t i=0;i<directions.size();++i) {
         auto r=code();
         r.observation.satellite.number=static_cast<decltype(kSat.number)>(i+1);
+        r.observation.pseudorange_m.standard_deviation=1.0;
+        r.observation.cn0_dbhz={45.0,MeasurementStatus::Valid,{}};
         const auto sat=r.observation.satellite;
         const Eigen::Vector3d pos=truth+directions[i]*22000000.0;
         const Eigen::Vector3d grad=0.02*directions[(i+1)%directions.size()];
@@ -396,11 +398,15 @@ TEST(Spp, PreciseCorrelatedMulticode) {
         return fusion::SppPathTerms{c,grad};
     };
     std::size_t weight_calls=0;
-    const auto noise=[&](const EpochProductLink& link)->std::optional<CodeNoiseTerms>{
+    CodeNoisePolicy noise_policy;
+    noise_policy.multipath_zenith_sigma_m=0;
+    noise_policy.precise={1.5,0.5,0.3,0};
+    /* This synthetic geometry includes below-horizon directions by construction.
+     * Inject a common external elevation to isolate the stochastic model math. */
+    constexpr double elevation=0.523598775598298873;
+    const auto noise=[&](const EpochProductLink& link){
         ++weight_calls;
-        const auto& o=link.request.observation;
-        const double gamma=o.signal==SignalId::GpsL1Ca?1.0:std::pow(1575420000.0/1176450000.0,2);
-        return CodeNoiseTerms{o.satellite,o.signal,1.0,0,0,1.5,0.5,0.3*gamma};
+        return evaluate_code_noise(link.request.observation,elevation,ProductMode::Precise,noise_policy);
     };
     const auto t=at(150).add_ns(73384000);
     const auto r=fusion::solve_spp_epoch_correlated(s,t,t,seed,0,requests,path,noise);
@@ -431,7 +437,10 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     const auto& R=r.solution->measurement_covariance_m2;
     ASSERT_EQ(R.rows(),12);
     const double gamma=std::pow(1575420000.0/1176450000.0,2);
-    EXPECT_NEAR(R(0,1),1.5*1.5+0.5*0.5+0.3*0.3*gamma,1e-12);
+    EXPECT_NEAR(R(0,1),1.5*1.5+1.0*1.0+0.6*0.6*gamma,1e-12);
+    ASSERT_EQ(r.noise_diagnostics.size(),12u);
+    EXPECT_TRUE(r.noise_diagnostics[0].result.used_receiver_sigma);
+    EXPECT_TRUE(r.noise_diagnostics[0].result.used_cn0);
     EXPECT_EQ(R(0,2),0.0);
     const Eigen::Matrix4d expected=(H.transpose()*R.ldlt().solve(H)).ldlt().solve(Eigen::Matrix4d::Identity());
     EXPECT_TRUE(r.solution->covariance.isApprox(expected,1e-6));

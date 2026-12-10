@@ -128,12 +128,13 @@ std::optional<Eigen::MatrixXd> assemble_code_covariance(const std::vector<CodeNo
     for(Eigen::Index i=0;i<n;++i) {
         const auto& a=rows[static_cast<std::size_t>(i)];
         if(!supported(a.satellite,a.signal) || !seen.emplace(a.satellite,a.signal).second ||
-           !nonnegative(a.tracking_sigma_m) || a.tracking_sigma_m<=0 ||
+           !nonnegative(a.tracking_sigma_m) || !nonnegative(a.external_independent_sigma_m) ||
            !nonnegative(a.multipath_sigma_m) || !nonnegative(a.independent_bias_sigma_m) ||
            !nonnegative(a.orbit_clock_loading_m) || !nonnegative(a.tropo_loading_m) ||
            !nonnegative(a.iono_loading_m)) return std::nullopt;
         const double independent=a.tracking_sigma_m*a.tracking_sigma_m+
-            a.multipath_sigma_m*a.multipath_sigma_m+a.independent_bias_sigma_m*a.independent_bias_sigma_m;
+            a.multipath_sigma_m*a.multipath_sigma_m+a.independent_bias_sigma_m*a.independent_bias_sigma_m+
+            a.external_independent_sigma_m*a.external_independent_sigma_m;
         if(!std::isfinite(independent) || independent<=0.0) return std::nullopt;
         R(i,i)=independent;
         for(Eigen::Index j=0;j<=i;++j) {

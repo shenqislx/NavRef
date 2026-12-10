@@ -53,8 +53,10 @@ TEST(StochasticModel, CommonSources) {
     EXPECT_EQ((*R)(0,2),0.0);EXPECT_EQ((*R)(1,2),0.0);
     EXPECT_EQ((*R)(0,1),(*R)(1,0));
     EXPECT_FALSE(assemble_code_covariance({x,x}));
-    other.tracking_sigma_m=0;
+    other.tracking_sigma_m=0;other.multipath_sigma_m=0;other.independent_bias_sigma_m=0;
     EXPECT_FALSE(assemble_code_covariance({other}));
+    other.external_independent_sigma_m=2;
+    EXPECT_TRUE(assemble_code_covariance({other}));
 }
 
 }

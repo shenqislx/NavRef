@@ -146,9 +146,15 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
             result.exclusions.push_back({o.satellite,o.signal,SppExclusionReason::PredictionFailure,p.status});
             continue;
         }
-        const auto weight=noise(link);
-        if(!weight || !(weight->satellite==o.satellite) || weight->signal!=o.signal ||
-           !assemble_code_covariance({*weight})) {
+        auto report=noise(link);
+        if(report.status==CodeNoiseStatus::Success &&
+           (!report.terms || !(report.terms->satellite==o.satellite) ||
+            report.terms->signal!=o.signal || !assemble_code_covariance({*report.terms}))) {
+            report.status=CodeNoiseStatus::InvalidInput;
+            report.terms.reset();
+        }
+        result.noise_diagnostics.push_back({o.satellite,o.signal,report});
+        if(report.status!=CodeNoiseStatus::Success || !report.terms) {
             result.exclusions.push_back({o.satellite,o.signal,SppExclusionReason::InvalidWeight,std::nullopt});
             continue;
         }
@@ -157,7 +163,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
             continue;
         }
         indices.push_back(i);
-        noise_rows.push_back(*weight);
+        noise_rows.push_back(*report.terms);
         satellites.insert(o.satellite);
     }
     if(satellites.size()<4) {result.status=SppStatus::InsufficientCode;return result;}
@@ -250,11 +256,14 @@ SppResult solve_spp_epoch(EpochProductSelector& selector,GnssTime reception,Gnss
     const std::vector<EpochLinkRequest>& requests,const SppPathEvaluator& path,
     const SppNoiseEvaluator& noise,const SppPolicy& policy) {
     if(!noise) return {};
-    const SppStochasticEvaluator adapter=[&](const EpochProductLink& link)->std::optional<CodeNoiseTerms>{
+    const SppStochasticEvaluator adapter=[&](const EpochProductLink& link){
         const auto sigma=noise(link);
-        if(!sigma) return std::nullopt;
-        return CodeNoiseTerms{link.request.observation.satellite,link.request.observation.signal,
-            *sigma,0,0,0,0,0};
+        CodeNoiseResult report;
+        if(!sigma || !std::isfinite(*sigma) || *sigma<=0) return report;
+        report.status=CodeNoiseStatus::Success;
+        report.terms=CodeNoiseTerms{link.request.observation.satellite,link.request.observation.signal,
+            0,0,0,0,0,0,*sigma};
+        return report;
     };
     return solve_spp_impl(selector,reception,available_at,seed,clock_seed_m,requests,path,
         adapter,policy.allow_independent_multicode,policy);

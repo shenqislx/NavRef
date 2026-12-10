@@ -50,6 +50,8 @@ struct CodeNoiseTerms {
     double orbit_clock_loading_m;
     double tropo_loading_m;
     double iono_loading_m;
+    /* Absolute externally supplied independent uncertainty, not tracking noise. */
+    double external_independent_sigma_m{0.0};
 };
 
 struct CodeNoiseResult {

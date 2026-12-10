@@ -21,7 +21,7 @@ using SppPathEvaluator = std::function<std::optional<SppPathTerms>(const gnss::E
 /* Absolute independent code sigma in metres, evaluated once at initialization. */
 using SppNoiseEvaluator = std::function<std::optional<double>(const gnss::EpochProductLink&)>;
 /* Correlated noise terms evaluated once, in the accepted link order. */
-using SppStochasticEvaluator = std::function<std::optional<gnss::CodeNoiseTerms>(const gnss::EpochProductLink&)>;
+using SppStochasticEvaluator = std::function<gnss::CodeNoiseResult(const gnss::EpochProductLink&)>;
 
 enum class SppExclusionReason { MissingPath, InvalidWeight, PredictionFailure, DuplicateSatellite };
 
@@ -54,6 +54,12 @@ struct SppExclusion {
     std::optional<gnss::ObservationStatus> status;
 };
 
+struct SppNoiseDiagnostic {
+    SatelliteId satellite;
+    SignalId signal;
+    gnss::CodeNoiseResult result;
+};
+
 struct SppSolution {
     Eigen::Vector3d position_ecef_m;
     double clock_bias_m;
@@ -80,6 +86,7 @@ struct SppResult {
     std::size_t context_refreshes{0};
     std::optional<SppSolution> solution;
     std::vector<gnss::CodeNoiseTerms> accepted_noise;
+    std::vector<SppNoiseDiagnostic> noise_diagnostics;
 };
 
 /* GPS code-only four-state SPP, with caller-provided seed, corrections and
