@@ -97,6 +97,8 @@ struct InnovationDiagnostics {
     double variance_m2;
     double nis;
     MeasurementUpdateStatus status;
+    /* Gain of an accepted update, absent for rejected/failed updates. */
+    std::optional<Eigen::Vector3d> gain;
 };
 
 struct IonosphereEstimate {
@@ -109,6 +111,14 @@ struct IonosphereEstimate {
     IonosphereAnchor anchor;
     std::string anchor_source;
     std::optional<std::string> code_source;
+    /* Conditional derivative of final L1 delay wrt current raw GF P5-P1.
+     * Holds the update/arc acceptance decisions and gains fixed. */
+    double current_code_sensitivity{0.0};
+    bool initialized_this_epoch{false};
+    std::optional<double> current_gf_code_variance_m2;
+    std::string receiver_id;
+    SatelliteId satellite;
+    SignalId l5_signal{SignalId::Unknown};
 };
 
 struct IonosphereResult {

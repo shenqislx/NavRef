@@ -289,6 +289,7 @@ std::optional<InnovationDiagnostics> measurement_update(
     }
     mean = next_mean;
     covariance = next_covariance;
+    diagnostic.gain = gain;
     return diagnostic;
 }
 
@@ -440,12 +441,17 @@ IonosphereResult IonosphereFilter::process_epoch(
 
     std::optional<InnovationDiagnostics> code_innovation, phase_innovation;
     std::optional<std::string> code_source;
+    double current_code_sensitivity=0.0;
+    bool initialized_this_epoch=false;
+    std::optional<double> current_gf_code_variance;
     const auto result = [&](IonosphereStatus status, bool include_estimate) {
         std::optional<IonosphereEstimate> estimate;
         if (include_estimate) {
             const auto& s = *state_;
             estimate = IonosphereEstimate{sample.time, arc_id_, s.mean[0], s.mean[1],
-                s.mean[2], s.covariance, s.anchor, s.anchor_source, code_source};
+                s.mean[2], s.covariance, s.anchor, s.anchor_source, code_source,
+                current_code_sensitivity, initialized_this_epoch, current_gf_code_variance,
+                receiver_id_, satellite_, l5_signal_};
         }
         return IonosphereResult{status, last_valid_phase_ ?
             std::optional<std::uint64_t>(arc_id_) : std::nullopt,
@@ -505,8 +511,11 @@ IonosphereResult IonosphereFilter::process_epoch(
         initial.covariance(1,1) = policy_.initial_rate_variance_m2ps2;
         initial.covariance(2,2) = policy_.phase_variance_m2 + k*k*variance;
         initial.covariance(0,2) = initial.covariance(2,0) = -k*variance;
+        initialized_this_epoch=true;
         if (!prior) {
             code_source = calibration->source_id;
+            current_code_sensitivity=1.0/k;
+            current_gf_code_variance=policy_.code_variance_m2;
         }
         if (!initial.mean.allFinite() || !valid_covariance(initial.covariance)) {
             return failure();
@@ -539,6 +548,14 @@ IonosphereResult IonosphereFilter::process_epoch(
             rejected.continuity = TrackingContinuity::Unknown;
             retire_arc();
             return rejected;
+        }
+        if(code_innovation && code_innovation->gain && phase_innovation->gain) {
+            const Eigen::Vector3d h(k,0,1);
+            const Eigen::Vector3d derivative=(Eigen::Matrix3d::Identity()-
+                *phase_innovation->gain*h.transpose())* *code_innovation->gain;
+            current_code_sensitivity=derivative(0);
+            current_gf_code_variance=policy_.code_variance_m2;
+            if(!std::isfinite(current_code_sensitivity)) return failure();
         }
     }
     last_update_time_ = sample.time;
