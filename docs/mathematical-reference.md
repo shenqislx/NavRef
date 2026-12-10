@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.28. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.29. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -831,6 +831,20 @@ $$
 For a fixed session mode $M$, retain the nonempty accepted set $\mathcal A_k(M)$ with per-row exclusions; an empty set yields explicit product or geometry failure. Coverage is not observability: the estimator independently checks rank/conditioning, prior covariance and innovation consistency. No fixed majority or satellite count is imposed by the product layer. Only accepted rows enter the prediction and measurement Jacobian. Product mode and datum remain fixed. A local linearization retains the exact accepted set; changing it requires an explicit new selection, not silent row deletion during iteration.
 
 For local state perturbations, retain the selected mode and the same native polynomial/clock/bias interval identities. A model boundary invalidates that local linearization rather than evaluating residuals and Jacobians under different models. Across epochs, a same-mode product discontinuity or outage must not be interpreted as motion or a physical cycle slip. The estimator may propagate its state/covariance through missing GNSS updates, subject to its prediction validity policy; an outage alone does not establish a changed datum. Separate modes must use separate estimator sessions. For a known state-coordinate transformation $x^+=g(x^-)$, the covariance transformation is $P^+=J_g P^-J_g^T$ with any additional transformation uncertainty modeled separately. Without a verified mapping, reinitialize affected clock, ambiguity and ionosphere/receiver-bias states with consistent cross-covariance handling. The selector emits conservative transition/reset notifications only; it performs no state estimation, reset or covariance transformation. Product identity is not proof of phase continuity.
+
+
+### Phase 1.6: GPS code-only WLS SPP
+
+Use the four-state ECEF antenna position and equivalent GPS receiver clock in metres, $x=[r^T,b]^T$. The observation predictor provides residual $v_i=P_i-h_i(x)$ and prediction Jacobian $H_i=\partial h_i/\partial x$, including the implicit light-time, satellite clock and code-bias slope terms of the common model. The caller evaluates path terms at each trial geometry, but the initial SPP Jacobian is conditional on those terms (no atmosphere/other-path derivatives). Fix the initially usable code row set and absolute standard deviations $\sigma_i>0$ for the local solve. Diagonal noise is an explicit approximation; multiple signals on a satellite have correlated residual errors in reality. Prefer one calibrated code per satellite unless that approximation is justified. No implicit pseudorange smoothing or ionosphere-free combination.
+
+Whiten by $D=\mathrm{diag}(\sigma_i)$; solve $A\delta\simeq y$ with $A=D^{-1}H$ and $y=D^{-1}v$. For thin SVD $A=U S V^T$, require at least four distinct satellites and all four singular directions above the relative rank threshold. Check $\kappa_2(A)=s_1/s_4$ against the configured maximum (defaults $10^{-12}$ relative rank threshold, $10^8$ maximum condition). All four columns use metre units. The WLS update and local conditional covariance are
+
+$
+\delta=V S^{-1}U^T y,\qquad P_x=V S^{-2}V^T.
+$
+
+No normal-matrix inversion, diagonal regularization, posterior residual variance scaling, or prior is used. The covariance assumes the supplied absolute independent noise and locally correct model; it is not a calibrated integrity bound. Degrees of freedom are accepted code rows minus four (zero is allowed). Track weighted residual sum of squares, not a formal integrity test. Update $x+\alpha\delta$ with backtracking $\alpha=1,1/2,\ldots$ requiring a decrease of the same weighted cost and valid frozen product contexts. Terminate when unscaled position and clock increments satisfy their separate tolerances (default $10^{-4}$ m), at the current linearization; otherwise fail explicitly after exhausted trials/iterations. No implicit product-context restart, cold-start, outlier removal, clock reset or fallback. Receiver time is physical GPST and independent of estimated clock offset. Unit tests exercise the linear weighted mean, rank/condition rejection and a synthetic broadcast position/clock solve with partial product availability; these do not establish real-data positioning performance.
+
 
 ## 8. Smoothing baseline
 

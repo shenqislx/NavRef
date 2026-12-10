@@ -65,3 +65,7 @@ For a first implementation, support RTS over segments with a consistent state se
 ## 9. Deferred
 
 Final identifiers, concrete C++ signatures, backend factorization details, initialization strategies, noise parameters, ambiguity acceptance tests, storage format and full dynamic/manifold smoothing are implementation or later design decisions. The architecture does not imply any algorithms have been implemented or tested.
+
+## Phase 1.6 initial WLS adapter
+
+The generic SVD solver consumes a linear residual/Jacobian and independent absolute standard deviations, checks rank and conditioning, and returns a conditional covariance only for a full-rank solution. GPS SPP owns the four-state nonlinear iteration and fixed row set. It is stateless across epochs and does not implement any sequential-state interface. See the mathematical reference for assumptions and equations.

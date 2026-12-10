@@ -91,6 +91,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_gnss PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_library(navref_estimation STATIC src/estimation/wls.cpp)
+target_link_libraries(navref_estimation PUBLIC navref_core)
+add_library(navref_fusion STATIC src/fusion/spp.cpp)
+target_link_libraries(navref_fusion PUBLIC navref_estimation navref_gnss)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(navref_estimation PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(navref_fusion PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_executable(navref apps/navref.cpp)
 target_link_libraries(navref PRIVATE navref_experiment CLI11::CLI11 fmt::fmt)
 
@@ -114,8 +123,9 @@ if(BUILD_TESTING)
         tests/gnss/precise_bias_test.cpp
         tests/gnss/precise_observation_model_test.cpp
         tests/gnss/epoch_products_test.cpp
+        tests/estimation/wls_test.cpp
     )
-    target_link_libraries(navref_tests PRIVATE navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
+    target_link_libraries(navref_tests PRIVATE navref_fusion navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)
     gtest_discover_tests(navref_tests)
     add_test(NAME cli_version COMMAND navref --version)

@@ -1,0 +1,200 @@
+#include "navref/fusion/spp.hpp"
+
+#include <cmath>
+#include <set>
+#include <utility>
+
+namespace navref::fusion {
+namespace {
+
+using namespace gnss;
+
+struct Linearization {
+    Eigen::MatrixXd H;
+    Eigen::VectorXd residual;
+    std::vector<SppRow> rows;
+    double cost;
+};
+
+/** @brief Test an explicit code correction and independent measurement weight.
+ * @param terms Caller-supplied terms. @return True when admissible. */
+bool valid_terms(const SppCodeTerms& terms) {
+    const auto a=terms.corrections.code_availability;
+    return std::isfinite(terms.sigma_m) && terms.sigma_m>0.0 &&
+        (a==CorrectionAvailability::Applied || a==CorrectionAvailability::ExplicitlyNeglected ||
+         a==CorrectionAvailability::NotRequired);
+}
+
+/** @brief Select the antenna coordinates in the locked mode.
+ * @param antenna Frame-specific states. @param mode Product mode. @return Selected state. */
+const AntennaKinematics& selected_antenna(const EpochAntennaKinematics& antenna,ProductMode mode) {
+    return mode==ProductMode::Broadcast?*antenna.broadcast:*antenna.precise;
+}
+
+/** @brief Perturb only the selected position in its declared frame.
+ * @param antenna Original frame-specific states. @param mode Locked mode.
+ * @param delta ECEF position increment in metres. @return Updated state. */
+EpochAntennaKinematics displaced(EpochAntennaKinematics antenna,ProductMode mode,
+                                const Eigen::Vector3d& delta) {
+    auto& selected=mode==ProductMode::Broadcast?antenna.broadcast:antenna.precise;
+    selected->position_ecef_m+=delta;
+    return antenna;
+}
+
+/** @brief Assemble an immutable accepted row set with current path terms.
+ * @param plan Locked product plan. @param indices Selected code link indices.
+ * @param sigma Frozen standard deviations. @param clock Receiver clock in metres.
+ * @param evaluate Deterministic path evaluator. @return Linearization or unavailable model.
+ * @note Path terms are recomputed; their position derivatives are not modeled by this baseline.
+ */
+std::optional<Linearization> linearize(const EpochProductPlan& plan,
+    const std::vector<std::size_t>& indices,const Eigen::VectorXd& sigma,double clock,
+    const SppCodeEvaluator& evaluate) {
+    const auto n=static_cast<Eigen::Index>(indices.size());
+    Linearization x{Eigen::MatrixXd(n,4),Eigen::VectorXd(n),{},0.0};
+    for(Eigen::Index i=0;i<n;++i) {
+        const auto& link=plan.links()[indices[static_cast<std::size_t>(i)]];
+        const auto terms=evaluate(link);
+        if(!terms || !valid_terms(*terms)) return std::nullopt;
+        const auto p=predict_epoch_link(link,{clock},terms->corrections,std::nullopt).pseudorange;
+        if(p.status!=ObservationStatus::Success || !p.value || !p.value->jacobian.position)
+            return std::nullopt;
+        x.H.block<1,3>(i,0)=p.value->jacobian.position->transpose();
+        x.H(i,3)=p.value->jacobian.clock_bias;
+        x.residual(i)=p.value->residual;
+        x.rows.push_back({link.request.observation.satellite,link.request.observation.signal,
+                          p.value->residual,sigma(i)});
+    }
+    x.cost=x.residual.cwiseQuotient(sigma).squaredNorm();
+    if(!std::isfinite(x.cost) || !x.H.allFinite() || !x.residual.allFinite()) return std::nullopt;
+    return x;
+}
+
+/** @brief Map a numerical WLS outcome to an SPP status.
+ * @param status Linear solver status. @return Navigation solver status. */
+SppStatus map_status(estimation::WlsStatus status) {
+    switch(status) {
+    case estimation::WlsStatus::Success: return SppStatus::Success;
+    case estimation::WlsStatus::RankDeficient: return SppStatus::RankDeficient;
+    case estimation::WlsStatus::IllConditioned: return SppStatus::IllConditioned;
+    case estimation::WlsStatus::InvalidInput: return SppStatus::InvalidInput;
+    case estimation::WlsStatus::NumericalFailure: return SppStatus::NumericalFailure;
+    }
+    return SppStatus::NumericalFailure;
+}
+
+}
+
+/** @brief Estimate ECEF antenna position and GPS receiver clock from code observations.
+ * @param selector Session-locked product selector, advanced once for this epoch.
+ * @param reception Physical reception GPST.
+ * @param available_at Broadcast information cutoff.
+ * @param seed Caller-supplied approximate antenna state in the selected frame.
+ * @param clock_seed_m Approximate receiver clock offset in metres.
+ * @param requests Raw observations and independent health; only requested code is used.
+ * @param evaluate Explicit deterministic path/noise evaluator.
+ * @param policy Iteration, convergence and numerical conditioning limits.
+ * @return Solution and conditional covariance only on convergence; explicit diagnostics otherwise.
+ * @note No state is transferred between calls. Multiple codes from one satellite are permitted
+ * only under the caller's diagonal-noise approximation. Distinct satellites and rank are checked.
+ * @see docs/mathematical-reference.md, Phase 1.6.
+ */
+SppResult solve_spp_epoch(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
+    const EpochAntennaKinematics& seed,double clock_seed_m,
+    const std::vector<EpochLinkRequest>& requests,const SppCodeEvaluator& evaluate,
+    const SppPolicy& policy) {
+    SppResult result;
+    if(!evaluate || !std::isfinite(clock_seed_m) || policy.max_iterations==0 ||
+       policy.max_backtracks>30 || !std::isfinite(policy.position_tolerance_m) ||
+       policy.position_tolerance_m<=0 || !std::isfinite(policy.clock_tolerance_m) ||
+       policy.clock_tolerance_m<=0 || !std::isfinite(policy.wls.relative_rank_tolerance) ||
+       policy.wls.relative_rank_tolerance<=0 || policy.wls.relative_rank_tolerance>=1 ||
+       !std::isfinite(policy.wls.max_condition_number) || policy.wls.max_condition_number<1)
+        return result;
+    auto code_requests=requests;
+    for(auto& r:code_requests) r.required={r.required.code,false,false};
+    result.selection=selector.begin_epoch(reception,available_at,seed,code_requests);
+    if(!result.selection->plan) {
+        result.status=result.selection->status==EpochProductStatus::NoEligibleObservations?
+            SppStatus::InsufficientCode:SppStatus::ProductSelectionFailed;
+        return result;
+    }
+    auto plan=*result.selection->plan;
+    const auto mode=plan.mode();
+    std::vector<std::size_t> indices;
+    std::vector<double> sigmas;
+    std::set<SatelliteId> satellites;
+    for(std::size_t i=0;i<plan.links().size();++i) {
+        const auto& link=plan.links()[i];
+        const auto& o=link.request.observation;
+        const auto terms=evaluate(link);
+        if(!terms || !valid_terms(*terms)) {
+            result.exclusions.push_back({o.satellite,o.signal,ObservationStatus::MissingPathCorrection});
+            continue;
+        }
+        const auto p=predict_epoch_link(link,{clock_seed_m},terms->corrections,std::nullopt).pseudorange;
+        if(p.status!=ObservationStatus::Success || !p.value || !p.value->jacobian.position) {
+            result.exclusions.push_back({o.satellite,o.signal,p.status});
+            continue;
+        }
+        indices.push_back(i);
+        sigmas.push_back(terms->sigma_m);
+        satellites.insert(o.satellite);
+    }
+    if(satellites.size()<4) {result.status=SppStatus::InsufficientCode;return result;}
+    const Eigen::VectorXd sigma=Eigen::Map<const Eigen::VectorXd>(
+        sigmas.data(),static_cast<Eigen::Index>(sigmas.size()));
+    auto antenna=seed;
+    double clock=clock_seed_m;
+    auto current=linearize(plan,indices,sigma,clock,evaluate);
+    if(!current) {result.status=SppStatus::ModelUnavailable;return result;}
+    for(std::size_t iteration=0;iteration<policy.max_iterations;++iteration) {
+        result.iterations=iteration+1;
+        auto fit=estimation::solve_wls(current->H,current->residual,sigma,policy.wls);
+        result.linear_diagnostics=fit;
+        if(fit.status!=estimation::WlsStatus::Success) {
+            result.status=map_status(fit.status);return result;
+        }
+        const Eigen::Vector4d delta=*fit.increment;
+        if(delta.head<3>().norm()<=policy.position_tolerance_m &&
+           std::abs(delta(3))<=policy.clock_tolerance_m) {
+            const auto& state=selected_antenna(antenna,mode);
+            result.solution=SppSolution{state.position_ecef_m,clock,*fit.covariance,mode,
+                mode==ProductMode::Broadcast?"WGS84":antenna.precise_frame,
+                plan.transition().current_datum,reception,current->rows,current->cost,
+                current->H.rows()-4};
+            result.status=SppStatus::Success;
+            return result;
+        }
+        bool accepted=false,model_available=false,local_available=false;
+        double scale=1.0;
+        for(std::size_t trial=0;trial<=policy.max_backtracks;++trial,scale*=0.5) {
+            auto candidate=displaced(antenna,mode,scale*delta.head<3>());
+            const double candidate_clock=clock+scale*delta(3);
+            if(!std::isfinite(candidate_clock)) continue;
+            const auto locked=selector.relinearize(plan,candidate);
+            if(!locked.plan) {result.local_diagnostics=locked.diagnostics;continue;}
+            local_available=true;
+            auto next=linearize(*locked.plan,indices,sigma,candidate_clock,evaluate);
+            if(!next) continue;
+            model_available=true;
+            if(next->cost>=current->cost) continue;
+            antenna=std::move(candidate);
+            clock=candidate_clock;
+            plan=*locked.plan;
+            current=std::move(next);
+            accepted=true;
+            result.local_diagnostics.clear();
+            break;
+        }
+        if(!accepted) {
+            result.status=!local_available?SppStatus::LocalContextChanged:
+                (!model_available?SppStatus::ModelUnavailable:SppStatus::NoDescent);
+            return result;
+        }
+    }
+    result.status=SppStatus::NonConvergence;
+    return result;
+}
+
+}
