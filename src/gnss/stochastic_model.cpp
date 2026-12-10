@@ -5,6 +5,8 @@
 #include <cmath>
 #include <set>
 #include <stdexcept>
+#include <limits>
+#include <utility>
 
 namespace navref::gnss {
 namespace {
@@ -61,17 +63,60 @@ bool valid_override(const std::optional<double>& x) {return !x || nonnegative(*x
 
 }
 
-/** @brief Check explicit independence attestation and residual uncertainty inputs.
- * @param c Correction provenance and overrides. @return True for supported independent sources. */
-bool independent_code_correction(const CodeCorrectionContext& c) noexcept {
-    const bool source=c.ionosphere_source==IonosphereCorrectionSource::ExternalIndependent ||
+/** @brief Check a GF filter coupling and its posterior decomposition.
+ * @param c Filter metadata. @return True when finite and internally consistent. */
+static bool valid_filtered(const FilteredIonosphereCoupling& c) noexcept {
+    if(c.receiver_id.empty() || !supported(c.satellite,c.l5_signal) ||
+       (c.l5_signal!=SignalId::GpsL5I && c.l5_signal!=SignalId::GpsL5Q) ||
+       c.arc_id==0 || !std::isfinite(c.delay_l1_m) || !nonnegative(c.posterior_variance_m2) ||
+       !std::isfinite(c.current_code_sensitivity) ||
+       (c.gf_code_variance_m2 && (!std::isfinite(*c.gf_code_variance_m2) || *c.gf_code_variance_m2<=0)) ||
+       (c.current_code_sensitivity!=0 && !c.gf_code_variance_m2)) return false;
+    const double current=c.current_code_sensitivity*c.current_code_sensitivity*c.gf_code_variance_m2.value_or(0);
+    if(!std::isfinite(current)) return false;
+    const double tolerance=128*std::numeric_limits<double>::epsilon()*std::max(current,c.posterior_variance_m2);
+    return c.posterior_variance_m2-current>=-tolerance;
+}
+
+/** @brief Build a correction context from a GF filter estimate.
+ * @param e Bound estimate. @param source_id Stable filter/series identity.
+ * @param tropo_source_id Troposphere model identity. @return Context for the same epoch. */
+CodeCorrectionContext filtered_ionosphere_context(const IonosphereEstimate& e,
+    std::string source_id,std::string tropo_source_id) {
+    CodeCorrectionContext c;
+    c.ionosphere_source=IonosphereCorrectionSource::FilteredDualFrequency;
+    c.ionosphere_source_id=std::move(source_id);c.troposphere_source_id=std::move(tropo_source_id);
+    c.filtered=FilteredIonosphereCoupling{e.receiver_id,e.satellite,e.l5_signal,e.time,e.arc_id,
+        e.delay_l1_m,e.covariance(0,0),e.current_code_sensitivity,e.initialized_this_epoch,
+        e.current_gf_code_variance_m2};
+    return c;
+}
+
+/** @brief Check exact coupling identity and values. @param a First estimate.
+ * @param b Second estimate. @return True for the same frozen estimate. */
+bool same_filtered_ionosphere(const FilteredIonosphereCoupling& a,const FilteredIonosphereCoupling& b) noexcept {
+    return a.receiver_id==b.receiver_id && a.satellite==b.satellite && a.l5_signal==b.l5_signal &&
+        a.time==b.time && a.arc_id==b.arc_id && a.delay_l1_m==b.delay_l1_m &&
+        a.posterior_variance_m2==b.posterior_variance_m2 && a.current_code_sensitivity==b.current_code_sensitivity &&
+        a.initialized_this_epoch==b.initialized_this_epoch && a.gf_code_variance_m2==b.gf_code_variance_m2;
+}
+
+/** @brief Validate source-specific correction metadata.
+ * @param c Correction context. @return True for supported uncertainty treatment. */
+bool valid_code_correction(const CodeCorrectionContext& c) noexcept {
+    const bool filtered=c.ionosphere_source==IonosphereCorrectionSource::FilteredDualFrequency ||
+        c.ionosphere_source==IonosphereCorrectionSource::SameEpochCodeDerived;
+    const bool independent=c.ionosphere_source==IonosphereCorrectionSource::Unknown ||
+        c.ionosphere_source==IonosphereCorrectionSource::ExternalIndependent ||
         c.ionosphere_source==IonosphereCorrectionSource::HistoryIndependent ||
         c.ionosphere_source==IonosphereCorrectionSource::ExplicitlyNeglected;
     const bool neglected_budget=c.ionosphere_source!=IonosphereCorrectionSource::ExplicitlyNeglected ||
         (c.slant_iono_l1_sigma_m && *c.slant_iono_l1_sigma_m>0);
-    return source && neglected_budget && !c.ionosphere_source_id.empty() && !c.troposphere_source_id.empty() &&
-        valid_override(c.slant_iono_l1_sigma_m) && valid_override(c.slant_tropo_sigma_m) &&
-        valid_override(c.orbit_clock_sigma_m) && valid_override(c.satellite_bias_sigma_m);
+    const bool valid_source=filtered?(c.filtered && valid_filtered(*c.filtered) &&
+        !c.slant_iono_l1_sigma_m && !c.ionosphere_source_id.empty()): (independent && !c.filtered);
+    return valid_source && neglected_budget && valid_override(c.slant_iono_l1_sigma_m) &&
+        valid_override(c.slant_tropo_sigma_m) && valid_override(c.orbit_clock_sigma_m) &&
+        valid_override(c.satellite_bias_sigma_m);
 }
 
 /** @brief Evaluate a GPS code error budget from raw quality and elevation.
@@ -93,7 +138,7 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
        policy.min_elevation_rad>kHalfPi || !nonnegative(policy.multipath_zenith_sigma_m) ||
        (mode!=ProductMode::Broadcast && mode!=ProductMode::Precise)) return out;
     out.elevation_rad=elevation_rad;
-    if(!independent_code_correction(context)) {
+    if(!valid_code_correction(context) || (context.filtered && !(context.filtered->satellite==observation.satellite))) {
         out.status=CodeNoiseStatus::UnsupportedCorrectionProvenance;return out;
     }
     const auto it=policy.signal_tracking.find(observation.signal);
@@ -137,7 +182,7 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
     const auto mp=mapping(policy.multipath_mapping,elevation_rad,policy);
     const auto tropo=context.slant_tropo_sigma_m?std::optional<double>(1.0):
         mapping(policy.tropo_mapping,elevation_rad,policy);
-    const auto iono=context.slant_iono_l1_sigma_m?std::optional<double>(1.0):
+    const auto iono=(context.slant_iono_l1_sigma_m || context.filtered)?std::optional<double>(1.0):
         mapping(policy.iono_mapping,elevation_rad,policy);
     if(!mp || !tropo || !iono || !std::isfinite(*mp) || !std::isfinite(*tropo) || !std::isfinite(*iono))
         return out;
@@ -146,7 +191,8 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
         policy.multipath_zenith_sigma_m* *mp,context.satellite_bias_sigma_m.value_or(b.independent_bias_sigma_m),
         context.orbit_clock_sigma_m.value_or(b.orbit_clock_sigma_m),
         context.slant_tropo_sigma_m.value_or(policy.zenith_tropo_sigma_m* *tropo),
-        context.slant_iono_l1_sigma_m.value_or(policy.zenith_iono_l1_sigma_m* *iono)*gamma};
+        context.filtered?0.0:context.slant_iono_l1_sigma_m.value_or(policy.zenith_iono_l1_sigma_m* *iono)*gamma};
+    terms.filtered_ionosphere=context.filtered;
     if(!std::isfinite(terms.tracking_sigma_m) || !std::isfinite(terms.multipath_sigma_m) ||
        !std::isfinite(terms.tropo_loading_m) || !std::isfinite(terms.iono_loading_m)) {
         out.status=CodeNoiseStatus::NumericalFailure;return out;
@@ -179,7 +225,9 @@ CodeNoiseResult evaluate_link_code_noise(const EpochProductLink& link,const Code
  * @param rows Ordered code error budgets. @return Full covariance in m squared or absence.
  * @note R = D + B B^T, with one unit-variance latent error per satellite/source and receiver/signal.
  */
-std::optional<Eigen::MatrixXd> assemble_code_covariance(const std::vector<CodeNoiseTerms>& rows) {
+std::optional<Eigen::MatrixXd> assemble_code_covariance(const std::vector<CodeNoiseTerms>& rows,
+    std::vector<IonosphereCovarianceDiagnostic>* diagnostics) {
+    if(diagnostics) diagnostics->clear();
     if(rows.empty()) return std::nullopt;
     const auto n=static_cast<Eigen::Index>(rows.size());
     Eigen::MatrixXd R=Eigen::MatrixXd::Zero(n,n);
@@ -191,7 +239,9 @@ std::optional<Eigen::MatrixXd> assemble_code_covariance(const std::vector<CodeNo
            !nonnegative(a.receiver_bias_loading_m) ||
            !nonnegative(a.multipath_sigma_m) || !nonnegative(a.independent_bias_sigma_m) ||
            !nonnegative(a.orbit_clock_loading_m) || !nonnegative(a.tropo_loading_m) ||
-           !nonnegative(a.iono_loading_m)) return std::nullopt;
+           !nonnegative(a.iono_loading_m) || (a.filtered_ionosphere &&
+           (!valid_filtered(*a.filtered_ionosphere) || !(a.filtered_ionosphere->satellite==a.satellite) ||
+            a.iono_loading_m!=0.0))) return std::nullopt;
         const double independent=a.tracking_sigma_m*a.tracking_sigma_m+
             a.multipath_sigma_m*a.multipath_sigma_m+a.independent_bias_sigma_m*a.independent_bias_sigma_m+
             a.external_independent_sigma_m*a.external_independent_sigma_m;
@@ -207,6 +257,78 @@ std::optional<Eigen::MatrixXd> assemble_code_covariance(const std::vector<CodeNo
             R(j,i)=R(i,j);
         }
     }
+    if(!R.allFinite()) return std::nullopt;
+    // R is the raw-error model excluding the filtered ionosphere contribution.
+    Eigen::MatrixXd T=Eigen::MatrixXd::Identity(n,n);
+    Eigen::MatrixXd independent=Eigen::MatrixXd::Zero(n,n);
+    Eigen::VectorXd unresolved=Eigen::VectorXd::Zero(n);
+    std::map<SatelliteId,std::vector<Eigen::Index>> groups;
+    for(Eigen::Index i=0;i<n;++i) groups[rows[static_cast<std::size_t>(i)].satellite].push_back(i);
+    bool any_filtered=false;
+    for(const auto& group:groups) {
+        const auto& ids=group.second;
+        const auto& first=rows[static_cast<std::size_t>(ids.front())].filtered_ionosphere;
+        for(auto i:ids) {
+            const auto& c=rows[static_cast<std::size_t>(i)].filtered_ionosphere;
+            if(c.has_value()!=first.has_value() || (c && !same_filtered_ionosphere(*c,*first)))
+                return std::nullopt;
+        }
+        if(!first) {
+            if(diagnostics) diagnostics->push_back({group.first,IonosphereCovarianceMethod::IndependentApproximation,
+                0,false,std::nullopt,std::nullopt,0});
+            continue;
+        }
+        any_filtered=true;
+        const auto& c=*first;
+        const double g=c.current_code_sensitivity;
+        const double current_variance=g*g*c.gf_code_variance_m2.value_or(0.0);
+        const double history=std::max(0.0,c.posterior_variance_m2-current_variance);
+        std::optional<Eigen::Index> l1,l5;
+        for(auto i:ids) {
+            const auto sig=rows[static_cast<std::size_t>(i)].signal;
+            if(sig==SignalId::GpsL1Ca) l1=i;
+            if(sig==c.l5_signal) l5=i;
+        }
+        const bool matched=l1 && l5;
+        const auto method=g==0?IonosphereCovarianceMethod::FilterPrediction:
+            (matched?IonosphereCovarianceMethod::MatchedPairPropagation:IonosphereCovarianceMethod::MissingPairBound);
+        std::optional<double> gf_variance;
+        if(matched) {
+            gf_variance=R(*l1,*l1)+R(*l5,*l5)-2*R(*l1,*l5);
+            if(!nonnegative(*gf_variance)) return std::nullopt;
+        }
+        for(auto i:ids) {
+            const double gamma=rows[static_cast<std::size_t>(i)].signal==SignalId::GpsL1Ca?1.0:kGpsL1L5Gamma;
+            if(g!=0 && matched) {T(i,*l1)+=gamma*g;T(i,*l5)-=gamma*g;}
+            else if(g!=0) unresolved(i)=gamma*std::sqrt(current_variance);
+            for(auto j:ids) {
+                const double gamma_j=rows[static_cast<std::size_t>(j)].signal==SignalId::GpsL1Ca?1.0:kGpsL1L5Gamma;
+                independent(i,j)=gamma*gamma_j*history;
+            }
+        }
+        if(diagnostics) diagnostics->push_back({group.first,method,g,c.initialized_this_epoch,
+            c.gf_code_variance_m2,gf_variance,history});
+    }
+    if(!any_filtered) return R;
+    R=(T*R*T.transpose()+independent).eval();
+    if(!R.allFinite()) return std::nullopt;
+    // Missing GF partner: bound unknown current-code cross covariance instead of
+    // pretending independence. n_active*diag(u^2) bounds arbitrary correlation
+    // between unresolved error rows with the supplied marginal variances.
+    const auto active=(unresolved.array()>0.0).count();
+    if(active>0) {
+        const Eigen::VectorXd bound=static_cast<double>(active)*unresolved.array().square().matrix();
+        double ratio=0;
+        for(Eigen::Index i=0;i<n;++i) {
+            if(!(R(i,i)>0)) return std::nullopt;
+            ratio=std::max(ratio,bound(i)/R(i,i));
+        }
+        const double eta=std::sqrt(ratio);
+        if(!(eta>0) || !std::isfinite(eta)) return std::nullopt;
+        R*=1+eta;
+        R.diagonal()+=(1+1/eta)*bound;
+    }
+    R=(0.5*R+0.5*R.transpose()).eval();
     if(!R.allFinite()) return std::nullopt;
     return R;
 }

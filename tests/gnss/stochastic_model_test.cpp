@@ -91,7 +91,7 @@ TEST(StochasticModel, IonosphereProvenanceAndIndependentMappings) {
     c.slant_iono_l1_sigma_m=10;
     EXPECT_TRUE(evaluate_code_noise(o,e,ProductMode::Precise,c,p).terms);
     for(auto source:{IonosphereCorrectionSource::SameEpochCodeDerived,IonosphereCorrectionSource::JointlyEstimated,
-                     IonosphereCorrectionSource::Unknown}) {
+                     IonosphereCorrectionSource::FilteredDualFrequency}) {
         c.ionosphere_source=source;
         EXPECT_EQ(evaluate_code_noise(o,e,ProductMode::Precise,c,p).status,
             CodeNoiseStatus::UnsupportedCorrectionProvenance);
@@ -106,6 +106,40 @@ TEST(StochasticModel, ReceiverBiasCommonSource) {
     const auto R=assemble_code_covariance({a,b,c});
     ASSERT_TRUE(R);EXPECT_NEAR((*R)(0,1),0.25,1e-12);
     EXPECT_NEAR((*R)(0,0),1.25,1e-12);EXPECT_EQ((*R)(0,2),0.0);
+}
+
+/** @brief GF current-code noise is propagated, not counted as independent twice. */
+TEST(StochasticModel, FilteredIonosphereMatchedPair) {
+    const double k=kGpsL1L5Kappa,g=0.1/k;
+    const double P=0.2+g*g*5;
+    const FilteredIonosphereCoupling coupling{"rover",{Constellation::Gps,1},SignalId::GpsL5Q,
+        GnssTime::from_week_tow(2400,0),1,5,P,g,false,5.0};
+    CodeNoiseTerms a{coupling.satellite,SignalId::GpsL1Ca,1,0,0,2,0,0};
+    CodeNoiseTerms b{coupling.satellite,SignalId::GpsL5Q,2,0,0,2,0,0};
+    a.filtered_ionosphere=coupling;b.filtered_ionosphere=coupling;
+    std::vector<IonosphereCovarianceDiagnostic> diagnostics;
+    const auto R=assemble_code_covariance({a,b},&diagnostics);
+    ASSERT_TRUE(R);ASSERT_EQ(diagnostics.size(),1u);
+    EXPECT_EQ(diagnostics[0].method,IonosphereCovarianceMethod::MatchedPairPropagation);
+    Eigen::Matrix2d raw;raw<<5,4,4,8;
+    const Eigen::Vector2d gamma(1,kGpsL1L5Gamma),d(-1,1);
+    const Eigen::Matrix2d T=Eigen::Matrix2d::Identity()-gamma*g*d.transpose();
+    const Eigen::Matrix2d expected=T*raw*T.transpose()+0.2*gamma*gamma.transpose();
+    EXPECT_TRUE(R->isApprox(expected,1e-12));
+    const auto one=assemble_code_covariance({a},&diagnostics);
+    ASSERT_TRUE(one);EXPECT_EQ(diagnostics[0].method,IonosphereCovarianceMethod::MissingPairBound);
+    EXPECT_GE((*one)(0,0),expected(0,0));
+    // Re-anchor with GF code alone: two corrected observations contain one code combination.
+    a.filtered_ionosphere->current_code_sensitivity=1/k;
+    a.filtered_ionosphere->posterior_variance_m2=5/(k*k);
+    a.filtered_ionosphere->initialized_this_epoch=true;
+    b.filtered_ionosphere=a.filtered_ionosphere;
+    const auto singular=assemble_code_covariance({a,b});
+    ASSERT_TRUE(singular);
+    EXPECT_NEAR((*singular)(0,0),(*singular)(1,1),1e-10);
+    EXPECT_NEAR((*singular)(0,0),(*singular)(0,1),1e-10);
+    b.filtered_ionosphere->arc_id=2;
+    EXPECT_FALSE(assemble_code_covariance({a,b}));
 }
 
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "navref/gnss/epoch_products.hpp"
+#include "navref/gnss/ionosphere.hpp"
 
 #include <Eigen/Core>
 #include <map>
@@ -15,15 +16,43 @@ enum class CodeNoiseStatus { Success, InvalidInput, BelowElevationMask, MissingT
     NumericalFailure, UnsupportedCorrectionProvenance };
 enum class TrackingNoiseDominantSource { Floor, ReceiverReported, Cn0Based, External };
 enum class IonosphereCorrectionSource { Unknown, ExternalIndependent, HistoryIndependent,
-    ExplicitlyNeglected, SameEpochCodeDerived, JointlyEstimated };
+    ExplicitlyNeglected, SameEpochCodeDerived, JointlyEstimated, FilteredDualFrequency };
 enum class ElevationMapping { Cosecant, ThinShell, Constant };
 
-/* Caller attests independence from the current measurement errors, not merely
- * that a correction was evaluated in a separate module. Source ID identifies
- * the correction model/series; do not use a changing query epoch as its ID.
- * Troposphere and other overrides likewise attest zero-mean independent sources.
- * Overrides REPLACE default residual budgets, not add independent copies.
- * Slant overrides already include elevation mapping but are L1-referenced. */
+/* Current-epoch conditional sensitivity and uncertainty of the GF filter.
+ * The original L1 C/A and exact L5 tracking code define the GF input.
+ * History and phase residuals are modeled independent of current raw code. */
+struct FilteredIonosphereCoupling {
+    std::string receiver_id;
+    SatelliteId satellite;
+    SignalId l5_signal;
+    GnssTime time;
+    std::uint64_t arc_id;
+    double delay_l1_m;
+    double posterior_variance_m2;
+    double current_code_sensitivity;
+    bool initialized_this_epoch;
+    std::optional<double> gf_code_variance_m2;
+};
+
+enum class IonosphereCovarianceMethod {
+    IndependentApproximation, FilterPrediction, MatchedPairPropagation, MissingPairBound
+};
+
+struct IonosphereCovarianceDiagnostic {
+    SatelliteId satellite;
+    IonosphereCovarianceMethod method;
+    double current_code_sensitivity;
+    bool initialized_this_epoch;
+    std::optional<double> modeled_gf_variance_m2;
+    std::optional<double> raw_gf_variance_m2;
+    double history_phase_variance_m2;
+};
+
+/* Source IDs are diagnostic model/series identities. Unknown source uses an
+ * explicitly reported independent approximation; filtered sources carry the
+ * current GF coupling. Overrides replace residual budgets, not add copies.
+ * Slant overrides already include mapping and are L1-referenced. */
 struct CodeCorrectionContext {
     IonosphereCorrectionSource ionosphere_source{IonosphereCorrectionSource::Unknown};
     std::string ionosphere_source_id;
@@ -32,9 +61,14 @@ struct CodeCorrectionContext {
     std::optional<double> slant_tropo_sigma_m;
     std::optional<double> orbit_clock_sigma_m;
     std::optional<double> satellite_bias_sigma_m;
+    std::optional<FilteredIonosphereCoupling> filtered;
 };
 
-[[nodiscard]] bool independent_code_correction(const CodeCorrectionContext& context) noexcept;
+[[nodiscard]] CodeCorrectionContext filtered_ionosphere_context(const IonosphereEstimate& estimate,
+    std::string source_id, std::string tropo_source_id);
+[[nodiscard]] bool valid_code_correction(const CodeCorrectionContext& context) noexcept;
+[[nodiscard]] bool same_filtered_ionosphere(const FilteredIonosphereCoupling& a,
+    const FilteredIonosphereCoupling& b) noexcept;
 
 /* Illustrative initial coefficients, not calibrated F9K performance. */
 struct CodeTrackingPolicy {
@@ -83,6 +117,7 @@ struct CodeNoiseTerms {
     double external_independent_sigma_m{0.0};
     /* Shared receiver calibration residual, keyed by exact signal across satellites. */
     double receiver_bias_loading_m{0.0};
+    std::optional<FilteredIonosphereCoupling> filtered_ionosphere;
 };
 
 struct CodeNoiseResult {
@@ -110,6 +145,7 @@ struct CodeNoiseResult {
  * variances; no diagonal jitter. Satellite sources are independent across satellites;
  * receiver calibration residuals are shared across satellites of the same signal. */
 [[nodiscard]] std::optional<Eigen::MatrixXd> assemble_code_covariance(
-    const std::vector<CodeNoiseTerms>& rows);
+    const std::vector<CodeNoiseTerms>& rows,
+    std::vector<IonosphereCovarianceDiagnostic>* diagnostics = nullptr);
 
 }

@@ -610,5 +610,35 @@ TEST(IonosphereFilter, MissingBeforeAnchorAndRecoveryGate) {
 }
 
 
+/** @brief Report the actual conditional derivative after both KF updates. */
+TEST(IonosphereFilter, CurrentCodeSensitivity) {
+    auto f=filter(),perturbed=filter();
+    const auto cal=calibration();
+    const auto a=f.process_epoch(gf(epoch(0)),cal);
+    ASSERT_TRUE(a.estimate);
+    EXPECT_TRUE(a.estimate->initialized_this_epoch);
+    EXPECT_NEAR(a.estimate->current_code_sensitivity,1/kGpsL1L5Kappa,1e-12);
+    ASSERT_TRUE(a.estimate->current_gf_code_variance_m2);
+    EXPECT_EQ(a.estimate->receiver_id,"rover");
+    ASSERT_TRUE(perturbed.process_epoch(gf(epoch(0)),cal).estimate);
+    auto sample=gf(epoch(1,5.01));
+    const auto b=f.process_epoch(sample,cal);
+    *sample.code_51_m+=0.001;
+    const auto c=perturbed.process_epoch(sample,cal);
+    ASSERT_TRUE(b.estimate && c.estimate);
+    EXPECT_FALSE(b.estimate->initialized_this_epoch);
+    EXPECT_NEAR((c.estimate->delay_l1_m-b.estimate->delay_l1_m)/0.001,
+        b.estimate->current_code_sensitivity,1e-8);
+    const auto p=f.process_epoch(gf(epoch(2,5.02)));
+    ASSERT_TRUE(p.estimate);
+    EXPECT_EQ(p.estimate->current_code_sensitivity,0);
+    EXPECT_FALSE(p.estimate->current_gf_code_variance_m2);
+    auto external=filter();
+    const auto e=external.process_epoch(gf(epoch(0)),cal,prior_at(0));
+    ASSERT_TRUE(e.estimate);
+    EXPECT_TRUE(e.estimate->initialized_this_epoch);
+    EXPECT_EQ(e.estimate->current_code_sensitivity,0);
+}
+
 }
 }
