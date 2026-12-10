@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cctype>
 #include <locale>
 #include <set>
 #include <sstream>
@@ -102,6 +103,32 @@ bool label(const std::string& line,const std::string& name) {
         (line.size()>=65 && trim(line.substr(65))==name);
 }
 
+/** @brief Extract a possibly absent fixed-width field. @param line Record.
+ * @param offset Zero-based start. @param width Field width. @return Field. */
+std::string field(const std::string& line,std::size_t offset,std::size_t width) {
+    return offset<line.size()?line.substr(offset,width):std::string{};
+}
+
+/** @brief Validate a native SP3 flag. @param line Record. @param offset Column.
+ * @param expected Permitted nonblank flag. @return Flag state. */
+bool read_flag(const std::string& line,std::size_t offset,char expected) {
+    if(offset>=line.size() || line[offset]==' ') return false;
+    if(line[offset]!=expected) throw std::invalid_argument("Invalid SP3 flag");
+    return true;
+}
+
+/** @brief Decode one position sigma exponent. @param line Position record.
+ * @param offset Field start. @param base Position exponent base.
+ * @return Reported component sigma in meters, or absence. */
+std::optional<double> position_sigma(const std::string& line,std::size_t offset,
+                                     std::optional<double> base) {
+    const auto value=trim(field(line,offset,2));
+    if(value.empty()) return std::nullopt;
+    const int exponent=integer(value,0,99);
+    if(exponent==99 || !base) return std::nullopt;
+    return 0.001*std::pow(*base,exponent);
+}
+
 }
 
 /**
@@ -125,17 +152,30 @@ gnss::Sp3Data read_sp3(std::istream& stream,const std::string& source_id) {
         auto first_tokens=tokens(line.substr(3,28));
         const auto first=calendar(first_tokens);
         const int count=integer(line.substr(32,7),1,1000000);
+        out.orbit_type=trim(line.substr(52,3));
         bool gps_time=false, interval_seen=false, eof=false;
+        std::optional<int> satellite_count;
+        std::optional<double> sigma_base;
+        bool base_seen=false;
         std::optional<GnssTime> time;
         int epochs=0;
         std::set<std::string> seen;
         while(next(stream,line,n)) {
-            if (trim(line)=="EOF") {eof=true;break;}
-            if (line.empty()) throw std::invalid_argument("Unexpected empty SP3 record");
+            if (trim(line)=="EOF") {
+                if(!time || seen.size()!=out.declared_satellites.size())
+                    throw std::invalid_argument("Incomplete final SP3 epoch");
+                eof=true;break;
+            }
+            if (trim(line).empty()) {
+                if(!time) continue;
+                throw std::invalid_argument("Unexpected empty SP3 record");
+            }
             if (line[0]=='*') {
                 auto in=tokens(line.substr(1));
                 const auto t=calendar(in);
-                if (!gps_time || !interval_seen || (time && t<=*time) ||
+                if (!gps_time || !interval_seen || !satellite_count ||
+                    out.declared_satellites.size()!=static_cast<std::size_t>(*satellite_count) ||
+                    (time && seen.size()!=out.declared_satellites.size()) || (time && t<=*time) ||
                     (!time && t!=first)) throw std::invalid_argument("Invalid SP3 epoch or time system");
                 time=t;
                 ++epochs;
@@ -148,7 +188,30 @@ gnss::Sp3Data read_sp3(std::istream& stream,const std::string& source_id) {
                     if(interval_seen || line.size()<38) throw std::invalid_argument("Invalid SP3 interval");
                     out.interval_s=real(line.substr(24,14));
                     if(out.interval_s<=0) throw std::invalid_argument("Invalid SP3 interval");
+                    const int week=integer(line.substr(3,4),0,15250);
+                    const double tow=real(line.substr(8,15));
+                    if(tow<0 || tow>=604800 ||
+                       GnssTime::from_week_tow(week,std::llround(tow*kNanosecondsPerSecond))!=first)
+                        throw std::invalid_argument("SP3 week/TOW mismatch");
                     interval_seen=true;
+                } else if(line.rfind("+ ",0)==0) {
+                    if(!satellite_count) satellite_count=integer(field(line,3,3),1,999);
+                    for(std::size_t j=9;j<line.size() && j<60;j+=3) {
+                        const auto id=trim(field(line,j,3));
+                        if(id.empty() || id=="0") continue;
+                        if(id.size()!=3 || !std::isalpha(static_cast<unsigned char>(id[0])) ||
+                           !std::isdigit(static_cast<unsigned char>(id[1])) ||
+                           !std::isdigit(static_cast<unsigned char>(id[2])) ||
+                           std::find(out.declared_satellites.begin(),out.declared_satellites.end(),id)
+                               !=out.declared_satellites.end())
+                            throw std::invalid_argument("Invalid SP3 satellite list");
+                        out.declared_satellites.push_back(id);
+                    }
+                } else if(line.rfind("%f",0)==0 && !base_seen) {
+                    base_seen=true;
+                    const double base=real(field(line,3,10));
+                    if(base>1 && base<=10) sigma_base=base;
+                    else if(base!=0) throw std::invalid_argument("Invalid SP3 sigma base");
                 } else if (line.rfind("%c",0)==0 && line.size()>=12) {
                     const auto system=trim(line.substr(9,3));
                     if(system=="GPS") gps_time=true;
@@ -159,14 +222,25 @@ gnss::Sp3Data read_sp3(std::istream& stream,const std::string& source_id) {
             if(line.rfind("EP",0)==0) continue;
             if(line[0]!='P' || line.size()<60) throw std::invalid_argument("Unsupported SP3 data record");
             const auto id=line.substr(1,3);
-            if (!seen.insert(id).second) throw std::invalid_argument("Duplicate SP3 satellite epoch");
+            if(seen.size()>=out.declared_satellites.size() ||
+               id!=out.declared_satellites[seen.size()] || !seen.insert(id).second)
+                throw std::invalid_argument("SP3 satellite order/list mismatch");
+            const bool event=read_flag(line,74,'E');
+            static_cast<void>(read_flag(line,75,'P'));
+            const bool maneuver=read_flag(line,78,'M');
+            const bool predicted=read_flag(line,79,'P');
             const auto sat=gps(id);
-            if(!sat) continue;
             const Eigen::Vector3d km(real(line.substr(4,14)),real(line.substr(18,14)),real(line.substr(32,14)));
-            const auto flag=[&line](std::size_t i,char c){return line.size()>i && line[i]==c;};
+            static_cast<void>(real(line.substr(46,14)));
+            if(!sat) continue;
             std::optional<Eigen::Vector3d> pos;
             if((km.array()!=0.0).all()) pos=1000.0*km;
-            out.satellites[*sat].push_back({*time,pos,flag(78,'M'),flag(79,'P'),flag(74,'E'),source_id});
+            out.satellites[*sat].push_back({*time,pos,maneuver,predicted,event,source_id,
+                {position_sigma(line,61,sigma_base),position_sigma(line,64,sigma_base),
+                 position_sigma(line,67,sigma_base)}});
+        }
+        while(eof && next(stream,line,n)) {
+            if(!trim(line).empty()) throw std::invalid_argument("Data after SP3 EOF");
         }
         if (!eof || epochs!=count || out.satellites.empty()) {
             throw std::invalid_argument("Incomplete SP3 product or no GPS records");
@@ -204,6 +278,8 @@ gnss::ClockData read_clk(std::istream& stream,const std::string& source_id,
         if(line[type_column]!='C') throw std::invalid_argument("Expected clock file type C");
         gnss::ClockData out{source_id,false,{line},{}};
         bool gps_time=false, header_end=false;
+        int remaining_refs=0;
+        const auto header_width=version=="3.04"?65u:60u;
         while(next(stream,line,n)) {
             out.header.push_back(line);
             if(label(line,"TIME SYSTEM ID")) {
@@ -212,7 +288,36 @@ gnss::ClockData read_clk(std::istream& stream,const std::string& source_id,
                 }
                 gps_time=true;
             }
-            if(label(line,"END OF HEADER")) {header_end=true;break;}
+            const auto body=trim(field(line,0,header_width));
+            if(label(line,"ANALYSIS CENTER")) {
+                out.metadata.analysis_center=trim(field(line,0,3));
+            } else if(label(line,"SYS / # / OBS TYPES")) {
+                out.metadata.observation_types.push_back(body);
+            } else if(label(line,"SYS / DCBS APPLIED")) {
+                out.metadata.dcbs_applied.push_back(body);
+            } else if(label(line,"SYS / PCVS APPLIED")) {
+                out.metadata.pcvs_applied.push_back(body);
+            } else if(label(line,"# OF CLK REF")) {
+                if(remaining_refs!=0) throw std::invalid_argument("Incomplete CLK reference group");
+                remaining_refs=integer(field(line,0,6),0,999999);
+                gnss::ClockReferenceGroup group{};
+                const auto interval=trim(field(line,6,header_width-6));
+                if(!interval.empty()) {
+                    auto epochs=tokens(interval);
+                    group.first=calendar(epochs);
+                    group.last=calendar(epochs);
+                    if(*group.last<*group.first) throw std::invalid_argument("Invalid CLK reference interval");
+                }
+                out.metadata.reference_groups.push_back(std::move(group));
+            } else if(label(line,"ANALYSIS CLK REF")) {
+                if(remaining_refs<=0 || body.empty()) throw std::invalid_argument("Unbound CLK reference");
+                out.metadata.reference_groups.back().references.push_back(body);
+                --remaining_refs;
+            }
+            if(label(line,"END OF HEADER")) {
+                if(remaining_refs!=0) throw std::invalid_argument("Incomplete CLK reference group");
+                header_end=true;break;
+            }
         }
         if(!header_end || (!gps_time &&
             (version=="3.04" || !assume_gps_if_unspecified))) {
