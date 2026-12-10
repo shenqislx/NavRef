@@ -1,0 +1,440 @@
+#include "navref/gnss/epoch_products.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+
+namespace navref::gnss {
+namespace {
+
+/** @brief Check if any observation row is required. @param r Row mask.
+ * @return True if at least one row is selected. */
+bool any(const RequiredObservables& r) {return r.code || r.phase || r.doppler;}
+
+/** @brief Identify the supported GPS link subset. @param o Observation.
+ * @return True for GPS L1 C/A or L5 I/Q. */
+bool supported(const GnssObservation& o) {
+    return o.satellite.constellation==Constellation::Gps && o.satellite.number>=1 &&
+        o.satellite.number<=32 && o.has_supported_signal() &&
+        (o.signal==SignalId::GpsL1Ca || o.signal==SignalId::GpsL5I || o.signal==SignalId::GpsL5Q);
+}
+
+/** @brief Create a diagnostic tied to one requested link. @param r Request.
+ * @param status Result classification. @return Diagnostic. */
+EpochLinkDiagnostic diagnostic(const EpochLinkRequest& r,EpochLinkStatus status) {
+    EpochLinkDiagnostic d{r.observation.satellite,r.observation.signal,r.required,status};
+    d.requested=r.required;
+    return d;
+}
+
+/** @brief Intersect requested rows with independent raw measurement and tracking QC.
+ * @param request Raw request. @return Filtered required row mask. */
+RequiredObservables eligible(const EpochLinkRequest& request) {
+    const auto& o=request.observation;
+    return {request.required.code && o.pseudorange_m.usable(),
+        request.required.phase && o.carrier_phase_cycles.usable() &&
+            o.tracking.half_cycle_resolved.value_or(false) &&
+            !o.tracking.cycle_slip.value_or(false),
+        request.required.doppler && o.doppler_hz.usable()};
+}
+
+/** @brief Validate finite receiver kinematics before any product attempt.
+ * @param a Optional frame-specific receiver antenna state. @return Usable state. */
+bool valid_antenna(const std::optional<AntennaKinematics>& a) {
+    return a && a->position_ecef_m.allFinite() && a->velocity_ecef_mps.allFinite() &&
+        a->velocity_ecef_mps.stableNorm()<0.01*kSpeedOfLightMps;
+}
+
+/** @brief Compare immutable broadcast record provenance.
+ * @param a First record. @param b Second record. @return Same selected record.
+ * @note Source IDs and source lines must uniquely identify immutable records. */
+bool same_ephemeris(const GpsBroadcastEphemeris& a,const GpsBroadcastEphemeris& b) {
+    if(a.index()!=b.index()) return false;
+    return std::visit([](const auto& x,const auto& y){
+        if constexpr(std::is_same_v<std::decay_t<decltype(x)>,std::decay_t<decltype(y)>>)
+            return x.satellite==y.satellite && x.source_id==y.source_id &&
+                x.source_line==y.source_line && x.toe==y.toe && x.toc==y.toc &&
+                x.transmission_time==y.transmission_time;
+        else return false;
+    },a,b);
+}
+
+/** @brief Compare the frozen ISC record. @param a First record. @param b Second record.
+ * @return Same source and bias convention. */
+bool same_isc(const std::optional<L5BiasRecord>& a,const std::optional<L5BiasRecord>& b) {
+    if(!a || !b) return !a && !b;
+    return a->satellite==b->satellite && a->signal==b->signal && a->message==b->message &&
+        a->toc==b->toc && a->transmission_time==b->transmission_time &&
+        a->source_id==b->source_id && a->source_line==b->source_line &&
+        a->isc_s==b->isc_s && a->modern_tgd_s==b->modern_tgd_s;
+}
+
+struct BuiltLink {
+    EpochLinkDiagnostic diagnostic;
+    std::optional<EpochProductLink> link;
+};
+
+/** @brief Build one broadcast link using a frozen orbit record and ISC metadata.
+ * @param oracle Broadcast record index. @param biases CNAV metadata index.
+ * @param policy Selection policy. @param r Eligible request. @param reception Reception GPST.
+ * @param cutoff Information cutoff. @param antenna WGS84 antenna kinematics.
+ * @param frozen Optional previous locked link. @return Complete product link or failure. */
+BuiltLink build_broadcast(const Oracle& oracle,const SignalBiasStore& biases,
+    const EpochProductPolicy& policy,const EpochLinkRequest& r,GnssTime reception,
+    GnssTime cutoff,const AntennaKinematics& antenna,const EpochProductLink* frozen) {
+    auto d=diagnostic(r,EpochLinkStatus::MissingEphemeris);
+    const auto& o=r.observation;
+    const auto seed=reception.add_ns(-75000000);
+    const auto e=frozen?std::optional<GpsBroadcastEphemeris>(
+        std::get<GpsSignalGeometry>(frozen->geometry).ephemeris):
+        oracle.select(o.satellite,seed,cutoff,policy.ephemeris);
+    if(!e) return {d,std::nullopt};
+    auto g=solve_gps_geometry(*e,reception,antenna);
+    d.geometry_status=g.status;d.broadcast_orbit_status=g.orbit_failure;
+    if(!g.geometry) {
+        d.status=EpochLinkStatus::GeometryFailure;
+        return {d,std::nullopt};
+    }
+    const auto t=g.geometry->satellite.time;
+    /* Conservative final-time eligibility/ranking check, never replace a record
+     * inside the link or across a locked local linearization. */
+    const auto final=oracle.select(o.satellite,t,cutoff,policy.ephemeris);
+    if(!final || !same_ephemeris(*e,*final)) {
+        d.status=EpochLinkStatus::BroadcastBoundary;return {d,std::nullopt};
+    }
+    std::optional<L5BiasRecord> isc;
+    if(r.required.code && o.signal!=SignalId::GpsL1Ca)
+        isc=biases.select_l5(o.satellite,o.signal,t,cutoff,policy.signal_bias);
+    if(frozen && !same_isc(isc,frozen->broadcast_l5_bias)) {
+        d.status=EpochLinkStatus::LocalContextChanged;return {d,std::nullopt};
+    }
+    if(r.required.code && !gps_code_bias(*e,o.signal,isc)) {
+        d.status=EpochLinkStatus::MissingBroadcastBias;return {d,std::nullopt};
+    }
+    d.status=EpochLinkStatus::Ready;
+    return {d,EpochProductLink{r,std::move(*g.geometry),std::move(isc)}};
+}
+
+/** @brief Compare actual local precise clock and bias interval identities.
+ * @param a Locked context. @param b Recomputed context. @param required Row mask.
+ * @return True if the local model is unchanged (query epoch itself may move). */
+bool same_local_precise(const PreciseLinkGeometry& a,const PreciseLinkGeometry& b,
+                       const RequiredObservables& required) {
+    const auto& x=a.native_clock;const auto& y=b.native_clock;
+    if(x.source_ids!=y.source_ids || x.first_epoch!=y.first_epoch || x.last_epoch!=y.last_epoch ||
+       x.drift_sps.has_value()!=y.drift_sps.has_value()) return false;
+    if(!a.native_orbit.interpolation_context || !b.native_orbit.interpolation_context ||
+       a.native_orbit.interpolation_context->nodes!=b.native_orbit.interpolation_context->nodes)
+        return false;
+    if(!required.code) return true;
+    const auto& u=a.code_bias.bias;const auto& v=b.code_bias.bias;
+    return u && v && u->source_id==v->source_id && u->svn==v->svn &&
+        u->valid_from==v->valid_from && u->valid_until==v->valid_until &&
+        u->source_lines==v->source_lines && u->datum_id==v->datum_id &&
+        u->reference_verified==v->reference_verified;
+}
+
+/** @brief Build a link from a single compatible precise bundle.
+ * @param bundle Precise provider and conventions. @param r Eligible request.
+ * @param reception Physical reception GPST. @param antenna Frame-specific kinematics.
+ * @param frozen Optional previous locked link. @return Product link or reason. */
+BuiltLink build_precise(const PreciseProductBundle* bundle,const EpochLinkRequest& r,
+    GnssTime reception,const AntennaKinematics& antenna,const EpochProductLink* frozen) {
+    auto d=diagnostic(r,EpochLinkStatus::MissingPreciseBundle);
+    if(!bundle) return {d,std::nullopt};
+    const auto& o=r.observation;
+    const auto* old=frozen?&std::get<PreciseLinkGeometry>(frozen->geometry):nullptr;
+    auto x=solve_precise_gps_geometry(bundle->products,bundle->biases,bundle->binding,
+        o.satellite,o.signal,reception,antenna,bundle->antenna_evaluator,
+        old?old->native_orbit.interpolation_context:std::nullopt);
+    d.geometry_status=x.geometry_status;d.precise_model_status=x.status;
+    d.orbit_status=x.orbit_status;d.clock_status=x.clock_status;
+    d.clock_drift_status=x.clock_drift_status;
+    if(!x.geometry) {
+        d.status=(x.status==PreciseModelStatus::GeometryFailure ||
+                  x.status==PreciseModelStatus::NumericalFailure)?
+                  EpochLinkStatus::GeometryFailure:EpochLinkStatus::PreciseModelFailure;
+        return {d,std::nullopt};
+    }
+    d.bias_status=x.geometry->code_bias.status;
+    if(r.required.code && (x.geometry->code_bias.status!=PreciseBiasStatus::Success ||
+                          !x.geometry->code_bias.bias)) {
+        d.status=EpochLinkStatus::MissingPreciseBias;return {d,std::nullopt};
+    }
+    if(r.required.doppler && !x.geometry->link.satellite.clock_drift_sps) {
+        d.status=EpochLinkStatus::MissingClockDrift;return {d,std::nullopt};
+    }
+    if(old && !same_local_precise(*old,*x.geometry,r.required)) {
+        d.status=EpochLinkStatus::LocalContextChanged;return {d,std::nullopt};
+    }
+    d.status=EpochLinkStatus::Ready;
+    return {d,EpochProductLink{r,std::move(*x.geometry),std::nullopt}};
+}
+
+struct Attempt {
+    EpochProductAttempt report;
+    std::vector<EpochProductLink> links;
+    bool geometry_failure{false};
+};
+
+/** @brief Attempt all eligible links in exactly one mode, without partial output.
+ * @param mode Candidate mode. @param oracle Broadcast provider. @param biases Broadcast biases.
+ * @param policy Selection policy. @param precise Optional precise bundle. @param requests Eligible requests.
+ * @param reception Reception GPST. @param cutoff Information cutoff. @param antenna Frame-specific state.
+ * @return Candidate diagnostics and internal successful links. */
+Attempt attempt(ProductMode mode,const Oracle& oracle,const SignalBiasStore& biases,
+    const EpochProductPolicy& policy,const PreciseProductBundle* precise,
+    const std::vector<EpochLinkRequest>& requests,GnssTime reception,GnssTime cutoff,
+    const AntennaKinematics& antenna) {
+    Attempt a{{mode,{},requests.size(),0},{},false};
+    for(const auto& r:requests) {
+        auto x=mode==ProductMode::Broadcast?
+            build_broadcast(oracle,biases,policy,r,reception,cutoff,antenna,nullptr):
+            build_precise(precise,r,reception,antenna,nullptr);
+        a.geometry_failure=a.geometry_failure || x.diagnostic.status==EpochLinkStatus::GeometryFailure;
+        a.report.links.push_back(std::move(x.diagnostic));
+        if(x.link) a.links.push_back(std::move(*x.link));
+    }
+    a.report.ready_links=a.links.size();
+    return a;
+}
+
+/** @brief Compare stable bias provenance without treating the query time as a change.
+ * @param a First precise bias. @param b Second precise bias. @return Same record set. */
+bool same_bias_interval(const std::optional<PreciseCodeBias>& a,
+                        const std::optional<PreciseCodeBias>& b) {
+    if(!a || !b) return !a && !b;
+    return a->source_id==b->source_id && a->svn==b->svn &&
+        a->valid_from==b->valid_from && a->valid_until==b->valid_until &&
+        a->source_lines==b->source_lines && a->datum_id==b->datum_id &&
+        a->reference_verified==b->reference_verified;
+}
+
+/** @brief Report per-link changes across consecutive successful selections.
+ * @param previous Previous selected links. @param current Current selected links.
+ * @param precise Precise product provider, if selected.
+ * @return Conservative notifications; new links are not a global datum reset. */
+std::vector<EpochLinkTransition> link_transitions(const std::vector<EpochProductLink>& previous,
+    const std::vector<EpochProductLink>& current,const PreciseProductBundle* precise) {
+    std::vector<EpochLinkTransition> out;
+    for(const auto& link:current) {
+        const auto sat=link.request.observation.satellite;
+        const auto sig=link.request.observation.signal;
+        const auto found=std::find_if(previous.begin(),previous.end(),[&](const auto& old){
+            return old.request.observation.satellite==sat && old.request.observation.signal==sig;
+        });
+        if(found==previous.end()) {
+            out.push_back({sat,sig,LinkTransitionReason::NewLink});continue;
+        }
+        if(const auto* g=std::get_if<GpsSignalGeometry>(&link.geometry)) {
+            const auto* old=std::get_if<GpsSignalGeometry>(&found->geometry);
+            if(!old) continue;
+            if(!same_ephemeris(old->ephemeris,g->ephemeris))
+                out.push_back({sat,sig,LinkTransitionReason::BroadcastRecordChanged});
+            if(link.request.required.code && found->request.required.code &&
+               !same_isc(found->broadcast_l5_bias,link.broadcast_l5_bias))
+                out.push_back({sat,sig,LinkTransitionReason::BroadcastBiasChanged});
+        } else if(precise) {
+            const auto* old=std::get_if<PreciseLinkGeometry>(&found->geometry);
+            if(!old) continue;
+            const auto& g=std::get<PreciseLinkGeometry>(link.geometry);
+            const auto status=precise->products.clock_continuity(sat,
+                old->link.satellite.time,g.link.satellite.time);
+            if(status!=PreciseStatus::Success)
+                out.push_back({sat,sig,LinkTransitionReason::PreciseClockDiscontinuity,status});
+            if(link.request.required.code && found->request.required.code &&
+               !same_bias_interval(old->code_bias.bias,g.code_bias.bias))
+                out.push_back({sat,sig,LinkTransitionReason::PreciseBiasChanged});
+        }
+    }
+    return out;
+}
+
+/** @brief Mask numerical predictions not selected by the epoch request.
+ * @param p Prediction to restrict. @param r Required row mask. */
+void mask_rows(LinkObservationPrediction& p,const RequiredObservables& r) {
+    const ObservationPrediction absent{ObservationStatus::MissingMeasurement,std::nullopt};
+    if(!r.code) p.pseudorange=absent;
+    if(!r.phase) p.carrier_phase=absent;
+    if(!r.doppler) p.range_rate=absent;
+}
+
+}
+
+/** @brief Construct a selector-owned immutable plan. @param owner Selector identity.
+ * @param mode Selected product mode. @param reception_time Physical reception GPST.
+ * @param available_at Broadcast information cutoff. @param links Complete selected links.
+ * @param transition Estimator transition notification. */
+EpochProductPlan::EpochProductPlan(std::shared_ptr<const int> owner,ProductMode mode,
+    GnssTime reception_time,GnssTime available_at,std::vector<EpochProductLink> links,
+    EpochProductTransition transition)
+    :owner_(std::move(owner)),mode_(mode),reception_time_(reception_time),
+     available_at_(available_at),links_(std::move(links)),transition_(std::move(transition)) {}
+
+/** @brief Get the selected mode. @return Actual product mode. */
+ProductMode EpochProductPlan::mode() const noexcept {return mode_;}
+
+/** @brief Get the fixed reception epoch. @return Physical GPST. */
+GnssTime EpochProductPlan::reception_time() const noexcept {return reception_time_;}
+
+/** @brief Get the complete immutable link list. @return Selected links. */
+const std::vector<EpochProductLink>& EpochProductPlan::links() const noexcept {return links_;}
+
+/** @brief Get transition notification. @return Datum/mode transition. */
+const EpochProductTransition& EpochProductPlan::transition() const noexcept {return transition_;}
+
+/** @brief Own fixed product inputs for one receiver stream.
+ * @param oracle Broadcast ephemerides. @param broadcast_biases CNAV metadata.
+ * @param policy Requested mode and fallback policy. @param precise Optional precise bundle.
+ * @throws std::invalid_argument For unsupported policy. */
+EpochProductSelector::EpochProductSelector(Oracle oracle,SignalBiasStore broadcast_biases,
+    EpochProductPolicy policy,std::optional<PreciseProductBundle> precise)
+    :oracle_(std::move(oracle)),broadcast_biases_(std::move(broadcast_biases)),
+     policy_(policy),precise_(std::move(precise)),owner_(std::make_shared<const int>(0)) {
+    if((policy_.requested_mode!=ProductMode::Broadcast && policy_.requested_mode!=ProductMode::Precise) ||
+       (policy_.requested_mode==ProductMode::Broadcast && policy_.allow_broadcast_fallback))
+        throw std::invalid_argument("Invalid epoch product policy");
+    if(precise_ && (precise_->binding.model_id.empty() || precise_->binding.clock_datum.datum_id.empty()))
+        throw std::invalid_argument("Missing precise model/datum identity");
+}
+
+/** @brief Select one whole product bundle at a strictly increasing epoch.
+ * @param reception Physical GPST. @param cutoff Broadcast information cutoff.
+ * @param antenna Mode-specific antenna coordinates. @param requests Raw/QC link requests.
+ * @return All-or-nothing plan and attempted-mode diagnostics.
+ * @note No geometry/estimation failures, missing raw data, receiver clock,
+ * atmospheric correction or ambiguity availability can trigger fallback. */
+EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTime cutoff,
+    const EpochAntennaKinematics& antenna,const std::vector<EpochLinkRequest>& requests) {
+    EpochSelectionResult result{EpochProductStatus::InvalidInput,policy_.requested_mode,
+        std::nullopt,{},{},std::nullopt};
+    if(last_epoch_ && reception<=*last_epoch_) return result;
+    if((policy_.requested_mode==ProductMode::Broadcast || policy_.allow_broadcast_fallback) &&
+       !valid_antenna(antenna.broadcast)) return result;
+    if(policy_.requested_mode==ProductMode::Precise && precise_ &&
+       (!valid_antenna(antenna.precise) || antenna.precise_frame!=precise_->binding.frame)) return result;
+    /* Ensure the initial transmit query is representable before any state mutation. */
+    try {static_cast<void>(reception.add_ns(-kNanosecondsPerSecond));}
+    catch(const std::overflow_error&) {return result;}
+    std::set<std::pair<SatelliteId,SignalId>> seen;
+    std::vector<EpochLinkRequest> active;
+    for(const auto& r:requests) {
+        if(!seen.emplace(r.observation.satellite,r.observation.signal).second) return result;
+        auto status=EpochLinkStatus::Ready;
+        if(!any(r.required)) status=EpochLinkStatus::NotRequested;
+        else if(!supported(r.observation)) status=EpochLinkStatus::UnsupportedSignal;
+        else if(r.health!=SignalHealth::Healthy)
+            status=r.health==SignalHealth::Unhealthy?EpochLinkStatus::Unhealthy:EpochLinkStatus::UnknownHealth;
+        else if(!any(eligible(r))) status=EpochLinkStatus::InvalidMeasurement;
+        if(status!=EpochLinkStatus::Ready) {
+            auto d=diagnostic(r,status);d.eligible={};result.exclusions.push_back(std::move(d));
+            continue;
+        }
+        auto selected=r;selected.required=eligible(r);
+        if(selected.required.code!=r.required.code || selected.required.phase!=r.required.phase ||
+           selected.required.doppler!=r.required.doppler) {
+            auto d=diagnostic(selected,EpochLinkStatus::InvalidMeasurement);
+            d.requested=r.required;
+            result.exclusions.push_back(std::move(d));
+        }
+        active.push_back(std::move(selected));
+    }
+    last_epoch_=reception;
+    if(active.empty()) {result.status=EpochProductStatus::NoEligibleObservations;outage_=true;return result;}
+    auto mode=policy_.requested_mode;
+    /* Missing precise bundle may explicitly degrade without dereferencing absent coordinates. */
+    const auto initial_antenna=mode==ProductMode::Broadcast?*antenna.broadcast:
+        (precise_?*antenna.precise:AntennaKinematics{Eigen::Vector3d::Zero(),Eigen::Vector3d::Zero()});
+    auto a=attempt(mode,oracle_,broadcast_biases_,policy_,precise_?&*precise_:nullptr,
+        active,reception,cutoff,initial_antenna);
+    result.attempts.push_back(a.report);
+    if(a.links.size()!=active.size() && mode==ProductMode::Precise &&
+       policy_.allow_broadcast_fallback && !a.geometry_failure) {
+        mode=ProductMode::Broadcast;
+        a=attempt(mode,oracle_,broadcast_biases_,policy_,nullptr,active,reception,cutoff,*antenna.broadcast);
+        result.attempts.push_back(a.report);
+    }
+    if(a.links.size()!=active.size()) {
+        result.status=a.geometry_failure?EpochProductStatus::GeometryFailure:EpochProductStatus::ProductsUnavailable;
+        outage_=true;return result;
+    }
+    const std::string datum=mode==ProductMode::Broadcast?"gps-broadcast-if-reference":
+        precise_->binding.clock_datum.datum_id;
+    ProductTransition kind=ProductTransition::Initial;
+    if(last_mode_ && *last_mode_!=mode)
+        kind=mode==ProductMode::Broadcast?ProductTransition::Fallback:ProductTransition::Recovery;
+    else if(!last_mode_ && mode!=policy_.requested_mode) kind=ProductTransition::Fallback;
+    else if(last_mode_ && last_datum_!=datum) kind=ProductTransition::DatumChanged;
+    else if(outage_) kind=ProductTransition::AfterOutage;
+    else if(last_mode_) kind=ProductTransition::Unchanged;
+    auto changes=link_transitions(last_links_,a.links,mode==ProductMode::Precise?&*precise_:nullptr);
+    if(kind==ProductTransition::Unchanged && std::any_of(changes.begin(),changes.end(),
+        [](const auto& c){return c.reason!=LinkTransitionReason::NewLink;}))
+        kind=ProductTransition::DatumChanged;
+    const bool reset=kind!=ProductTransition::Unchanged;
+    EpochProductTransition transition{kind,last_mode_,last_datum_,datum,reset,outage_,std::move(changes)};
+    last_links_=a.links;
+    result.plan=EpochProductPlan(owner_,mode,reception,cutoff,std::move(a.links),std::move(transition));
+    result.status=EpochProductStatus::Success;result.actual_mode=mode;
+    last_mode_=mode;last_datum_=datum;outage_=false;
+    return result;
+}
+
+/** @brief Recompute a selected epoch with exactly its frozen product context.
+ * @param plan Current selector-owned plan. @param antenna Updated frame-specific kinematics.
+ * @return Complete replacement plan or failure; never changes mode or selector state. */
+LockedEpochResult EpochProductSelector::relinearize(const EpochProductPlan& plan,
+    const EpochAntennaKinematics& antenna) const {
+    LockedEpochResult result{EpochProductStatus::StalePlan,{},std::nullopt};
+    if(plan.owner_!=owner_ || !last_epoch_ || plan.reception_time_!=*last_epoch_) return result;
+    const auto& a=plan.mode_==ProductMode::Broadcast?antenna.broadcast:antenna.precise;
+    if(!valid_antenna(a) || (plan.mode_==ProductMode::Precise &&
+       (!precise_ || antenna.precise_frame!=precise_->binding.frame))) {
+        result.status=EpochProductStatus::InvalidInput;return result;
+    }
+    std::vector<EpochProductLink> links;
+    bool failure=false;
+    for(const auto& old:plan.links_) {
+        auto x=plan.mode_==ProductMode::Broadcast?
+            build_broadcast(oracle_,broadcast_biases_,policy_,old.request,plan.reception_time_,
+                plan.available_at_,*a,&old):
+            build_precise(&*precise_,old.request,plan.reception_time_,*a,&old);
+        failure=failure || x.diagnostic.status==EpochLinkStatus::GeometryFailure;
+        result.diagnostics.push_back(std::move(x.diagnostic));
+        if(x.link) links.push_back(std::move(*x.link));
+    }
+    if(links.size()!=plan.links_.size()) {
+        result.status=failure?EpochProductStatus::GeometryFailure:EpochProductStatus::LocalContextChanged;
+        return result;
+    }
+    result.status=EpochProductStatus::Success;
+    result.plan=EpochProductPlan(owner_,plan.mode_,plan.reception_time_,plan.available_at_,
+        std::move(links),plan.transition_);
+    return result;
+}
+
+/** @brief Evaluate only the selected observation rows using the locked adapter.
+ * @param link Selected link. @param clock Receiver clock state.
+ * @param corrections Path terms evaluated for this exact link/model.
+ * @param ambiguity_cycles Caller-managed float ambiguity.
+ * @return Independent observation predictions, restricted to eligible requested rows. */
+LinkObservationPrediction predict_epoch_link(const EpochProductLink& link,const ReceiverClock& clock,
+    const PathCorrections& corrections,std::optional<double> ambiguity_cycles) {
+    const auto& r=link.request;
+    LinkObservationPrediction result;
+    if(const auto* g=std::get_if<PreciseLinkGeometry>(&link.geometry)) {
+        result=predict_precise_gps_observation(*g,r.observation,clock,corrections,r.health,ambiguity_cycles);
+    } else {
+        const auto p=predict_gps_observation(std::get<GpsSignalGeometry>(link.geometry),
+            r.observation,clock,corrections,r.health,link.broadcast_l5_bias,ambiguity_cycles);
+        result={p.pseudorange,p.carrier_phase,p.range_rate,false,p.unspecified_path_corrections};
+    }
+    mask_rows(result,r.required);
+    return result;
+}
+
+}

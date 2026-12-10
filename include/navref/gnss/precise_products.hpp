@@ -162,6 +162,8 @@ public:
         const std::optional<OrbitInterpolationContext>& context = std::nullopt) const;
     [[nodiscard]] PreciseClockResult evaluate_clock(SatelliteId satellite, GnssTime time) const;
     [[nodiscard]] PreciseStateResult evaluate(SatelliteId satellite, GnssTime time) const;
+    [[nodiscard]] PreciseStatus clock_continuity(SatelliteId satellite,
+        GnssTime first, GnssTime last) const;
 
 private:
     std::vector<Sp3Data> orbits_;

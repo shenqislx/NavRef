@@ -538,6 +538,31 @@ PreciseClockResult PreciseProducts::evaluate_clock(SatelliteId satellite,GnssTim
     return {result.clock_status,result.clock_drift_status,std::move(result.clock)};
 }
 
+/** @brief Screen every native CLK segment crossed between two queries.
+ * @param satellite Satellite identity. @param first Earlier integer transmit GPST.
+ * @param last Later integer transmit GPST. @return First unavailable/discontinuous
+ * segment status, or Success. This is a product QC screen, not phase integrity. */
+PreciseStatus PreciseProducts::clock_continuity(SatelliteId satellite,
+    GnssTime first,GnssTime last) const {
+    if(last<first) return PreciseStatus::OutsideCoverage;
+    const auto it=clock_index_.find(satellite);
+    if(it==clock_index_.end()) return PreciseStatus::MissingSatellite;
+    const auto& samples=it->second;
+    if(!covers(samples,first) || !covers(samples,last)) return PreciseStatus::OutsideCoverage;
+    if(first==last) return evaluate_clock(satellite,first).status;
+    const auto orbit=orbit_index_.find(satellite);
+    const OrbitSeries* orbit_samples=orbit==orbit_index_.end()?nullptr:&orbit->second;
+    auto node=std::lower_bound(samples.begin(),samples.end(),first,
+        [](const auto& sample,GnssTime t){return sample.time<t;});
+    if(node!=samples.begin() && node->time!=first) --node;
+    for(auto i=static_cast<std::size_t>(node-samples.begin());
+        i+1<samples.size() && samples[i].time<last;++i) {
+        const auto status=clock_segment(samples,i,policy_,compatibility_,clocks_,orbit_samples);
+        if(status!=PreciseStatus::Success) return status;
+    }
+    return PreciseStatus::Success;
+}
+
 /** @brief Evaluate native precise orbit and clock independently.
  * @param satellite Satellite identity. @param time GPST query.
  * @return Independent native products and availability statuses. */
