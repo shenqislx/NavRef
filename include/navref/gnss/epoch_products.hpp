@@ -185,6 +185,8 @@ private:
     std::vector<EpochProductLink> last_links_;
     // Last usable context per GPS satellite/signal, retained across partial gaps.
     std::vector<EpochProductLink> link_history_;
+    // Last usable code context, even when phase/Doppler continued without code.
+    std::vector<EpochProductLink> code_history_;
 };
 
 /* Predict requested eligible rows only; corrections must be evaluated for

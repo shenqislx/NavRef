@@ -252,11 +252,13 @@ bool same_bias_interval(const std::optional<PreciseCodeBias>& a,
 }
 
 /** @brief Report per-link changes against last usable context, even across gaps.
- * @param previous Last usable contexts. @param adjacent Immediately preceding selected links.
+ * @param previous Last usable contexts. @param previous_code Last usable code contexts.
+ * @param adjacent Immediately preceding selected links.
  * @param current Current selected links.
  * @param precise Precise product provider, if selected.
  * @return Conservative notifications; new links are not a global datum reset. */
 std::vector<EpochLinkTransition> link_transitions(const std::vector<EpochProductLink>& previous,
+    const std::vector<EpochProductLink>& previous_code,
     const std::vector<EpochProductLink>& adjacent,
     const std::vector<EpochProductLink>& current,const PreciseProductBundle* precise) {
     std::vector<EpochLinkTransition> out;
@@ -280,13 +282,16 @@ std::vector<EpochLinkTransition> link_transitions(const std::vector<EpochProduct
         if(link.request.required.code &&
            (recent==adjacent.end() || !recent->request.required.code))
             out.push_back({sat,sig,LinkTransitionReason::CodeRowResumed});
+        const auto old_code=std::find_if(previous_code.begin(),previous_code.end(),[&](const auto& old){
+            return same_link(old,link);
+        });
         if(const auto* g=std::get_if<GpsSignalGeometry>(&link.geometry)) {
             const auto* old=std::get_if<GpsSignalGeometry>(&found->geometry);
             if(!old) continue;
             if(!same_ephemeris(old->ephemeris,g->ephemeris))
                 out.push_back({sat,sig,LinkTransitionReason::BroadcastRecordChanged});
-            if(link.request.required.code && found->request.required.code &&
-               !same_isc(found->broadcast_l5_bias,link.broadcast_l5_bias))
+            if(link.request.required.code && old_code!=previous_code.end() &&
+               !same_isc(old_code->broadcast_l5_bias,link.broadcast_l5_bias))
                 out.push_back({sat,sig,LinkTransitionReason::BroadcastBiasChanged});
         } else if(precise) {
             const auto* old=std::get_if<PreciseLinkGeometry>(&found->geometry);
@@ -296,8 +301,8 @@ std::vector<EpochLinkTransition> link_transitions(const std::vector<EpochProduct
                 old->link.satellite.time,g.link.satellite.time);
             if(status!=PreciseStatus::Success)
                 out.push_back({sat,sig,LinkTransitionReason::PreciseClockDiscontinuity,status});
-            if(link.request.required.code && found->request.required.code &&
-               !same_bias_interval(old->code_bias.bias,g.code_bias.bias))
+            if(link.request.required.code && old_code!=previous_code.end() &&
+               !same_bias_interval(std::get<PreciseLinkGeometry>(old_code->geometry).code_bias.bias,g.code_bias.bias))
                 out.push_back({sat,sig,LinkTransitionReason::PreciseBiasChanged});
         }
     }
@@ -411,7 +416,7 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
     if(last_mode_ && last_datum_!=datum) kind=ProductTransition::DatumChanged;
     else if(outage_) kind=ProductTransition::AfterOutage;
     else if(last_mode_) kind=ProductTransition::Unchanged;
-    auto changes=link_transitions(link_history_,last_links_,a.links,mode==ProductMode::Precise?&*precise_:nullptr);
+    auto changes=link_transitions(link_history_,code_history_,last_links_,a.links,mode==ProductMode::Precise?&*precise_:nullptr);
     if(kind==ProductTransition::Unchanged && std::any_of(changes.begin(),changes.end(),
         [](const auto& c){return c.reason==LinkTransitionReason::BroadcastRecordChanged ||
             c.reason==LinkTransitionReason::BroadcastBiasChanged ||
@@ -426,6 +431,13 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
         });
         if(old==link_history_.end()) link_history_.push_back(link);
         else *old=link;
+        if(link.request.required.code) {
+            const auto old_code=std::find_if(code_history_.begin(),code_history_.end(),[&](const auto& x){
+                return same_link(x,link);
+            });
+            if(old_code==code_history_.end()) code_history_.push_back(link);
+            else *old_code=link;
+        }
     }
     last_links_=a.links;
     result.plan=EpochProductPlan(owner_,mode,reception,cutoff,std::move(a.links),std::move(transition));

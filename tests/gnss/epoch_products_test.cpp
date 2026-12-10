@@ -256,6 +256,32 @@ TEST(EpochProducts, MissingPreciseBiasNoSubstitution) {
     EXPECT_FALSE(no_code.plan);
 }
 
+/** @brief Exact clock sample can support code/phase even without Doppler drift. */
+TEST(EpochProducts, PreciseMissingDriftRetainsCodeAndPhase) {
+    auto s=selector(ProductMode::Precise,bundle(true,true));
+    constexpr double transit=0.08;
+    const auto d=offset(kSat,SignalId::GpsL5Q,at(150));
+    ASSERT_TRUE(d);
+    const Eigen::Vector3d native=position(150)+d->offset_ecef_m;
+    const double angle=kGpsEarthRotationRadps*transit;
+    const Eigen::Vector3d q(std::cos(angle)*native.x()+std::sin(angle)*native.y(),
+        -std::sin(angle)*native.x()+std::cos(angle)*native.y(),native.z());
+    auto a=antenna_states();
+    a.precise=AntennaKinematics{q-Eigen::Vector3d(kSpeedOfLightMps*transit,0,0),Eigen::Vector3d::Zero()};
+    const auto t=at(150).add_ns(80000000);
+    auto l5=code(SignalId::GpsL5Q);l5.required={true,true,true};
+    const auto r=s.begin_epoch(t,t,a,{l5});
+    ASSERT_TRUE(r.plan);
+    const auto& diag=r.attempts[0].links[0];
+    EXPECT_EQ(diag.status,EpochLinkStatus::PartialReady);
+    EXPECT_EQ(diag.doppler_rejection,EpochLinkStatus::MissingClockDrift);
+    EXPECT_TRUE(diag.ready.code && diag.ready.phase);
+    EXPECT_FALSE(diag.ready.doppler);
+    const auto pred=predict_epoch_link(r.plan->links()[0],{0,0},corrections(),10);
+    EXPECT_TRUE(pred.pseudorange.value && pred.carrier_phase.value);
+    EXPECT_FALSE(pred.range_rate.value);
+}
+
 /** @brief Broadcast missing code correction leaves phase and Doppler usable. */
 TEST(EpochProducts, BroadcastPartialRows) {
     auto s=selector(ProductMode::Broadcast,bundle());
@@ -442,12 +468,16 @@ TEST(EpochProducts, ClockContinuityAcrossEpochs) {
     auto s=selector(ProductMode::Precise,std::move(b));
     const auto first=s.begin_epoch(at(119),at(119),antenna_states(),{code()});
     ASSERT_TRUE(first.plan);
+    // L1 is absent for one successful epoch; its prior clock context must survive.
+    ASSERT_TRUE(s.begin_epoch(at(120),at(120),antenna_states(),{code(SignalId::GpsL5Q)}).plan);
     const auto second=s.begin_epoch(at(151),at(151),antenna_states(),{code()});
     ASSERT_TRUE(second.plan);
     EXPECT_EQ(second.actual_mode,ProductMode::Precise);
     EXPECT_EQ(second.plan->transition().kind,ProductTransition::DatumChanged);
-    ASSERT_EQ(second.plan->transition().link_changes.size(),1u);
-    EXPECT_EQ(second.plan->transition().link_changes[0].reason,
+    ASSERT_EQ(second.plan->transition().link_changes.size(),3u);
+    EXPECT_EQ(second.plan->transition().link_changes[0].reason,LinkTransitionReason::LinkResumed);
+    EXPECT_EQ(second.plan->transition().link_changes[1].reason,LinkTransitionReason::CodeRowResumed);
+    EXPECT_EQ(second.plan->transition().link_changes[2].reason,
         LinkTransitionReason::PreciseClockDiscontinuity);
     EXPECT_TRUE(second.plan->transition().requires_state_reinitialization);
 }
