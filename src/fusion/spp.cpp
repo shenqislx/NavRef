@@ -317,9 +317,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
     if(!path || !noise || !std::isfinite(clock_seed_m) || policy.max_iterations==0 ||
        policy.max_backtracks>30 || !std::isfinite(policy.position_tolerance_m) ||
        policy.position_tolerance_m<=0 || !std::isfinite(policy.clock_tolerance_m) ||
-       policy.clock_tolerance_m<=0 || !std::isfinite(policy.wls.relative_rank_tolerance) ||
-       policy.wls.relative_rank_tolerance<=0 || policy.wls.relative_rank_tolerance>=1 ||
-       !std::isfinite(policy.wls.max_condition_number) || policy.wls.max_condition_number<1 ||
+       policy.clock_tolerance_m<=0 || !estimation::valid_wls_policy(policy.wls) ||
        !estimation::valid_covariance_policy(policy.wls.measurement_covariance) ||
        band(policy.clock_reference_signal)==0 || policy.max_outer_reweights>20 ||
        !std::isfinite(policy.relative_covariance_tolerance) || policy.relative_covariance_tolerance<=0 ||

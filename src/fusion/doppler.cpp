@@ -31,20 +31,26 @@ DopplerStatus translate(estimation::WlsStatus status) {
 
 }
 
+/** @brief Convert the receiver-reported tracking sigma, not a full error budget.
+ * @param link Selected observation. @return Positive range-rate sigma or absence. */
 std::optional<double> raw_doppler_sigma(const gnss::EpochProductLink& link) {
     const auto& o=link.request.observation;
     const auto lambda=wavelength_m(o.signal,o.frequency_channel);
-    if(!lambda || !o.doppler_hz.has_valid_stddev()) return std::nullopt;
+    if(!lambda || !o.doppler_hz.usable() || !o.doppler_hz.has_valid_stddev()) return std::nullopt;
     const double sigma=*lambda * *o.doppler_hz.standard_deviation;
     if(!std::isfinite(sigma) || sigma<=0.0) return std::nullopt;
     return sigma;
 }
 
+/** @brief Solve the fixed-position affine velocity model without selector mutation.
+ * @param plan Immutable selected links. @param path Frozen path-rate terms.
+ * @param noise Absolute independent total range-rate sigma. @param policy WLS policy.
+ * @return Conditional velocity, drift, and diagnostics. */
 DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
     const DopplerPathEvaluator& path,const DopplerNoiseEvaluator& noise,
     const estimation::WlsPolicy& policy) {
     DopplerResult result;
-    if(!path || !noise || plan.links().empty()) return result;
+    if(!path || !noise || !estimation::valid_wls_policy(policy) || plan.links().empty()) return result;
     const auto& seed=kinematics(plan.links().front());
     const auto capacity=static_cast<Eigen::Index>(plan.links().size());
     Eigen::MatrixXd H(capacity,4);
@@ -127,16 +133,23 @@ DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
     return result;
 }
 
+/** @brief Validate configuration, consume one epoch, and estimate velocity.
+ * @param selector Owning stream. @param reception Reception GPST. @param available_at Cutoff.
+ * @param antenna Fixed antenna position and velocity seed. @param requests Raw links.
+ * @param path Path-rate evaluator. @param noise Absolute sigma. @param policy WLS policy.
+ * @return Product selection and conditional velocity result. */
 DopplerResult solve_doppler_epoch(gnss::EpochProductSelector& selector,GnssTime reception,
     GnssTime available_at,const gnss::EpochAntennaKinematics& antenna,
     const std::vector<gnss::EpochLinkRequest>& requests,const DopplerPathEvaluator& path,
     const DopplerNoiseEvaluator& noise,const estimation::WlsPolicy& policy) {
-    if(!path || !noise) return {};
+    if(!path || !noise || !estimation::valid_wls_policy(policy)) return {};
     auto doppler_requests=requests;
     for(auto& r:doppler_requests) r.required={false,false,r.required.doppler};
     auto selection=selector.begin_epoch(reception,available_at,antenna,doppler_requests);
     DopplerResult result;
     if(selection.plan) result=solve_doppler_plan(*selection.plan,path,noise,policy);
+    else if(selection.status==gnss::EpochProductStatus::InvalidInput)
+        result.status=DopplerStatus::InvalidInput;
     else result.status=selection.status==gnss::EpochProductStatus::NoEligibleObservations?
         DopplerStatus::InsufficientDoppler:DopplerStatus::ProductSelectionFailed;
     result.selection=std::move(selection);

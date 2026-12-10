@@ -10,6 +10,13 @@
 
 namespace navref::estimation {
 
+/** @brief Check numerical rank and design conditioning policy. @param p Policy. @return Validity. */
+bool valid_wls_policy(const WlsPolicy& p) noexcept {
+    return std::isfinite(p.relative_rank_tolerance) && p.relative_rank_tolerance>0.0 &&
+        p.relative_rank_tolerance<1.0 && std::isfinite(p.max_condition_number) &&
+        p.max_condition_number>=1.0;
+}
+
 /** @brief Solve a whitened linear least squares problem by thin SVD.
  * @param H Prediction Jacobian, with rows in measurement units.
  * @param residual Observed minus predicted measurement.
@@ -26,9 +33,7 @@ WlsResult solve_wls(const Eigen::Ref<const Eigen::MatrixXd>& H,
     if(H.rows()==0 || H.cols()==0 || H.rows()!=residual.size() ||
        H.rows()!=sigma.size() || !H.allFinite() || !residual.allFinite() ||
        !sigma.allFinite() || (sigma.array()<=0.0).any() ||
-       !std::isfinite(policy.relative_rank_tolerance) ||
-       policy.relative_rank_tolerance<=0.0 || policy.relative_rank_tolerance>=1.0 ||
-       !std::isfinite(policy.max_condition_number) || policy.max_condition_number<1.0)
+       !valid_wls_policy(policy))
         return result;
     const Eigen::MatrixXd A=(H.array().colwise()/sigma.array()).matrix();
     const Eigen::VectorXd y=residual.cwiseQuotient(sigma);
@@ -198,7 +203,7 @@ WlsResult solve_wls_covariance(const Eigen::Ref<const Eigen::MatrixXd>& H,
     const Eigen::Ref<const Eigen::MatrixXd>& covariance,const WlsPolicy& policy) {
     WlsResult result;
     if(H.rows()==0 || H.cols()==0 || H.rows()!=residual.size() ||
-       !H.allFinite() || !residual.allFinite()) return result;
+       !H.allFinite() || !residual.allFinite() || !valid_wls_policy(policy)) return result;
     if(covariance.rows()!=H.rows() || covariance.cols()!=H.rows()) {
         result.status=WlsStatus::InvalidCovariance;return result;
     }

@@ -21,6 +21,10 @@ struct WlsPolicy {
     CovariancePolicy measurement_covariance;
 };
 
+/** @brief Validate rank and conditioning limits before any state mutation.
+ * @note Covariance policy is independently validated by covariance-aware callers. */
+[[nodiscard]] bool valid_wls_policy(const WlsPolicy& policy) noexcept;
+
 struct WlsResult {
     WlsStatus status{WlsStatus::InvalidInput};
     Eigen::Index rank{0};
