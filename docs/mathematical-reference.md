@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.15. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.16. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -646,6 +646,42 @@ With white acceleration spectral density $q_I$, the associated discrete covarian
 For a hybrid estimator use a GIM prior $I_1=I_{1,\mathrm{GIM}}+\delta I_1$ with uncertainty or an explicit external pseudo-observation. Estimate the residual or total delay, not both as independent full corrections. For uncombined joint estimation the code/phase derivatives w.r.t. $I_1$ are $+g_j$ and $-g_j$; rate derivative w.r.t. $\dot I_1$ is $-g_j$. If a GF-derived estimate reuses raw observations, its errors correlate with them; either use a joint model, a nonredundant transformed observation vector with covariance $ARA^T$, or propagate cross-covariances. Do not use the same information twice. Delay rate includes VTEC evolution, moving pierce point and mapping-factor variation. This is a planned model/observability contract, not implemented estimator code.
 
 References: [IGS ionosphere products](https://igs.org/products), [GF STEC and DCB estimation, Remote Sensing 2020](https://doi.org/10.3390/rs12020304), [GF and geometry-based ionosphere estimation, Atmosphere 2021](https://doi.org/10.3390/atmos12060703).
+
+### Implemented GIM interpolation and baseline neutral delay (Phase 1.5.2a)
+
+Use azimuth $A=\operatorname{atan2}(u_E,u_N)$ normalized to $[0,2\pi)$ and elevation $E=\operatorname{atan2}(u_U,\sqrt{u_E^2+u_N^2})$, with ENU components of the reception-epoch LOS. For IONEX base radius $R$ and shell height $h$, use the standard spherical thin-shell approximation (geodetic latitude treated as spherical, receiver height neglected):
+
+$$
+z'=\arcsin\!\left(\frac{R}{R+h}\cos E\right),\quad
+\psi=\frac{\pi}{2}-E-z',\quad M=\sec z'.
+$$
+
+For receiver latitude $\phi$ and longitude $\ell$,
+
+$$
+\begin{aligned}
+\phi_p&=\arcsin(\sin\phi\cos\psi+\cos\phi\sin\psi\cos A),\\
+\ell_p&=\ell+\operatorname{atan2}(\sin\psi\sin A\cos\phi,
+\cos\psi-\sin\phi\sin\phi_p).
+\end{aligned}
+$$
+
+At each bracketing map epoch $t_i$ evaluate bilinear VTEC $V_i$ at $(\phi_p,\ell_p)$ for earth-fixed interpolation, or at longitude $\ell_p+2\pi(t-t_i)/86400$ for sun-fixed interpolation (default). For $t_0<t<t_1$, $a=(t-t_0)/(t_1-t_0)$,
+
+$$
+V(t)=(1-a)V_0+aV_1,\qquad I_1=\frac{40.3\,10^{16}}{f_1^2}M V(t).
+$$
+
+All contributing grid cells must be present; exact nodes do not require zero-weight neighbors. The longitude grid is periodic; if a repeated endpoint is present, use the first column at the seam. No temporal extrapolation; default maximum bracket gap 7200 s. Map RMS is interpolated linearly with the same positive weights and scaled by $40.3\,10^{16}M/f_1^2$. This is an RMS indicator (consistent with a fully positively correlated upper-bound heuristic if RMSs were valid standard deviations), not an independent covariance model. Missing RMS does not invalidate valid TEC. IONEX UTC is converted using the caller-verified fixed GPST-UTC seconds offset; leap-second transitions are outside the initial supported domain. See [IONEX 1.0 specification](https://files.igs.org/pub/data/format/ionex1.pdf), Section 3 and Appendix A.
+
+For a baseline neutral atmosphere, with supplied pressure $p$ in hPa, temperature $T_K$ in K, relative humidity fraction $H_r$ and approximate orthometric height $H$ (ellipsoidal height in this implementation), set $T_C=T_K-273.15$ and vapor pressure $e=H_r\,6.112\exp(17.62T_C/(243.12+T_C))$ in hPa. Use Saastamoinen zenith hydrostatic and wet components,
+
+$$
+Z_h=\frac{0.0022768p}{1-0.00266\cos(2\phi)-2.8\,10^{-7}H},
+\qquad Z_w=0.002277(1255/T_K+0.05)e.
+$$
+
+The initial slant approximation is $T=(Z_h+Z_w)/\sin E$, for $E\ge5^\circ$. This is a baseline rather than a precision mapping function; use explicit meteorology, not a hidden standard atmosphere. See [INSTINCT Saastamoinen formulas](https://unistuttgart-ins.github.io/INSTINCT/Saastamoinen_8hpp.html). Delay rate includes LOS and atmospheric evolution; neither GIM nor the neutral delay function returns an inferred rate in this implementation. Supply separate derivatives or explicitly configure a zero-rate approximation. Actual final-product comparison, broadcast Klobuchar, and dual-frequency estimation are not delivered by this change.
 
 ## 8. Smoothing baseline
 

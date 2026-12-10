@@ -55,7 +55,9 @@ Use the `release` preset for optimized builds. The CLI exposes help, version, va
 
 - GPS L1 C/A and L5 I/Q geometric light-time solver and undifferenced code/phase/Doppler prediction, explicit atmospheric inputs, per-observable statuses and local Jacobians.
 
-No atmospheric coefficient ingestion/model, receiver-time calibration, INS propagation or navigation solver is implemented yet. Planned offline ionosphere support includes final IONEX GIM, bias-aware dual-frequency code/phase estimation and GIM-constrained estimation/smoothing; broadcast Klobuchar is a comparison or explicit fallback. Precise orbit/clock and compatible bias products are a subsequent workstream. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
+- IONEX 1.0 global single-layer TEC/RMS parser, multi-file GIM interpolation and L1 slant delay, local look angles and a baseline meteorology-driven neutral-atmosphere delay.
+
+No dual-frequency ionosphere estimator, receiver-time calibration, INS propagation or navigation solver is implemented yet. Planned offline ionosphere support includes final IONEX GIM, bias-aware dual-frequency code/phase estimation and GIM-constrained estimation/smoothing; broadcast Klobuchar is a comparison or explicit fallback. Precise orbit/clock and compatible bias products are a subsequent workstream. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
 
 ## Prepare an experiment
 
