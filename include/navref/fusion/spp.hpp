@@ -19,9 +19,11 @@ struct SppPathTerms {
     gnss::CodeCorrectionContext correction_context;
 };
 using SppPathEvaluator = std::function<std::optional<SppPathTerms>(const gnss::EpochProductLink&)>;
-/* Absolute independent code sigma in metres, evaluated once at initialization. */
+/* Absolute independent code sigma in metres (excluding explicit receiver
+ * calibration residual), evaluated at outer screening boundaries. */
 using SppNoiseEvaluator = std::function<std::optional<double>(const gnss::EpochProductLink&)>;
-/* Correlated noise terms evaluated once, in the accepted link order. */
+/* Correlated noise terms evaluated at outer screening boundaries, with the
+ * deterministic correction's independence provenance and replacement budgets. */
 using SppStochasticEvaluator = std::function<gnss::CodeNoiseResult(const gnss::EpochProductLink&,
     const gnss::CodeCorrectionContext&)>;
 
@@ -106,7 +108,7 @@ struct SppResult {
     std::vector<SppExclusion> exclusions;
     std::vector<gnss::EpochLinkDiagnostic> local_diagnostics;
     std::optional<estimation::WlsResult> linear_diagnostics;
-    std::size_t iterations{0};
+    std::size_t iterations{0}; // Total accepted inner updates across outer solves.
     std::size_t context_refreshes{0};
     std::optional<SppSolution> solution;
     std::vector<gnss::CodeNoiseTerms> accepted_noise;

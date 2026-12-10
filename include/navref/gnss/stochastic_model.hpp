@@ -21,6 +21,7 @@ enum class ElevationMapping { Cosecant, ThinShell, Constant };
 /* Caller attests independence from the current measurement errors, not merely
  * that a correction was evaluated in a separate module. Source ID identifies
  * the correction model/series; do not use a changing query epoch as its ID.
+ * Troposphere and other overrides likewise attest zero-mean independent sources.
  * Overrides REPLACE default residual budgets, not add independent copies.
  * Slant overrides already include elevation mapping but are L1-referenced. */
 struct CodeCorrectionContext {

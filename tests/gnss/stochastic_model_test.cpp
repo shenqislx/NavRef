@@ -84,6 +84,12 @@ TEST(StochasticModel, IonosphereProvenanceAndIndependentMappings) {
     EXPECT_NEAR(a.terms->tropo_loading_m,0.2,1e-12);
     EXPECT_NEAR(a.terms->orbit_clock_loading_m,0.4,1e-12);
     EXPECT_NEAR(a.terms->independent_bias_sigma_m,0.05,1e-12);
+    c.ionosphere_source=IonosphereCorrectionSource::ExplicitlyNeglected;
+    c.slant_iono_l1_sigma_m.reset();
+    EXPECT_EQ(evaluate_code_noise(o,e,ProductMode::Precise,c,p).status,
+        CodeNoiseStatus::UnsupportedCorrectionProvenance);
+    c.slant_iono_l1_sigma_m=10;
+    EXPECT_TRUE(evaluate_code_noise(o,e,ProductMode::Precise,c,p).terms);
     for(auto source:{IonosphereCorrectionSource::SameEpochCodeDerived,IonosphereCorrectionSource::JointlyEstimated,
                      IonosphereCorrectionSource::Unknown}) {
         c.ionosphere_source=source;

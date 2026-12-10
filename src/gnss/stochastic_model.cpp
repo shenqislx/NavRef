@@ -67,7 +67,9 @@ bool independent_code_correction(const CodeCorrectionContext& c) noexcept {
     const bool source=c.ionosphere_source==IonosphereCorrectionSource::ExternalIndependent ||
         c.ionosphere_source==IonosphereCorrectionSource::HistoryIndependent ||
         c.ionosphere_source==IonosphereCorrectionSource::ExplicitlyNeglected;
-    return source && !c.ionosphere_source_id.empty() && !c.troposphere_source_id.empty() &&
+    const bool neglected_budget=c.ionosphere_source!=IonosphereCorrectionSource::ExplicitlyNeglected ||
+        (c.slant_iono_l1_sigma_m && *c.slant_iono_l1_sigma_m>0);
+    return source && neglected_budget && !c.ionosphere_source_id.empty() && !c.troposphere_source_id.empty() &&
         valid_override(c.slant_iono_l1_sigma_m) && valid_override(c.slant_tropo_sigma_m) &&
         valid_override(c.orbit_clock_sigma_m) && valid_override(c.satellite_bias_sigma_m);
 }
@@ -76,6 +78,7 @@ bool independent_code_correction(const CodeCorrectionContext& c) noexcept {
  * @param observation Raw code, reported sigma and CN0 in dB-Hz.
  * @param elevation_rad Elevation above local horizon in radians.
  * @param mode Locked orbit/clock mode.
+ * @param context Independent correction provenance and replacement residual sigmas.
  * @param policy Explicit tracking, elevation and residual error parameters.
  * @return Component standard deviations/loadings and quality diagnostics.
  * @note Hybrid takes the maximum of available estimates, not their sum.
@@ -153,6 +156,7 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
 
 /** @brief Evaluate a selected code row using its current link geometry.
  * @param link Product-selected observation with compatible ECEF geometry.
+ * @param context Correction provenance and residual overrides.
  * @param policy Noise policy. @return Noise result or invalid geometry.
  */
 CodeNoiseResult evaluate_link_code_noise(const EpochProductLink& link,const CodeCorrectionContext& context,const CodeNoisePolicy& policy) {
@@ -173,7 +177,7 @@ CodeNoiseResult evaluate_link_code_noise(const EpochProductLink& link,const Code
 
 /** @brief Assemble diagonal independent noise and satellite common-source covariance.
  * @param rows Ordered code error budgets. @return Full covariance in m squared or absence.
- * @note R = D + B B^T, with one unit-variance latent error per satellite and source.
+ * @note R = D + B B^T, with one unit-variance latent error per satellite/source and receiver/signal.
  */
 std::optional<Eigen::MatrixXd> assemble_code_covariance(const std::vector<CodeNoiseTerms>& rows) {
     if(rows.empty()) return std::nullopt;

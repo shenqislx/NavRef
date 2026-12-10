@@ -251,7 +251,7 @@ SppStatus map_status(estimation::WlsStatus status) {
  * @param clock_seed_m Approximate receiver clock offset in metres.
  * @param requests Raw observations and independent health; only requested code is used.
  * @param path Explicit deterministic path evaluator.
- * @param noise Noise components, called only at initialization.
+ * @param noise Noise components, evaluated only at outer screening boundaries.
  * @param multicode True to retain multiple signals per satellite.
  * @param policy Iteration, convergence and numerical conditioning limits.
  * @return Solution and conditional covariance only on convergence; explicit diagnostics otherwise.
@@ -333,50 +333,50 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                     model.whitening->condition_number()};
                 result.status=SppStatus::Success;return result;
             }
-        if(iteration==policy.max_iterations) {result.status=SppStatus::NonConvergence;return result;}
-        bool accepted=false,model_available=false,local_available=false,geometry_failure=false;
-        double scale=1.0;
-        for(std::size_t trial=0;trial<=policy.max_backtracks;++trial,scale*=0.5) {
-            auto candidate=displaced(antenna,mode,scale*delta.head<3>());
-            const double candidate_clock=clock+scale*delta(3);
-            if(!std::isfinite(candidate_clock)) continue;
-            auto locked=selector.relinearize(plan,candidate);
-            bool refreshed=false;
-            if(!locked.plan && mode==ProductMode::Precise) {
-                locked=selector.refresh_local_context(plan,candidate);
-                refreshed=locked.plan.has_value();
+            if(iteration==policy.max_iterations) {result.status=SppStatus::NonConvergence;return result;}
+            bool accepted=false,model_available=false,local_available=false,geometry_failure=false;
+            double scale=1.0;
+            for(std::size_t trial=0;trial<=policy.max_backtracks;++trial,scale*=0.5) {
+                auto candidate=displaced(antenna,mode,scale*delta.head<3>());
+                const double candidate_clock=clock+scale*delta(3);
+                if(!std::isfinite(candidate_clock)) continue;
+                auto locked=selector.relinearize(plan,candidate);
+                bool refreshed=false;
+                if(!locked.plan && mode==ProductMode::Precise) {
+                    locked=selector.refresh_local_context(plan,candidate);
+                    refreshed=locked.plan.has_value();
+                }
+                if(!locked.plan) {
+                    geometry_failure=geometry_failure || locked.status==EpochProductStatus::GeometryFailure;
+                    result.local_diagnostics=locked.diagnostics;continue;
+                }
+                local_available=true;
+                auto next=linearize(*locked.plan,model,candidate_clock,path);
+                if(!next) continue;
+                model_available=true;
+                if(next->cost>=current->cost) {
+                    const double roundoff=64*std::numeric_limits<double>::epsilon()*
+                        std::max(1.0,current->cost);
+                    if(next->cost-current->cost>roundoff) continue;
+                    const auto check=estimation::solve_wls(next->H,next->residual,ones,policy.wls);
+                    if(!check.increment || check.increment->head<3>().norm()>policy.position_tolerance_m ||
+                       std::abs((*check.increment)(3))>policy.clock_tolerance_m) continue;
+                }
+                if(refreshed) ++result.context_refreshes;
+                antenna=std::move(candidate);
+                clock=candidate_clock;
+                plan=*locked.plan;
+                current=std::move(next);
+                accepted=true;
+                ++result.iterations;
+                result.local_diagnostics.clear();
+                break;
             }
-            if(!locked.plan) {
-                geometry_failure=geometry_failure || locked.status==EpochProductStatus::GeometryFailure;
-                result.local_diagnostics=locked.diagnostics;continue;
+            if(!accepted) {
+                result.status=!local_available?(geometry_failure?SppStatus::GeometryFailure:SppStatus::LocalContextChanged):
+                    (!model_available?SppStatus::ModelUnavailable:SppStatus::NoDescent);
+                return result;
             }
-            local_available=true;
-            auto next=linearize(*locked.plan,model,candidate_clock,path);
-            if(!next) continue;
-            model_available=true;
-            if(next->cost>=current->cost) {
-                const double roundoff=64*std::numeric_limits<double>::epsilon()*
-                    std::max(1.0,current->cost);
-                if(next->cost-current->cost>roundoff) continue;
-                const auto check=estimation::solve_wls(next->H,next->residual,ones,policy.wls);
-                if(!check.increment || check.increment->head<3>().norm()>policy.position_tolerance_m ||
-                   std::abs((*check.increment)(3))>policy.clock_tolerance_m) continue;
-            }
-            if(refreshed) ++result.context_refreshes;
-            antenna=std::move(candidate);
-            clock=candidate_clock;
-            plan=*locked.plan;
-            current=std::move(next);
-            accepted=true;
-            ++result.iterations;
-            result.local_diagnostics.clear();
-            break;
-        }
-        if(!accepted) {
-            result.status=!local_available?(geometry_failure?SppStatus::GeometryFailure:SppStatus::LocalContextChanged):
-                (!model_available?SppStatus::ModelUnavailable:SppStatus::NoDescent);
-            return result;
-        }
         }
     }
 }
@@ -407,12 +407,12 @@ SppResult solve_spp_epoch(EpochProductSelector& selector,GnssTime reception,Gnss
         adapter,policy.allow_independent_multicode,policy);
 }
 
-/** @brief Solve SPP with full same-satellite correlated code covariance.
+/** @brief Solve SPP with full satellite and receiver calibration covariance.
  * @param selector Session selector. @param reception Physical GPST. @param available_at Cutoff.
  * @param seed Initial antenna. @param clock_seed_m Receiver clock metres. @param requests Code links.
  * @param path Deterministic model. @param noise Correlated code error components.
  * @param policy Solver policy; independent multicode flag is irrelevant here.
- * @return SPP result with frozen measurement covariance.
+ * @return SPP result with the final inner solve's frozen measurement covariance.
  */
 SppResult solve_spp_epoch_correlated(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
     const EpochAntennaKinematics& seed,double clock_seed_m,
