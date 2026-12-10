@@ -5,12 +5,35 @@
 #include <Eigen/Core>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace navref::gnss {
 
 enum class TrackingNoiseMode { ReceiverReported, Cn0Based, Hybrid };
-enum class CodeNoiseStatus { Success, InvalidInput, BelowElevationMask, MissingTrackingNoise, NumericalFailure };
+enum class CodeNoiseStatus { Success, InvalidInput, BelowElevationMask, MissingTrackingNoise,
+    NumericalFailure, UnsupportedCorrectionProvenance };
+enum class TrackingNoiseDominantSource { Floor, ReceiverReported, Cn0Based, External };
+enum class IonosphereCorrectionSource { Unknown, ExternalIndependent, HistoryIndependent,
+    ExplicitlyNeglected, SameEpochCodeDerived, JointlyEstimated };
+enum class ElevationMapping { Cosecant, ThinShell, Constant };
+
+/* Caller attests independence from the current measurement errors, not merely
+ * that a correction was evaluated in a separate module. Source ID identifies
+ * the correction model/series; do not use a changing query epoch as its ID.
+ * Overrides REPLACE default residual budgets, not add independent copies.
+ * Slant overrides already include elevation mapping but are L1-referenced. */
+struct CodeCorrectionContext {
+    IonosphereCorrectionSource ionosphere_source{IonosphereCorrectionSource::Unknown};
+    std::string ionosphere_source_id;
+    std::string troposphere_source_id;
+    std::optional<double> slant_iono_l1_sigma_m;
+    std::optional<double> slant_tropo_sigma_m;
+    std::optional<double> orbit_clock_sigma_m;
+    std::optional<double> satellite_bias_sigma_m;
+};
+
+[[nodiscard]] bool independent_code_correction(const CodeCorrectionContext& context) noexcept;
 
 /* Illustrative initial coefficients, not calibrated F9K performance. */
 struct CodeTrackingPolicy {
@@ -24,8 +47,6 @@ struct CodeTrackingPolicy {
 
 struct CodeErrorBudget {
     double orbit_clock_sigma_m;
-    double zenith_tropo_sigma_m;
-    double zenith_iono_l1_sigma_m;
     double independent_bias_sigma_m;
 };
 
@@ -34,8 +55,15 @@ struct CodeNoisePolicy {
     std::map<SignalId,CodeTrackingPolicy> signal_tracking;
     double min_elevation_rad{0.08726646259971647};
     double multipath_zenith_sigma_m{0.50};
-    CodeErrorBudget broadcast{2.0,0.15,0.50,0.30};
-    CodeErrorBudget precise{0.10,0.15,0.50,0.10};
+    CodeErrorBudget broadcast{2.0,0.30};
+    CodeErrorBudget precise{0.10,0.10};
+    double zenith_tropo_sigma_m{0.15};
+    double zenith_iono_l1_sigma_m{0.50};
+    ElevationMapping multipath_mapping{ElevationMapping::Cosecant};
+    ElevationMapping tropo_mapping{ElevationMapping::Cosecant};
+    ElevationMapping iono_mapping{ElevationMapping::ThinShell};
+    double iono_earth_radius_m{6371000.0};
+    double iono_shell_height_m{450000.0};
 };
 
 /* All terms are standard deviations or nonnegative loadings in metres.
@@ -52,6 +80,8 @@ struct CodeNoiseTerms {
     double iono_loading_m;
     /* Absolute externally supplied independent uncertainty, not tracking noise. */
     double external_independent_sigma_m{0.0};
+    /* Shared receiver calibration residual, keyed by exact signal across satellites. */
+    double receiver_bias_loading_m{0.0};
 };
 
 struct CodeNoiseResult {
@@ -60,19 +90,24 @@ struct CodeNoiseResult {
     std::optional<double> elevation_rad;
     bool used_receiver_sigma{false};
     bool used_cn0{false};
+    std::optional<double> receiver_candidate_sigma_m;
+    std::optional<double> cn0_candidate_sigma_m;
+    std::optional<TrackingNoiseDominantSource> dominant_source;
 };
 
 [[nodiscard]] CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,
-    double elevation_rad, ProductMode mode, const CodeNoisePolicy& policy = {});
+    double elevation_rad, ProductMode mode, const CodeCorrectionContext& context,
+    const CodeNoisePolicy& policy = {});
 
 /* Convenience adapter using the selected geometry and reference ellipsoid.
  * Caller attests that the selected ECEF frame is compatible with Atlas's
  * WGS84 ellipsoid approximation; otherwise supply an external elevation. */
 [[nodiscard]] CodeNoiseResult evaluate_link_code_noise(const EpochProductLink& link,
-    const CodeNoisePolicy& policy = {});
+    const CodeCorrectionContext& context, const CodeNoisePolicy& policy = {});
 
 /* Row order is input order. Reject invalid/duplicate identities and invalid
- * variances; no diagonal jitter. Shared sources are independent across satellites. */
+ * variances; no diagonal jitter. Satellite sources are independent across satellites;
+ * receiver calibration residuals are shared across satellites of the same signal. */
 [[nodiscard]] std::optional<Eigen::MatrixXd> assemble_code_covariance(
     const std::vector<CodeNoiseTerms>& rows);
 

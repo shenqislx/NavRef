@@ -6,6 +6,8 @@
 namespace navref::gnss {
 namespace {
 
+const CodeCorrectionContext kIndependent{IonosphereCorrectionSource::ExternalIndependent,"gim-test","tropo-test"};
+
 /** @brief Create a valid GPS code with raw tracking metrics.
  * @param signal GPS tracking code. @return Synthetic observation. */
 GnssObservation sample(SignalId signal=SignalId::GpsL1Ca) {
@@ -20,27 +22,29 @@ GnssObservation sample(SignalId signal=SignalId::GpsL1Ca) {
 TEST(StochasticModel, HybridAndElevation) {
     CodeNoisePolicy p;
     auto o=sample();
-    const auto a=evaluate_code_noise(o,1.0,ProductMode::Broadcast,p);
+    const auto a=evaluate_code_noise(o,1.0,ProductMode::Broadcast,kIndependent,p);
     ASSERT_TRUE(a.terms);EXPECT_NEAR(a.terms->tracking_sigma_m,0.7,1e-12);
     EXPECT_TRUE(a.used_receiver_sigma && a.used_cn0);
+    EXPECT_EQ(a.dominant_source,TrackingNoiseDominantSource::ReceiverReported);
     o.cn0_dbhz.value=35.0;
-    const auto b=evaluate_code_noise(o,0.3,ProductMode::Broadcast,p);
+    const auto b=evaluate_code_noise(o,0.3,ProductMode::Broadcast,kIndependent,p);
     ASSERT_TRUE(b.terms);
     EXPECT_NEAR(b.terms->tracking_sigma_m,0.5*std::sqrt(10.0),1e-12);
+    EXPECT_EQ(b.dominant_source,TrackingNoiseDominantSource::Cn0Based);
     EXPECT_GT(b.terms->multipath_sigma_m,a.terms->multipath_sigma_m);
     EXPECT_GT(b.terms->iono_loading_m,a.terms->iono_loading_m);
-    EXPECT_EQ(evaluate_code_noise(o,0.01,ProductMode::Broadcast,p).status,CodeNoiseStatus::BelowElevationMask);
+    EXPECT_EQ(evaluate_code_noise(o,0.01,ProductMode::Broadcast,kIndependent,p).status,CodeNoiseStatus::BelowElevationMask);
     o.cn0_dbhz.status=MeasurementStatus::Missing;
-    EXPECT_TRUE(evaluate_code_noise(o,1,ProductMode::Precise,p).terms);
+    EXPECT_TRUE(evaluate_code_noise(o,1,ProductMode::Precise,kIndependent,p).terms);
     p.tracking.allow_single_source_hybrid=false;
-    EXPECT_EQ(evaluate_code_noise(o,1,ProductMode::Precise,p).status,CodeNoiseStatus::MissingTrackingNoise);
+    EXPECT_EQ(evaluate_code_noise(o,1,ProductMode::Precise,kIndependent,p).status,CodeNoiseStatus::MissingTrackingNoise);
 }
 
 /** @brief Same-satellite common error gives explicit L1/L5 covariance; others independent. */
 TEST(StochasticModel, CommonSources) {
     CodeNoisePolicy p;
-    const auto a=evaluate_code_noise(sample(),0.5,ProductMode::Precise,p);
-    const auto b=evaluate_code_noise(sample(SignalId::GpsL5Q),0.5,ProductMode::Precise,p);
+    const auto a=evaluate_code_noise(sample(),0.5,ProductMode::Precise,kIndependent,p);
+    const auto b=evaluate_code_noise(sample(SignalId::GpsL5Q),0.5,ProductMode::Precise,kIndependent,p);
     ASSERT_TRUE(a.terms && b.terms);
     const double gamma=std::pow(1575420000.0/1176450000.0,2);
     EXPECT_NEAR(b.terms->iono_loading_m,a.terms->iono_loading_m*gamma,1e-12);
@@ -57,6 +61,45 @@ TEST(StochasticModel, CommonSources) {
     EXPECT_FALSE(assemble_code_covariance({other}));
     other.external_independent_sigma_m=2;
     EXPECT_TRUE(assemble_code_covariance({other}));
+}
+
+/** @brief Reject endogenous/unknown ionosphere corrections and verify source-specific overrides. */
+TEST(StochasticModel, IonosphereProvenanceAndIndependentMappings) {
+    auto c=kIndependent;
+    auto p=CodeNoisePolicy{};
+    const auto o=sample();
+    constexpr double e=0.08726646259971647;
+    auto a=evaluate_code_noise(o,e,ProductMode::Precise,c,p);
+    ASSERT_TRUE(a.terms);
+    const double thin=1/std::sqrt(1-std::pow(6371000.0/6821000.0*std::cos(e),2));
+    EXPECT_NEAR(a.terms->iono_loading_m,0.5*thin,1e-12);
+    EXPECT_NEAR(a.terms->tropo_loading_m,0.15/std::sin(e),1e-12);
+    p.iono_mapping=ElevationMapping::Constant;
+    a=evaluate_code_noise(o,e,ProductMode::Precise,c,p);
+    ASSERT_TRUE(a.terms);EXPECT_NEAR(a.terms->iono_loading_m,0.5,1e-12);
+    c.slant_iono_l1_sigma_m=0.8;c.slant_tropo_sigma_m=0.2;
+    c.orbit_clock_sigma_m=0.4;c.satellite_bias_sigma_m=0.05;
+    a=evaluate_code_noise(o,e,ProductMode::Broadcast,c,p);
+    ASSERT_TRUE(a.terms);EXPECT_NEAR(a.terms->iono_loading_m,0.8,1e-12);
+    EXPECT_NEAR(a.terms->tropo_loading_m,0.2,1e-12);
+    EXPECT_NEAR(a.terms->orbit_clock_loading_m,0.4,1e-12);
+    EXPECT_NEAR(a.terms->independent_bias_sigma_m,0.05,1e-12);
+    for(auto source:{IonosphereCorrectionSource::SameEpochCodeDerived,IonosphereCorrectionSource::JointlyEstimated,
+                     IonosphereCorrectionSource::Unknown}) {
+        c.ionosphere_source=source;
+        EXPECT_EQ(evaluate_code_noise(o,e,ProductMode::Precise,c,p).status,
+            CodeNoiseStatus::UnsupportedCorrectionProvenance);
+    }
+}
+
+/** @brief Receiver calibration residual is shared across satellites, not independent row noise. */
+TEST(StochasticModel, ReceiverBiasCommonSource) {
+    CodeNoiseTerms a{{Constellation::Gps,1},SignalId::GpsL5Q,1,0,0,0,0,0,0,0.5};
+    auto b=a;b.satellite.number=2;
+    auto c=b;c.signal=SignalId::GpsL1Ca;c.receiver_bias_loading_m=0;
+    const auto R=assemble_code_covariance({a,b,c});
+    ASSERT_TRUE(R);EXPECT_NEAR((*R)(0,1),0.25,1e-12);
+    EXPECT_NEAR((*R)(0,0),1.25,1e-12);EXPECT_EQ((*R)(0,2),0.0);
 }
 
 }
