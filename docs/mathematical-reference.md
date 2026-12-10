@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.16. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.18. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -682,6 +682,51 @@ Z_h=\frac{0.0022768p}{1-0.00266\cos(2\phi)-2.8\,10^{-7}H},
 $$
 
 The initial slant approximation is $T=(Z_h+Z_w)/\sin E$, for $E\ge5^\circ$. This is a baseline rather than a precision mapping function; use explicit meteorology, not a hidden standard atmosphere. See [INSTINCT Saastamoinen formulas](https://unistuttgart-ins.github.io/INSTINCT/Saastamoinen_8hpp.html). Delay rate includes LOS and atmospheric evolution; neither GIM nor the neutral delay function returns an inferred rate in this implementation. Supply separate derivatives or explicitly configure a zero-rate approximation. Actual final-product comparison, broadcast Klobuchar, and dual-frequency estimation are not delivered by this change.
+
+### Implemented causal geometry-free ionosphere filter (Phase 1.5.2b)
+
+The initial GPS L1 C/A and L5 I/Q filter uses one receiver/satellite/exact signal pair at a time. Set $\kappa=(f_1/f_5)^2-1$. The raw observations in meters are $z_P=P_5-P_1$, $z_L=\lambda_1\varphi_1-\lambda_5\varphi_5$. For code, the complete external correction is $d_{51}=d^s_{51}+d^r_{51}$ in meters (same sign as the predicted raw GF code bias), and the corrected code is $z'_P=z_P-d_{51}$. With uncalibrated DCBs, the absolute code equation is not used. L1 TGD-only plus L5 ISC is not generally the complete satellite differential bias; a residual L1 ISC would bias the estimate.
+
+The state is $x=[I_1,\dot I_1,a_{15}]^T$ and conditional scalar measurement models are
+
+$$
+z'_P=[\kappa,0,0]x+\epsilon_P,\quad
+z_L=[\kappa,0,1]x+\epsilon_L.
+$$
+
+Assume independent white GF measurement noise with explicitly supplied variances $R_P,R_L$, deterministic known code calibration and arc-constant phase offset. These are prototype assumptions, not raw-observation independence guarantees. The process transition and covariance for elapsed time $\Delta t$ are
+
+$$
+F=\begin{bmatrix}1&\Delta t&0\\0&1&0\\0&0&1\end{bmatrix},\quad
+Q=q_I\begin{bmatrix}\Delta t^3/3&\Delta t^2/2&0\\\Delta t^2/2&\Delta t&0\\0&0&0\end{bmatrix}.
+$$
+
+On initialization, let $I_0$ and $V_I$ come from an independent external prior, or $I_0=z'_P/\kappa$, $V_I=R_P/\kappa^2$ if complete calibrated code is available. If both are available use the prior only on this step; no duplicate update. With independently specified zero-mean initial rate and variance $V_{\dot I}$, initialize from the first usable phase at that anchor epoch:
+
+$$
+\hat x_0=[I_0,0,z_L-\kappa I_0]^T,\qquad
+P_0=\begin{bmatrix}
+V_I&0&-\kappa V_I\\
+0&V_{\dot I}&0\\
+-\kappa V_I&0&R_L+\kappa^2 V_I
+\end{bmatrix}.
+$$
+
+The nonzero cross covariance is essential: the same absolute delay estimate determines the phase-offset initialization. Do not re-update with the initializing observations. Without an anchor the absolute delay and arc offset are unidentifiable; output absence. Subsequent steps use $x^-=F x$, $P^-=FPF^T+Q$, then scalar innovation $v=z-h^Tx^-$, $S=h^TP^-h+R$, $K=P^-h/S$ and Joseph covariance update
+
+$$
+x^+=x^-+Kv,\quad P^+=(\mathbf1-Kh^T)P^-(\mathbf1-Kh^T)^T+KRK^T.
+$$
+
+The two Kalman operations are named time_update and measurement_update; process_epoch is the arc-aware orchestration boundary. For each scalar update compute normalized innovation squared
+
+$$
+\operatorname{NIS}=v^2/S.
+$$
+
+Independent configurable code/phase limits default to 25 (a provisional five-standard-deviation scalar gate, not a guarantee of detection). Code rejection skips the update; phase rejection discards the current arc estimate and requires a later anchor. Initialization does not have an independent innovation; no artificial NIS is reported. Accepted code diagnostics are retained even if subsequent phase rejection retires that epoch's estimate. No NIS gate can guarantee detection of slips, particularly with a large predicted rate uncertainty.
+
+Validate covariance symmetry and PSD after initialization and each update using the existing covariance inspector on dimensionless marginal-standard-deviation coordinates $P_{ij}/(\sqrt{P_{ii}}\sqrt{P_{jj}})$, with zero-variance rows/columns required to be zero. Numerical tolerances are $10^{-12}$ absolute and relative in that scaling; no eigenvalue clipping or silent repair. This is a floating-point diagnostic, not a guarantee of calibrated covariance. The exact Joseph update preserves PSD for valid inputs. No repeated GIM constraints are applied within an initialized arc. If an anchor is unavailable initially, a later valid phase/anchor may start estimates without retroactively filling earlier epochs. Reinitialize at metadata-detected arc boundaries, conservatively dropping the preceding physical-delay prior; no hidden estimate across missing-phase intervals. This forward-only filter consumes only current/past receiver observations, although final GIM may itself be noncausal relative to recording. Comprehensive unflagged-slip detection, robust loss models beyond scalar gating, shared receiver DCB states, cross-arc/product uncertainty and backward smoothing are deferred. The conditional covariance cannot be inserted as independent noise alongside its own source PR/CP in a navigation filter.
 
 ## 8. Smoothing baseline
 
