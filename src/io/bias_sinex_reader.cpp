@@ -5,6 +5,7 @@
 #include <cmath>
 #include <locale>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -52,7 +53,7 @@ bool leap(int y) {return y%4==0 && (y%100!=0 || y%400==0);}
 
 /** @brief Parse finite four-digit-year GPST year/day/seconds tag.
  * @param s Timestamp. @return Exact integer GPST.
- * @note Open intervals and non-GPST time systems are not supported here. */
+ * @note Undefined tags are handled by the interval parser. */
 GnssTime epoch(const std::string& s) {
     if(s.size()!=14 || s[4]!=':' || s[8]!=':')
         throw std::invalid_argument("Invalid Bias-SINEX epoch");
@@ -65,6 +66,13 @@ GnssTime epoch(const std::string& s) {
     if(seconds<0) throw std::invalid_argument("Epoch before GPS origin");
     return GnssTime::from_week_tow(seconds/604800,
         (seconds%604800)*kNanosecondsPerSecond);
+}
+
+/** @brief Parse an optional time bound. @param s Native time tag.
+ * @return Absent for the all-zero undefined tag. */
+std::optional<GnssTime> bound(const std::string& s) {
+    if(s=="0000:000:00000") return std::nullopt;
+    return epoch(s);
 }
 
 /** @brief Check a RINEX code/phase observation identifier.
@@ -86,21 +94,31 @@ std::optional<gnss::BiasRecord> record(const std::string& line,std::uint64_t n,
     else if(type=="DSB") kind=gnss::BiasKind::Dsb;
     else if(type=="ISB") kind=gnss::BiasKind::Isb;
     else throw std::invalid_argument("Unsupported bias type");
+    if(line.size()<103) throw std::invalid_argument("Short bias record");
+    for(const auto i:{0u,5u,10u,14u,24u,29u,34u,49u,64u,69u,91u,103u,125u})
+        if(i<line.size() && line[i]!=' ') throw std::invalid_argument("Invalid bias field separator");
     const auto svn=field(line,6,4),prn=field(line,11,3),station=field(line,15,9);
-    if(!station.empty() || prn.empty() || prn[0]!='G') return std::nullopt;
-    if(prn.size()!=3 || svn.size()!=4 || svn[0]!='G')
+    if(prn.empty() || prn[0]!='G') return std::nullopt;
+    const bool generic=svn=="G" && prn=="G";
+    const auto scope=generic?(station.empty()?gnss::BiasScope::System:gnss::BiasScope::Receiver):
+        (station.empty()?gnss::BiasScope::Satellite:gnss::BiasScope::SatelliteReceiver);
+    if(!generic && (prn.size()!=3 || svn.size()!=4 || svn[0]!='G'))
         throw std::invalid_argument("Missing GPS SVN/PRN identity");
-    static_cast<void>(integer(svn.substr(1),1,999));
-    const SatelliteId satellite{Constellation::Gps,
+    if(!generic) static_cast<void>(integer(svn.substr(1),1,999));
+    const SatelliteId satellite{Constellation::Gps,generic?std::uint16_t{0}:
         static_cast<std::uint16_t>(integer(prn.substr(1),1,32))};
+    if(scope==gnss::BiasScope::Receiver || scope==gnss::BiasScope::SatelliteReceiver)
+        return std::nullopt;
+    if(scope==gnss::BiasScope::System && kind!=gnss::BiasKind::Isb)
+        return std::nullopt;
     const auto obs1=field(line,25,4),obs2=field(line,30,4);
     if(!observable(obs1) || (kind==gnss::BiasKind::Osb?!obs2.empty():
         (!observable(obs2) || obs1==obs2 || obs1[0]!=obs2[0])))
         throw std::invalid_argument("Invalid bias observable pair");
     if((mode==gnss::BiasMode::Absolute)!=(kind==gnss::BiasKind::Osb))
         throw std::invalid_argument("Bias mode/type mismatch");
-    const auto from=epoch(field(line,35,14)),until=epoch(field(line,50,14));
-    if(until<=from) throw std::invalid_argument("Invalid bias interval");
+    const auto from=bound(field(line,35,14)),until=bound(field(line,50,14));
+    if(from && until && *until<=*from) throw std::invalid_argument("Invalid bias interval");
     const auto unit=field(line,65,4);
     gnss::BiasUnit u;
     if(unit=="ns") u=gnss::BiasUnit::Nanoseconds;
@@ -111,11 +129,11 @@ std::optional<gnss::BiasRecord> record(const std::string& line,std::uint64_t n,
     const auto a=field(line,104,21),b=field(line,126,11);
     if(!a.empty()) slope=real(a);
     if(!b.empty()) slope_sigma=real(b);
-    if(sigma<0 || (slope_sigma && (!slope || *slope_sigma<0)) ||
+    if((slope && !from && !until) || sigma<0 || (slope_sigma && (!slope || *slope_sigma<0)) ||
        (line.size()>137 && !trim(line.substr(137)).empty()))
         throw std::invalid_argument("Invalid bias uncertainty or trailing data");
     return gnss::BiasRecord{kind,satellite,svn,obs1,obs2,from,until,u,
-                            value,sigma,slope,slope_sigma,n};
+                            value,sigma,slope,slope_sigma,n,scope};
 }
 
 }
@@ -125,8 +143,8 @@ std::optional<gnss::BiasRecord> record(const std::string& line,std::uint64_t n,
  * @param stream ASCII input. @param source_id Stable source identity.
  * @return Native product with code/phase records and reference metadata.
  * @throws std::runtime_error For malformed or unsupported input.
- * @note Require explicit G/GPS time and finite validity intervals. Skip receiver,
- * receiver-group, generic-system and non-GPS records; never apply them to rover.
+ * @note Require explicit G/GPS time; allow undefined validity bounds. Skip receiver,
+ * receiver-group and non-GPS records. Retain system ISBs for validation only.
  */
 gnss::BiasSinexData read_bias_sinex(std::istream& stream,const std::string& source_id) {
     std::uint64_t n=0;
@@ -139,28 +157,44 @@ gnss::BiasSinexData read_bias_sinex(std::istream& stream,const std::string& sour
         std::string magic,version,creator,created,agency,start,end,mode,count;
         if(!(header>>magic>>version>>creator>>created>>agency>>start>>end>>mode>>count) ||
            magic!="%=BIA" || version!="1.00" || (mode!="A" && mode!="R") ||
-           agency.size()!=3)
+           agency.size()!=3 || creator.size()!=3 || count.size()!=8)
             throw std::invalid_argument("Unsupported Bias-SINEX header");
         const auto expected=integer(count,0,100000000);
         gnss::BiasSinexData out{};
         out.source_id=source_id;out.agency=agency;
         out.mode=mode=="A"?gnss::BiasMode::Absolute:gnss::BiasMode::Relative;
+        out.creation_tag=created;
+        out.creator=creator;
+        if(!bound(created)) throw std::invalid_argument("Undefined creation time");
+        out.solution_start=bound(start);
+        out.solution_end=bound(end);
+        if(out.solution_start && out.solution_end && *out.solution_end<*out.solution_start)
+            throw std::invalid_argument("Invalid header solution bounds");
+        std::string trailing;
+        if(header>>trailing) throw std::invalid_argument("Trailing header data");
         std::string block;
+        std::set<std::string> blocks;
+        const std::set<std::string> allowed{"FILE/REFERENCE","FILE/COMMENT","INPUT/ACKNOWLEDGMENTS",
+            "BIAS/DESCRIPTION","BIAS/RECEIVER_INFORMATION","BIAS/SOLUTION"};
         bool description=false,solution=false,footer=false,mode_seen=false;
         std::size_t rows=0;
         while(std::getline(stream,line)) {
             ++n;
             if(!line.empty() && line.back()=='\r') line.pop_back();
             const auto body=trim(line);
-            if(body.empty() || line[0]=='*') continue;
+            if(body.empty()) continue;
             if(footer) throw std::invalid_argument("Data after Bias-SINEX footer");
+            if(line[0]=='*') continue;
             if(body=="%=ENDBIA") {
                 if(!block.empty()) throw std::invalid_argument("Unclosed Bias-SINEX block");
                 footer=true;continue;
             }
             if(line[0]=='+') {
+                if(block=="FILE/COMMENT" && !allowed.count(body.substr(1))) continue;
                 if(!block.empty()) throw std::invalid_argument("Nested Bias-SINEX block");
                 block=body.substr(1);
+                if(!allowed.count(block) || !blocks.insert(block).second)
+                    throw std::invalid_argument("Unknown or duplicate Bias-SINEX block");
                 if(block=="BIAS/DESCRIPTION") {
                     if(description) throw std::invalid_argument("Duplicate description");
                     description=true;
@@ -173,8 +207,13 @@ gnss::BiasSinexData read_bias_sinex(std::istream& stream,const std::string& sour
                 continue;
             }
             if(line[0]=='-') {
-                if(block!=body.substr(1)) throw std::invalid_argument("Mismatched Bias-SINEX block");
-                block.clear();continue;
+                if(block==body.substr(1) && !block.empty()) {
+                    block.clear();continue;
+                }
+                /* Published DLR products contain hyphen-led prose in FILE/COMMENT. */
+                if(block!="FILE/COMMENT" || allowed.count(body.substr(1)))
+                    throw std::invalid_argument("Mismatched Bias-SINEX block");
+                continue;
             }
             if(block=="BIAS/DESCRIPTION") {
                 out.description.push_back(line);
@@ -191,7 +230,8 @@ gnss::BiasSinexData read_bias_sinex(std::istream& stream,const std::string& sour
                     mode_seen=true;
                 } else if(key=="SATELLITE_CLOCK_REFERENCE_OBSERVABLES" && value=="G") {
                     std::string a,b;
-                    if(!(in>>a>>b) || !observable(a) || !observable(b) ||
+                    if(!(in>>a)) continue;
+                    if(!(in>>b) || !observable(a) || !observable(b) ||
                        a[0]!='C' || b[0]!='C' || a==b)
                         throw std::invalid_argument("Invalid GPS clock reference");
                     const auto pair=std::make_pair(a,b);
@@ -208,7 +248,7 @@ gnss::BiasSinexData read_bias_sinex(std::istream& stream,const std::string& sour
                 throw std::invalid_argument("Unexpected Bias-SINEX record");
             }
         }
-        if(stream.bad() || !footer || !solution || rows!=static_cast<std::size_t>(expected))
+        if(stream.bad() || !footer || !solution || !blocks.count("FILE/REFERENCE") || rows!=static_cast<std::size_t>(expected))
             throw std::invalid_argument("Incomplete Bias-SINEX product or count mismatch");
         return out;
     } catch(const std::exception& e) {

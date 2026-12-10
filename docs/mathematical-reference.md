@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.22. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.23. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -771,31 +771,20 @@ These are native product values; clock relativity and bias datum compatibility r
 
 ### Bias-SINEX and the precise GPS clock datum (Phase 1.5.3b)
 
-Bias-SINEX sign convention is $B_j=O_j-O_{j,\mathrm{unbiased}}$; a code bias in ns becomes $c\,10^{-9} B_j$ meters. A DSB record $(i,j)$ is $D_{ij}=B_i-B_j$. For a finite validity interval $[t_a,t_b)$ and reported slope $s_B$ in ns/s,
+Native bias sign is observation minus unbiased observation. For code, multiply ns by $c\,10^{-9}$ to obtain meters. DSB is $D_{ij}=B_i-B_j$; ISB is $B_{\mathrm{IF}}=\alpha B_i+\beta B_j$ where $\alpha=f_i^2/(f_i^2-f_j^2),\ \beta=1-\alpha$. For a finite interval the reported offset is referenced to its midpoint; for an open end use the start, for an open start use the end. A slope requires at least one defined bound. Bias is linear within its own interval.
+
+The explicit clock datum imposes $\alpha B_{r_1}+\beta B_{r_2}=0$. For absolute OSB use the target directly, checking both reference OSBs in strict mode, or allowing missing reference evidence with explicit attestation. Never suppress a known contradiction.
+
+For a relative DSB graph restrict to the component connected to reference1; require reference2 and target therein. Set $q_{r_1}=0$ and form the reduced incidence matrix $A$ with rows for $q_i-q_j$. With $w_i=1/\max(\sigma_i,\sigma_{\min})$ solve
 
 $$
-B(t)=B_0+s_B\left((t-t_a)-\tfrac12(t_b-t_a)\right).
-$$
-
-Absent slope means constant bias within this record only. Do not interpolate across separate intervals or infer continuity. Native sigma and slope sigma are retained, not combined into an independent variance.
-
-For explicit IF clock reference observations $r_1,r_2$ with distinct carrier frequencies $f_1,f_2$, let
-
-$$
-\alpha=\frac{f_1^2}{f_1^2-f_2^2},\qquad \beta=1-\alpha.
-$$
-
-The satellite clock reference code datum requires $\alpha B_{r_1}+\beta B_{r_2}=0$. For an absolute OSB product with matching declared reference and independently attested compatible CLK, require the target and both reference OSBs and check this constraint within the configured tolerance at both ends of the common validity interval. Use the target bias directly, without recentering.
-
-For a relative DSB product, assign an arbitrary graph potential $q_{r_1}=0$ and propagate $q_i-q_j=D_{ij}$ along active edges. Rates satisfy the same difference equations. Both the other reference and target must lie in the connected component of $r_1$. Check all redundant edges for closure over the common validity interval and reject mixed SVN or inconsistent edges. The graph has a one-dimensional additive gauge within each connected component. With the two-frequency IF datum constraint the unique resolved target is
-
-$$
+\hat q=\arg\min_q \|\operatorname{diag}(w)(Aq-d)\|_2^2,\qquad
 B_j=q_j-\alpha q_{r_1}-\beta q_{r_2}.
 $$
 
-Apply the same linear combination to rates. The first spanning path supplies the potentials; redundant edges are consistency checks, not independent least-squares observations. No cross-edge covariance or optimal graph adjustment is claimed. With tolerance 0.2 ns (configurable), consistent but noisy loops may yield path-dependent small differences; this is an engineering screen. The result's additive predicted range bias is $c\,10^{-9} B_j$; subtract the same bias if correcting the observation instead. Never do both or add broadcast TGD/ISC. Satellite DSB does not identify receiver DCB. Phase biases are preserved natively but not used in this code resolver. Compatibility is an explicit product binding, not a conclusion from agency or reference pair alone.
+Use column-pivoted QR with full reduced rank, not normal-matrix inversion. Canonically order edges, and solve value and slope right-hand sides with the same weights. Reference1 gauge fixing followed by recentering is equivalent to the exact IF constraint since incidence equations are invariant under a common additive shift. Redundant edges contribute to the fit, then residuals are checked over the stable interval. Connected ISBs are consistency checks, not added independent measurements; explicit reference ISB (satellite or system) must match zero datum, else reject rather than add a common clock offset. For linear residuals finite interval endpoint checks bound the interior; unbounded intervals reject nonzero residual slope (numerical tolerance $10^{-15}$ ns/s). No cross-edge or offset/slope covariance is modeled. Default floor 0.001 ns and residual limit 0.2 ns require product calibration. A zero native sigma is not infinite statistical weight.
 
-See [Bias-SINEX 1.00](https://files.igs.org/pub/data/format/sinex_bias_100.pdf), Sections 5 and 6. The observation model still needs precise antenna/relativity handling and whole-bundle product selection.
+Partition each satellite's supported code bias timeline at all active-set transitions. Precompute affine result on each interval, then evaluate $B(t)=B(t_0)+\dot B(t-t_0)$ via binary search. No interpolation across records, no automatic datum alignment or TGD/ISC stacking. The returned rate is a code-bias derivative, not a carrier Doppler correction. Reference evidence is not independent verification of the external CLK. See [Bias-SINEX 1.00](https://files.igs.org/pub/data/format/sinex_bias_100.pdf).
 
 ## 8. Smoothing baseline
 

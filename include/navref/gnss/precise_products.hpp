@@ -78,9 +78,17 @@ struct PreciseInterpolationPolicy {
 /* A nonempty ID is an explicit caller attestation of a homogeneous product
  * series, including product class, frame, antenna/clock datum and daily alignment.
  * Header checks and numerical checks are necessary, not sufficient. */
+struct ClockDatum {
+    std::string datum_id;
+    std::string reference1;
+    std::string reference2;
+    std::string product_family;
+};
+
 struct CompatibleProductSet {
     std::string id;
     bool allow_cross_file_clock{false};
+    std::optional<ClockDatum> clock_datum{};
 };
 
 enum class PreciseStatus {
@@ -111,6 +119,7 @@ struct PreciseClock {
     std::vector<std::string> source_ids;
     SatelliteId satellite{};
     std::optional<GnssTime> query_time{};
+    std::optional<ClockDatum> datum{};
 };
 
 struct PreciseStateResult {

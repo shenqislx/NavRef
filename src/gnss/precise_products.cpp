@@ -373,10 +373,6 @@ std::vector<Sample> merge_series(std::vector<Sample> samples,Merge merge) {
         if(!result.empty() && sample.time==result.back().time) merge(result.back(),sample);
         else result.push_back(std::move(sample));
     }
-    if(result.clock) {
-        result.clock->satellite=satellite;
-        result.clock->query_time=time;
-    }
     return result;
 }
 
@@ -514,6 +510,7 @@ PreciseStateResult PreciseProducts::evaluate(SatelliteId satellite,GnssTime time
     if(result.clock) {
         result.clock->satellite=satellite;
         result.clock->query_time=time;
+        result.clock->datum=compatibility_.clock_datum;
     }
     return result;
 }
