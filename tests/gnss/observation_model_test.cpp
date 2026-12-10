@@ -304,5 +304,34 @@ TEST(GpsObservation, CorrectionsAndTracking) {
     EXPECT_EQ(p.range_rate.status,ObservationStatus::SatelliteMismatch);
 }
 
+/** @brief Compare broadcast adapter rows with the original physical equations. */
+TEST(GpsObservation, BroadcastAdapterRegression) {
+    const auto e=record();const auto c=corrections();
+    const auto t=e.toe.add_ns(1234000000000LL);
+    const auto solved=solve_gps_geometry(e,t,antenna());
+    ASSERT_TRUE(solved.geometry);
+    const auto& g=*solved.geometry;
+    const auto p=predict_gps_observation(g,observation(),{42,-0.2},c,
+        SignalHealth::Unknown,std::nullopt,10);
+    ASSERT_TRUE(p.pseudorange.value && p.carrier_phase.value && p.range_rate.value && p.context);
+    const double frac=t.difference_seconds(g.satellite.time)-g.transit_time_s;
+    const double common=g.range_m+42-kSpeedOfLightMps*
+        (g.satellite.clock_bias_s+g.satellite.clock_drift_sps*frac);
+    EXPECT_NEAR(p.pseudorange.value->predicted,common+2.4+5+0.3+
+        kSpeedOfLightMps*e.tgd_s,1e-8);
+    EXPECT_NEAR(p.carrier_phase.value->predicted,common+2.4-5-0.2+
+        10*kSpeedOfLightMps/1575420000.0,1e-8);
+    EXPECT_NEAR(p.range_rate.value->predicted,g.range_rate_mps-0.2-
+        kSpeedOfLightMps*g.satellite.clock_drift_sps*g.transmission_time_rate+
+        0.001-0.004+0.003,1e-10);
+    EXPECT_EQ(p.context->mode,ProductMode::Broadcast);
+    EXPECT_EQ(p.context->antenna_reference,AntennaReference::BroadcastReferenceApc);
+    EXPECT_TRUE(p.unspecified_path_corrections);
+    const auto code_only=predict_gps_observation(g,observation(),{42},c,
+        SignalHealth::Unknown,std::nullopt,10);
+    EXPECT_TRUE(code_only.pseudorange.value);
+    EXPECT_EQ(code_only.range_rate.status,ObservationStatus::MissingReceiverClockDrift);
+}
+
 }
 }

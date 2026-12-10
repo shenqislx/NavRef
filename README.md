@@ -139,3 +139,5 @@ NavRef is licensed under the [BSD 3-Clause License](LICENSE).
 Third-party libraries and incorporated source code remain subject to their respective licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
 
 Phase 1.5.3c1 adds shared GPS light-time and observation equations with a precise SP3/CLK/BIA adapter, explicit clock/relativity convention and caller-supplied signal-specific antenna offset/rate. The original broadcast API remains available. Automatic ANTEX/attitude calibration, epoch-wide product locking and whole-bundle fallback, WLS SPP and trajectory output are not implemented by this workstream.
+
+The c1 review revision separates orbit-only light-time iteration from final CLK/BIA evaluation, supports exact local SP3 node locks, and binds common observation contexts. Precise aggregate path corrections require explicit availability; broadcast reference APC is distinguished from signal-specific APC. Receiver clock bias/drift are independently gated. Epoch-level bundle fallback remains c2.

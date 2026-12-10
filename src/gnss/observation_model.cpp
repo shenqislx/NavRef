@@ -88,19 +88,46 @@ ObservationPrediction predicted_row(double observed, double predicted,
  * @return True if numerical inputs are usable.
  */
 bool valid_context(const GpsLinkGeometry& geometry, const ReceiverClock& clock) {
-    return std::isfinite(clock.bias_m) && std::isfinite(clock.drift_mps) &&
-           geometry.line_of_sight_ecef.allFinite() &&
+    static_cast<void>(clock);
+    return geometry.line_of_sight_ecef.allFinite() &&
            geometry.range_position_gradient.allFinite() &&
            std::isfinite(geometry.range_m) && geometry.range_m > 0.0 &&
            std::isfinite(geometry.range_rate_mps) &&
            std::isfinite(geometry.light_time_denominator) &&
            geometry.light_time_denominator > 0.5 &&
            std::isfinite(geometry.transmission_time_rate) &&
-           std::isfinite(geometry.satellite.clock_bias_s) &&
+           (!geometry.satellite.clock_bias_s || std::isfinite(*geometry.satellite.clock_bias_s)) &&
            (!geometry.satellite.clock_drift_sps ||
             std::isfinite(*geometry.satellite.clock_drift_sps)) &&
            std::isfinite(geometry.transmit_fraction_s) &&
            std::abs(geometry.transmit_fraction_s) <= 1.000001e-9;
+}
+
+/** @brief Compare complete link identities. @param a First context.
+ * @param b Second context. @return Exact identity agreement. */
+bool same_context(const ObservationModelContext& a,const ObservationModelContext& b) {
+    return a.mode==b.mode && a.satellite==b.satellite && a.signal==b.signal &&
+        a.transmit_time==b.transmit_time && a.model_id==b.model_id &&
+        a.clock_datum_id==b.clock_datum_id && a.antenna_reference==b.antenna_reference &&
+        a.orbit_sources==b.orbit_sources && a.clock_sources==b.clock_sources &&
+        a.clock_reference1==b.clock_reference1 && a.clock_reference2==b.clock_reference2 &&
+        a.product_family==b.product_family && a.frame==b.frame &&
+        a.antenna_model_id==b.antenna_model_id && a.broadcast_record_id==b.broadcast_record_id &&
+        a.orbit_nodes==b.orbit_nodes && a.clock_segment==b.clock_segment;
+}
+
+/** @brief Check aggregate path correction policy. @param status Declared availability.
+ * @param value Numerical correction. @param precise Require explicit declaration.
+ * @return True for available or intentionally omitted correction. */
+bool correction_available(CorrectionAvailability status,double value,bool precise) {
+    if(!std::isfinite(value)) return false;
+    switch(status) {
+    case CorrectionAvailability::Applied: return true;
+    case CorrectionAvailability::ExplicitlyNeglected:
+    case CorrectionAvailability::NotRequired: return value==0;
+    case CorrectionAvailability::Unspecified: return !precise;
+    default: return false;
+    }
 }
 
 }
@@ -130,8 +157,15 @@ LinkGeometryResult solve_gps_link_geometry(SatelliteId satellite,GnssTime recept
         if (!std::isfinite(transit) || transit <= 0.0 || transit >= kMaxTransitS) {
             return {GeometryStatus::InvalidInput, std::nullopt};
         }
-        const auto ns = static_cast<std::int64_t>(
-            std::ceil(transit * kNanosecondsPerSecond));
+        /* Treat a near-integer query as exact only within the same closure
+         * tolerance as the vacuum solve. Avoid rounding an exact sample to
+         * the preceding nanosecond because of floating-point iteration noise. */
+        const auto nearest_ns=std::llround(transit*kNanosecondsPerSecond);
+        const double nearest_s=static_cast<double>(nearest_ns)/kNanosecondsPerSecond;
+        if(std::abs(transit-nearest_s)<=kTransitToleranceS) transit=nearest_s;
+        const auto ns=std::abs(transit-nearest_s)<=kTransitToleranceS?
+            static_cast<std::int64_t>(nearest_ns):
+            static_cast<std::int64_t>(std::ceil(transit*kNanosecondsPerSecond));
         GnssTime transmit = reception_time;
         try {
             transmit = reception_time.add_ns(-ns);
@@ -144,7 +178,7 @@ LinkGeometryResult solve_gps_link_geometry(SatelliteId satellite,GnssTime recept
         if (!(sv.satellite==satellite) || sv.time!=transmit ||
             !sv.position_ecef_m.allFinite() || !sv.velocity_ecef_mps.allFinite() ||
             sv.velocity_ecef_mps.stableNorm() >= kSpeedOfLightMps*0.01 ||
-            !std::isfinite(sv.clock_bias_s) ||
+            (sv.clock_bias_s && !std::isfinite(*sv.clock_bias_s)) ||
             (sv.clock_drift_sps && !std::isfinite(*sv.clock_drift_sps))) {
             return {GeometryStatus::InvalidInput,std::nullopt};
         }
@@ -236,23 +270,46 @@ LinkObservationPrediction predict_gps_link_observation(
         return rejected_all(health==SignalHealth::Unhealthy?
             ObservationStatus::UnhealthySignal:ObservationStatus::UnknownHealth);
     if(!valid_context(geometry,clock)) return rejected_all(ObservationStatus::InvalidInput);
+    if(!geometry.context || !(geometry.context->satellite==geometry.satellite.satellite) ||
+       geometry.context->signal!=observation.signal ||
+       geometry.context->transmit_time!=geometry.satellite.time ||
+       geometry.context->model_id.empty() || geometry.context->clock_datum_id.empty() ||
+       (geometry.context->mode!=ProductMode::Precise && geometry.context->mode!=ProductMode::Broadcast) ||
+       (geometry.context->mode==ProductMode::Precise &&
+        geometry.context->antenna_reference!=AntennaReference::SignalSpecificApc) ||
+       (geometry.context->mode==ProductMode::Broadcast &&
+        geometry.context->antenna_reference!=AntennaReference::BroadcastReferenceApc))
+        return rejected_all(ObservationStatus::ModelContextMismatch);
+    const bool precise=geometry.context->mode==ProductMode::Precise;
     const auto frequency=carrier_frequency_hz(observation.signal);
     if(!frequency) return rejected_all(ObservationStatus::UnsupportedSignal);
     const double lambda=kSpeedOfLightMps / *frequency;
     const double ratio=kL1FrequencyHz / *frequency;
     const double gamma=ratio*ratio;
     const double sv_drift=geometry.satellite.clock_drift_sps.value_or(0.0);
-    const double sv_clock=geometry.satellite.clock_bias_s+sv_drift*geometry.transmit_fraction_s;
-    const double common=geometry.range_m+clock.bias_m-kSpeedOfLightMps*sv_clock;
+    std::optional<double> common;
+    if(geometry.satellite.clock_bias_s && std::isfinite(clock.bias_m)) {
+        const double sv_clock=*geometry.satellite.clock_bias_s+sv_drift*geometry.transmit_fraction_s;
+        common=geometry.range_m+clock.bias_m-kSpeedOfLightMps*sv_clock;
+    }
     ObservationJacobian range_jac;
     range_jac.position=(1.0+sv_drift)*geometry.range_position_gradient;
     range_jac.clock_bias=1.0;
     const bool delays=finite(corrections.ionosphere_l1_m) && finite(corrections.troposphere_m);
     auto result=rejected_all(ObservationStatus::MissingMeasurement);
-    result.clock_bias_held_fixed=!geometry.satellite.clock_drift_sps;
+    result.clock_bias_held_fixed=geometry.satellite.clock_bias_s && !geometry.satellite.clock_drift_sps;
+    result.unspecified_path_corrections=
+        (observation.pseudorange_m.usable() && corrections.code_availability==CorrectionAvailability::Unspecified) ||
+        (observation.carrier_phase_cycles.usable() && corrections.phase_availability==CorrectionAvailability::Unspecified) ||
+        (observation.doppler_hz.usable() && corrections.phase_rate_availability==CorrectionAvailability::Unspecified);
     if(observation.pseudorange_m.usable()) {
-        if(!delays) result.pseudorange=rejected(ObservationStatus::MissingPathCorrection);
+        if(!std::isfinite(clock.bias_m)) result.pseudorange=rejected(ObservationStatus::MissingReceiverClockBias);
+        else if(!geometry.satellite.clock_bias_s) result.pseudorange=rejected(ObservationStatus::MissingClockBias);
+        else if(!delays || !correction_available(corrections.code_availability,corrections.other_code_m,precise))
+            result.pseudorange=rejected(ObservationStatus::MissingPathCorrection);
         else if(!code_bias) result.pseudorange=rejected(ObservationStatus::MissingCodeBias);
+        else if(!code_bias->context || !same_context(*geometry.context,*code_bias->context))
+            result.pseudorange=rejected(ObservationStatus::ModelContextMismatch);
         else if(!std::isfinite(code_bias->range_bias_m) || !std::isfinite(code_bias->rate_mps))
             result.pseudorange=rejected(ObservationStatus::InvalidInput);
         else {
@@ -260,7 +317,7 @@ LinkObservationPrediction predict_gps_link_observation(
             jac.position=(1.0+sv_drift-code_bias->rate_mps/kSpeedOfLightMps)*
                 geometry.range_position_gradient;
             const double b=code_bias->range_bias_m+code_bias->rate_mps*geometry.transmit_fraction_s;
-            const double prediction=common+*corrections.troposphere_m+
+            const double prediction=*common+*corrections.troposphere_m+
                 gamma* *corrections.ionosphere_l1_m+corrections.other_code_m+b;
             result.pseudorange=predicted_row(*observation.pseudorange_m.value,prediction,jac);
         }
@@ -272,20 +329,25 @@ LinkObservationPrediction predict_gps_link_observation(
             result.carrier_phase=rejected(ObservationStatus::UnresolvedHalfCycle);
         else if(!finite(ambiguity_cycles))
             result.carrier_phase=rejected(ObservationStatus::MissingAmbiguity);
-        else if(!delays) result.carrier_phase=rejected(ObservationStatus::MissingPathCorrection);
+        else if(!std::isfinite(clock.bias_m)) result.carrier_phase=rejected(ObservationStatus::MissingReceiverClockBias);
+        else if(!geometry.satellite.clock_bias_s) result.carrier_phase=rejected(ObservationStatus::MissingClockBias);
+        else if(!delays || !correction_available(corrections.phase_availability,corrections.other_phase_m,precise))
+            result.carrier_phase=rejected(ObservationStatus::MissingPathCorrection);
         else {
             auto jac=range_jac;
             jac.ambiguity_cycles=lambda;
-            const double prediction=common+*corrections.troposphere_m-
+            const double prediction=*common+*corrections.troposphere_m-
                 gamma* *corrections.ionosphere_l1_m+lambda* *ambiguity_cycles+corrections.other_phase_m;
             result.carrier_phase=predicted_row(lambda* *observation.carrier_phase_cycles.value,
                 prediction,jac);
         }
     }
     if(observation.doppler_hz.usable()) {
-        if(!geometry.satellite.clock_drift_sps)
+        if(!std::isfinite(clock.drift_mps)) result.range_rate=rejected(ObservationStatus::MissingReceiverClockDrift);
+        else if(!geometry.satellite.clock_drift_sps)
             result.range_rate=rejected(ObservationStatus::MissingClockDrift);
-        else if(!finite(corrections.ionosphere_l1_rate_mps) || !finite(corrections.troposphere_rate_mps))
+        else if(!finite(corrections.ionosphere_l1_rate_mps) || !finite(corrections.troposphere_rate_mps) ||
+                !correction_available(corrections.phase_rate_availability,corrections.other_phase_rate_mps,precise))
             result.range_rate=rejected(ObservationStatus::MissingPathCorrection);
         else {
             ObservationJacobian jac;
@@ -333,19 +395,28 @@ GpsObservationPrediction predict_gps_observation(
         return {p.pseudorange,p.carrier_phase,p.range_rate,std::nullopt};
     }
     const auto& s=geometry.satellite;
+    const auto source=std::visit([](const auto& e){return e.source_id;},geometry.ephemeris);
+    ObservationModelContext context{ProductMode::Broadcast,s.satellite,observation.signal,s.time,
+        "gps-broadcast","gps-broadcast-if-reference",geometry.antenna_reference,{source},{source}};
+    context.product_family="GPS broadcast";
+    context.frame="WGS84 broadcast";
+    context.broadcast_record_id=std::visit([](const auto& e){
+        return e.source_id+":"+std::to_string(e.source_line);
+    },geometry.ephemeris);
     const GpsLinkGeometry link{geometry.reception_time,geometry.antenna,
         {s.satellite,s.time,s.position_ecef_m,s.velocity_ecef_mps,s.clock_bias_s,s.clock_drift_sps},
         geometry.transit_time_s,fraction,geometry.satellite_position_at_reception_ecef_m,
         geometry.rotated_satellite_velocity_ecef_mps,geometry.line_of_sight_ecef,geometry.range_m,
         geometry.range_rate_mps,geometry.light_time_denominator,geometry.range_position_gradient,
-        geometry.transmission_time_rate};
+        geometry.transmission_time_rate,context};
     const auto b=gps_code_bias(geometry.ephemeris,observation.signal,l5_bias);
     std::optional<LinkCodeBias> bias;
-    if(b) bias=LinkCodeBias{b->predicted_range_bias_m,0};
+    if(b) bias=LinkCodeBias{b->predicted_range_bias_m,0,context};
     const auto p=predict_gps_link_observation(link,observation,clock,corrections,health,bias,
         ambiguity_cycles);
     return {p.pseudorange,p.carrier_phase,p.range_rate,
-        p.pseudorange.status==ObservationStatus::Success?b:std::nullopt};
+        p.pseudorange.status==ObservationStatus::Success?b:std::nullopt,
+        p.unspecified_path_corrections,context};
 }
 
 }

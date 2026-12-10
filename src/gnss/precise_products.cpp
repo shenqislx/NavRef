@@ -142,6 +142,7 @@ bool orbit_seam_valid(const OrbitSeries& samples,std::size_t index,
  * @param time Query GPST. @param policy Interpolation limits.
  * @param output Result on success.
  * @param products Native sources. @param satellite Satellite identity.
+ * @param product_set_id Immutable series identity. @param context Optional fixed stencil.
  * @return Explicit interpolation status.
  * @note Nodes are scaled relative to the query epoch. Optional rotation to fixed
  * query axes improves polynomial conditioning. No extrapolation, missing nodes
@@ -150,14 +151,30 @@ bool orbit_seam_valid(const OrbitSeries& samples,std::size_t index,
 PreciseStatus interpolate_orbit(const Sp3Data& product,const OrbitSeries& samples,
                                GnssTime time,const PreciseInterpolationPolicy& policy,
                                std::optional<PreciseOrbit>& output,
-                               const std::vector<Sp3Data>& products,SatelliteId satellite) {
+                               const std::vector<Sp3Data>& products,SatelliteId satellite,
+                               const std::string& product_set_id,
+                               const std::optional<OrbitInterpolationContext>& context) {
     const auto n=policy.orbit_nodes;
     if(samples.size()<n) return PreciseStatus::InsufficientNodes;
     const auto upper=std::lower_bound(samples.begin(),samples.end(),time,
         [](const auto& sample,GnssTime t){return sample.time<t;});
     const auto index=static_cast<std::size_t>(upper-samples.begin());
     const auto left=index>n/2?index-n/2:0;
-    const auto start=std::min(left,samples.size()-n);
+    auto start=std::min(left,samples.size()-n);
+    if(context) {
+        if(!(context->satellite==satellite) || context->product_set_id!=product_set_id ||
+           context->rotated!=policy.rotate_orbit_nodes || context->nodes.size()!=n)
+            return PreciseStatus::IncompatibleProducts;
+        const auto first=std::lower_bound(samples.begin(),samples.end(),context->nodes.front().first,
+            [](const auto& sample,GnssTime t){return sample.time<t;});
+        start=static_cast<std::size_t>(first-samples.begin());
+        if(start>samples.size()-n) return PreciseStatus::IncompatibleProducts;
+        for(std::size_t i=0;i<n;++i)
+            if(samples[start+i].time!=context->nodes[i].first ||
+               samples[start+i].source_id!=context->nodes[i].second)
+                return PreciseStatus::IncompatibleProducts;
+    }
+    OrbitInterpolationContext selected{satellite,product_set_id,policy.rotate_orbit_nodes,{}};
     std::vector<double> nodes(n);
     std::vector<Eigen::Vector3d> coefficient(n);
     const double scale=product.interval_s;
@@ -181,6 +198,7 @@ PreciseStatus interpolate_orbit(const Sp3Data& product,const OrbitSeries& sample
         if(i>0 && sample.source_id!=samples[start+i-1].source_id &&
            !orbit_seam_valid(samples,start+i,policy,products,satellite)) return PreciseStatus::IncompatibleProducts;
         append_source(sources,sample.source_id);
+        selected.nodes.emplace_back(sample.time,sample.source_id);
         for(std::size_t j=0;j<3;++j) {
             if(!sample.position_sigma_m[j]) complete[j]=false;
             else sigma[j]=std::max(sigma[j].value_or(0.0),*sample.position_sigma_m[j]);
@@ -217,7 +235,7 @@ PreciseStatus interpolate_orbit(const Sp3Data& product,const OrbitSeries& sample
         return PreciseStatus::NumericalFailure;
     }
     output=PreciseOrbit{p,dp,ddp,samples[start].time,samples[start+n-1].time,
-                        sources.front(),product.frame,sources,sigma};
+                        sources.front(),product.frame,sources,sigma,std::move(selected)};
     return PreciseStatus::Success;
 }
 
@@ -482,37 +500,51 @@ PreciseProducts::PreciseProducts(std::vector<Sp3Data> orbits,std::vector<ClockDa
     }
 }
 
-/**
- * @brief Evaluate native precise ECEF orbit and CLK independently.
- * @param satellite GPS satellite identity. @param time Physical GPST query.
- * @return Per-product statuses and native interpolated values with source brackets.
- * @note Interpolate within the explicitly compatible product series, with seam
- * checks. No relativity correction, antenna shift, broadcast fallback or claim
- * of a complete observation-model clock.
- */
-PreciseStateResult PreciseProducts::evaluate(SatelliteId satellite,GnssTime time) const {
+/** @brief Evaluate native orbit with optional locked interpolation nodes.
+ * @param satellite Satellite identity. @param time GPST query.
+ * @param context Previously selected local polynomial context, if any.
+ * @return Orbit status and provenance; never extrapolate or silently reselect. */
+PreciseOrbitResult PreciseProducts::evaluate_orbit(SatelliteId satellite,GnssTime time,
+    const std::optional<OrbitInterpolationContext>& context) const {
+    PreciseOrbitResult result{PreciseStatus::MissingSatellite,std::nullopt};
+    const auto it=orbit_index_.find(satellite);
+    if(it==orbit_index_.end()) return result;
+    result.status=PreciseStatus::OutsideCoverage;
+    if(covers(it->second,time))
+        result.status=interpolate_orbit(orbits_.front(),it->second,time,policy_,result.orbit,
+            orbits_,satellite,compatibility_.id,context);
+    return result;
+}
+
+/** @brief Evaluate only native CLK and its independently available derivative.
+ * @param satellite Satellite identity. @param time GPST query.
+ * @return Clock bias/drift statuses and native provenance. */
+PreciseClockResult PreciseProducts::evaluate_clock(SatelliteId satellite,GnssTime time) const {
     PreciseStateResult result{PreciseStatus::MissingSatellite,PreciseStatus::MissingSatellite,
-                             std::nullopt,std::nullopt,PreciseStatus::MissingSatellite};
-    const OrbitSeries* selected_orbit=nullptr;
-    const auto orbit=orbit_index_.find(satellite);
-    if(orbit!=orbit_index_.end()) {
-        selected_orbit=&orbit->second;
-        result.orbit_status=PreciseStatus::OutsideCoverage;
-        if(covers(*selected_orbit,time))
-            result.orbit_status=interpolate_orbit(orbits_.front(),*selected_orbit,time,policy_,result.orbit,orbits_,satellite);
-    }
+        std::nullopt,std::nullopt,PreciseStatus::MissingSatellite};
     const auto clock=clock_index_.find(satellite);
+    const auto orbit=orbit_index_.find(satellite);
+    const OrbitSeries* orbit_samples=orbit==orbit_index_.end()?nullptr:&orbit->second;
     if(clock!=clock_index_.end()) {
         result.clock_status=result.clock_drift_status=PreciseStatus::OutsideCoverage;
         if(covers(clock->second,time))
-            interpolate_clock(clock->second,time,policy_,compatibility_,clocks_,selected_orbit,result);
+            interpolate_clock(clock->second,time,policy_,compatibility_,clocks_,orbit_samples,result);
     }
     if(result.clock) {
         result.clock->satellite=satellite;
         result.clock->query_time=time;
         result.clock->datum=compatibility_.clock_datum;
     }
-    return result;
+    return {result.clock_status,result.clock_drift_status,std::move(result.clock)};
+}
+
+/** @brief Evaluate native precise orbit and clock independently.
+ * @param satellite Satellite identity. @param time GPST query.
+ * @return Independent native products and availability statuses. */
+PreciseStateResult PreciseProducts::evaluate(SatelliteId satellite,GnssTime time) const {
+    auto orbit=evaluate_orbit(satellite,time);
+    auto clock=evaluate_clock(satellite,time);
+    return {orbit.status,clock.status,std::move(orbit.orbit),std::move(clock.clock),clock.drift_status};
 }
 
 }

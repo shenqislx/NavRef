@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.24. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.25. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -788,7 +788,7 @@ Partition each satellite's supported code bias timeline at all active-set transi
 
 ### Common physical link and precise orbit/clock adaptation (Phase 1.5.3c1)
 
-Use the same vacuum light-time equations for both broadcast and precise data. The integer transmit query is the floor of the physical transmit GPST, with fractional offset $\epsilon$ in $[0,1\ {\rm ns})$. Evaluate position and clock at that integer epoch; adjust to continuous time using the respective derivatives when available. Retain the native product query identity and use the same reception rotation and implicit geometric derivatives as the broadcast model.
+Use the same vacuum light-time equations for both broadcast and precise data. The vacuum equation depends only on orbit/APC and receiver kinematics, not the satellite clock. Lock the exact orbit polynomial nodes during local geometry iteration; evaluate native CLK and compatible BIA only at the converged transmit epoch. A normal CLK sample boundary is not a product datum discontinuity. At an isolated clock sample or last valid segment endpoint permit numerical equality within the geometric closure tolerance but no forward extrapolation. A caller can reuse the orbit lock for local relinearization; reselecting the stencil requires recomputing the local model and Jacobian. Except for numerical equality within the closure tolerance at an integer nanosecond, the integer transmit query is the floor of the physical transmit GPST, with fractional offset $\epsilon$ in $[0,1\ {\rm ns})$. Evaluate position and clock at that integer epoch; adjust to continuous time using the respective derivatives when available. Retain the native product query identity and use the same reception rotation and implicit geometric derivatives as the broadcast model.
 
 For a precise CoM position $r$, velocity $v$ and acceleration $a$, use a calibrated signal-specific satellite antenna offset $d$ and its ECEF derivative $\dot d$ supplied externally in the same frame:
 

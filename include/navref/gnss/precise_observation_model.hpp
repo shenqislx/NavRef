@@ -76,7 +76,8 @@ struct PreciseLinkResult {
     const PreciseProducts& products, const PreciseBiasStore& biases,
     const PreciseModelBinding& binding, SatelliteId satellite, SignalId signal,
     GnssTime reception_time, const AntennaKinematics& antenna,
-    const SatelliteAntennaEvaluator& antenna_evaluator = {});
+    const SatelliteAntennaEvaluator& antenna_evaluator = {},
+    const std::optional<OrbitInterpolationContext>& orbit_context = std::nullopt);
 
 [[nodiscard]] LinkObservationPrediction predict_precise_gps_observation(
     const PreciseLinkGeometry& geometry, const GnssObservation& observation,

@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace navref::gnss {
 
@@ -97,6 +98,15 @@ enum class PreciseStatus {
     NumericalFailure, IncompatibleProducts, ClockReferenceBoundary
 };
 
+/* A local polynomial lock, valid only with the same immutable product series.
+ * Node identities are epoch/source pairs in interpolation order. */
+struct OrbitInterpolationContext {
+    SatelliteId satellite;
+    std::string product_set_id;
+    bool rotated;
+    std::vector<std::pair<GnssTime,std::string>> nodes;
+};
+
 struct PreciseOrbit {
     Eigen::Vector3d position_ecef_m;
     Eigen::Vector3d velocity_ecef_mps;
@@ -107,6 +117,7 @@ struct PreciseOrbit {
     std::string frame;
     std::vector<std::string> source_ids;
     std::array<std::optional<double>,3> node_sigma_max_m{};
+    std::optional<OrbitInterpolationContext> interpolation_context;
 };
 
 struct PreciseClock {
@@ -120,6 +131,17 @@ struct PreciseClock {
     SatelliteId satellite{};
     std::optional<GnssTime> query_time{};
     std::optional<ClockDatum> datum{};
+};
+
+struct PreciseOrbitResult {
+    PreciseStatus status;
+    std::optional<PreciseOrbit> orbit;
+};
+
+struct PreciseClockResult {
+    PreciseStatus status;
+    PreciseStatus drift_status;
+    std::optional<PreciseClock> clock;
 };
 
 struct PreciseStateResult {
@@ -136,6 +158,9 @@ public:
                     PreciseInterpolationPolicy policy = {},
                     CompatibleProductSet compatibility = {});
 
+    [[nodiscard]] PreciseOrbitResult evaluate_orbit(SatelliteId satellite, GnssTime time,
+        const std::optional<OrbitInterpolationContext>& context = std::nullopt) const;
+    [[nodiscard]] PreciseClockResult evaluate_clock(SatelliteId satellite, GnssTime time) const;
     [[nodiscard]] PreciseStateResult evaluate(SatelliteId satellite, GnssTime time) const;
 
 private:

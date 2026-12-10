@@ -95,20 +95,22 @@ bool matching_bias(const PreciseLinkGeometry& g,const PreciseCodeBias& b) {
  * @param reception_time Physical GPST reception epoch.
  * @param antenna Receiver antenna kinematics in the declared SP3 frame.
  * @param antenna_evaluator Compatible CoM-to-APC offset evaluator.
+ * @param orbit_context Optional local polynomial lock from a previous linearization.
  * @return Shared geometry and native product provenance, or explicit failure.
  * @note For CoM orbits compute any excluded periodic relativity from native CoM
- * position, velocity and acceleration before applying the signal APC offset.
+ * position, velocity and acceleration, never the corrected signal APC state.
  * Native APC is supported only for the identical signal and a clock already
  * including periodic relativity; no implicit use of an IF APC or zero offset.
- * During light-time iteration reject a change of contributing product sources
- * or CLK interpolation bracket instead of combining different local contexts.
+ * During light-time iteration use only orbit and antenna geometry, with fixed
+ * interpolation nodes. Query CLK and BIA at the converged transmit epoch.
  * Code-bias availability is independent of geometry, phase and Doppler.
  */
 PreciseLinkResult solve_precise_gps_geometry(
     const PreciseProducts& products,const PreciseBiasStore& biases,
     const PreciseModelBinding& binding,SatelliteId satellite,SignalId signal,
     GnssTime reception_time,const AntennaKinematics& antenna,
-    const SatelliteAntennaEvaluator& antenna_evaluator) {
+    const SatelliteAntennaEvaluator& antenna_evaluator,
+    const std::optional<OrbitInterpolationContext>& orbit_context) {
     PreciseLinkResult result{PreciseModelStatus::GeometryFailure,GeometryStatus::InvalidInput,
         std::nullopt,std::nullopt,std::nullopt,std::nullopt};
     if(!supported(signal) || satellite.constellation!=Constellation::Gps ||
@@ -121,43 +123,26 @@ PreciseLinkResult solve_precise_gps_geometry(
         return result;
     }
     std::optional<PreciseOrbit> orbit;
-    std::optional<PreciseClock> clock;
+    auto locked=orbit_context;
     std::optional<SatelliteAntennaOffset> offset;
     double relativity=0,relativity_rate=0;
     const auto solved=solve_gps_link_geometry(satellite,reception_time,antenna,
         [&](GnssTime t)->std::optional<LinkSatelliteState> {
-            const auto native=products.evaluate(satellite,t);
-            result.orbit_status=native.orbit_status;
-            result.clock_status=native.clock_status;
-            result.clock_drift_status=native.clock_drift_status;
-            if(!native.orbit) {result.status=PreciseModelStatus::MissingOrbit;return std::nullopt;}
-            if(!native.clock) {result.status=PreciseModelStatus::MissingClock;return std::nullopt;}
+            const auto native=products.evaluate_orbit(satellite,t,locked);
+            result.orbit_status=native.status;
+            if(!native.orbit) {
+                result.status=locked?PreciseModelStatus::ProductBoundary:PreciseModelStatus::MissingOrbit;
+                return std::nullopt;
+            }
             const auto& o=*native.orbit;
-            const auto& c=*native.clock;
-            if(o.frame!=binding.frame || !c.datum || !same_datum(*c.datum,binding.clock_datum) ||
-               !(c.satellite==satellite) || !c.query_time || *c.query_time!=t ||
-               !allowed_sources(binding.orbit_source_ids,o.source_id,o.source_ids) ||
-               !allowed_sources(binding.clock_source_ids,c.source_id,c.source_ids)) {
+            if(o.frame!=binding.frame || !o.interpolation_context ||
+               !allowed_sources(binding.orbit_source_ids,o.source_id,o.source_ids)) {
                 result.status=PreciseModelStatus::IncompatibleProducts;
                 return std::nullopt;
             }
-            if((orbit && orbit->source_ids!=o.source_ids) ||
-               (clock && (clock->source_ids!=c.source_ids ||
-                   clock->first_epoch!=c.first_epoch || clock->last_epoch!=c.last_epoch))) {
-                result.status=PreciseModelStatus::ProductBoundary;
-                return std::nullopt;
-            }
-            const auto& r=o.position_ecef_m;
-            const auto& v=o.velocity_ecef_mps;
-            const auto& a=o.acceleration_ecef_mps2;
-            relativity=0;relativity_rate=0;
-            if(binding.periodic_relativity==PeriodicRelativity::Excluded) {
-                constexpr double factor=-2.0/(kSpeedOfLightMps*kSpeedOfLightMps);
-                relativity=factor*r.dot(v);
-                relativity_rate=factor*(v.squaredNorm()+r.dot(a));
-            }
-            LinkSatelliteState state{satellite,t,r,v,c.bias_s+relativity,c.drift_sps};
-            if(state.clock_drift_sps) *state.clock_drift_sps+=relativity_rate;
+            locked=o.interpolation_context;
+            LinkSatelliteState state{satellite,t,o.position_ecef_m,o.velocity_ecef_mps,
+                std::nullopt,std::nullopt};
             offset.reset();
             if(binding.orbit_reference==OrbitReference::CenterOfMass) {
                 if(!antenna_evaluator) {
@@ -179,20 +164,69 @@ PreciseLinkResult solve_precise_gps_geometry(
                 state.velocity_ecef_mps+=offset->offset_rate_ecef_mps;
             }
             if(!state.position_ecef_m.allFinite() || !state.velocity_ecef_mps.allFinite() ||
-               !std::isfinite(state.clock_bias_s) || !std::isfinite(relativity_rate) ||
-               (state.clock_drift_sps && !std::isfinite(*state.clock_drift_sps))) {
+               !o.acceleration_ecef_mps2.allFinite()) {
                 result.status=PreciseModelStatus::NumericalFailure;
                 return std::nullopt;
             }
-            orbit=o;clock=c;
+            orbit=o;
             result.status=PreciseModelStatus::GeometryFailure;
             return state;
         });
     result.geometry_status=solved.status;
     if(!solved.geometry) return result;
-    const auto& g=*solved.geometry;
-    auto bias=biases.code_bias(satellite,signal,g.satellite.time,*clock);
-    result.geometry=PreciseLinkGeometry{g,signal,*orbit,*clock,offset,binding.model_id,
+    auto g=*solved.geometry;
+    const auto t=g.satellite.time;
+    /* The geometric convergence tolerance is 1e-13 s. Do not extend a lone
+     * clock sample or the final valid segment past its end, except numerical
+     * equality within that same tolerance. */
+    constexpr double kBoundaryToleranceS=1e-13;
+    if(t==orbit->last_epoch && g.transmit_fraction_s>kBoundaryToleranceS) {
+        result.status=PreciseModelStatus::ProductBoundary;
+        return result;
+    }
+    const auto native=products.evaluate_clock(satellite,t);
+    result.clock_status=native.status;
+    result.clock_drift_status=native.drift_status;
+    if(!native.clock) {result.status=PreciseModelStatus::MissingClock;return result;}
+    const auto& clock=*native.clock;
+    if(!clock.datum || !same_datum(*clock.datum,binding.clock_datum) ||
+       !(clock.satellite==satellite) || !clock.query_time || *clock.query_time!=t ||
+       !allowed_sources(binding.clock_source_ids,clock.source_id,clock.source_ids)) {
+        result.status=PreciseModelStatus::IncompatibleProducts;
+        return result;
+    }
+    if(t==clock.last_epoch && g.transmit_fraction_s>kBoundaryToleranceS) {
+        result.status=PreciseModelStatus::ProductBoundary;
+        return result;
+    }
+    if(binding.periodic_relativity==PeriodicRelativity::Excluded) {
+        constexpr double factor=-2.0/(kSpeedOfLightMps*kSpeedOfLightMps);
+        const auto& r=orbit->position_ecef_m;
+        const auto& v=orbit->velocity_ecef_mps;
+        const auto& a=orbit->acceleration_ecef_mps2;
+        relativity=factor*r.dot(v);
+        relativity_rate=factor*(v.squaredNorm()+r.dot(a));
+    }
+    g.satellite.clock_bias_s=clock.bias_s+relativity;
+    g.satellite.clock_drift_sps=clock.drift_sps;
+    if(g.satellite.clock_drift_sps) *g.satellite.clock_drift_sps+=relativity_rate;
+    if(!std::isfinite(*g.satellite.clock_bias_s) || !std::isfinite(relativity_rate) ||
+       (g.satellite.clock_drift_sps && !std::isfinite(*g.satellite.clock_drift_sps))) {
+        result.status=PreciseModelStatus::NumericalFailure;
+        return result;
+    }
+    g.context=ObservationModelContext{ProductMode::Precise,satellite,signal,t,binding.model_id,
+        binding.clock_datum.datum_id,AntennaReference::SignalSpecificApc,
+        orbit->source_ids,clock.source_ids};
+    g.context->clock_reference1=binding.clock_datum.reference1;
+    g.context->clock_reference2=binding.clock_datum.reference2;
+    g.context->product_family=binding.clock_datum.product_family;
+    g.context->frame=binding.frame;
+    g.context->antenna_model_id=binding.antenna_model_id;
+    g.context->orbit_nodes=orbit->interpolation_context->nodes;
+    g.context->clock_segment=std::make_pair(clock.first_epoch,clock.last_epoch);
+    auto bias=biases.code_bias(satellite,signal,t,clock);
+    result.geometry=PreciseLinkGeometry{g,signal,*orbit,clock,offset,binding.model_id,
         relativity,relativity_rate,std::move(bias)};
     result.status=PreciseModelStatus::Success;
     return result;
@@ -217,11 +251,32 @@ LinkObservationPrediction predict_precise_gps_observation(
     if(observation.signal!=geometry.signal) return rejected(ObservationStatus::UnsupportedSignal);
     if(!(observation.satellite==geometry.link.satellite.satellite))
         return rejected(ObservationStatus::SatelliteMismatch);
+    const auto& ctx=geometry.link.context;
+    if(!ctx || ctx->mode!=ProductMode::Precise || ctx->model_id!=geometry.model_id ||
+       ctx->antenna_reference!=AntennaReference::SignalSpecificApc ||
+       !geometry.native_clock.datum ||
+       ctx->clock_datum_id!=geometry.native_clock.datum->datum_id ||
+       ctx->clock_reference1!=geometry.native_clock.datum->reference1 ||
+       ctx->clock_reference2!=geometry.native_clock.datum->reference2 ||
+       ctx->product_family!=geometry.native_clock.datum->product_family ||
+       ctx->frame!=geometry.native_orbit.frame ||
+       ctx->clock_segment!=std::make_optional(std::make_pair(
+           geometry.native_clock.first_epoch,geometry.native_clock.last_epoch)) ||
+       (geometry.antenna_offset && ctx->antenna_model_id!=geometry.antenna_offset->source_id) ||
+       ctx->orbit_sources!=geometry.native_orbit.source_ids ||
+       ctx->clock_sources!=geometry.native_clock.source_ids ||
+       !(geometry.native_clock.satellite==geometry.link.satellite.satellite) ||
+       !geometry.native_clock.query_time ||
+       *geometry.native_clock.query_time!=geometry.link.satellite.time ||
+       !geometry.native_orbit.interpolation_context ||
+       !(geometry.native_orbit.interpolation_context->satellite==geometry.link.satellite.satellite) ||
+       ctx->orbit_nodes!=geometry.native_orbit.interpolation_context->nodes)
+        return rejected(ObservationStatus::ModelContextMismatch);
     std::optional<LinkCodeBias> bias;
     if(geometry.code_bias.status==PreciseBiasStatus::Success && geometry.code_bias.bias &&
        matching_bias(geometry,*geometry.code_bias.bias)) {
         const auto& b=*geometry.code_bias.bias;
-        bias=LinkCodeBias{b.predicted_range_bias_m,b.rate_mps};
+        bias=LinkCodeBias{b.predicted_range_bias_m,b.rate_mps,ctx};
     }
     return predict_gps_link_observation(geometry.link,observation,clock,corrections,
         health,bias,ambiguity_cycles);
