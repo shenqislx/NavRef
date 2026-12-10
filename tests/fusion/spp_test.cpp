@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 #include <cmath>
+#include <array>
+#include <map>
+#include <Eigen/Cholesky>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -226,6 +229,108 @@ TEST(Spp, RejectInsufficientCode) {
     ASSERT_TRUE(r.selection && r.selection->plan);
 }
 
+
+
+/** @brief Independent vacuum light-time reference for a static native APC satellite.
+ * @param sat ECEF satellite position. @param receiver ECEF receiver position.
+ * @return Range in metres, including Earth rotation during transit. */
+double static_range(const Eigen::Vector3d& sat,const Eigen::Vector3d& receiver) {
+    double tau=(sat-receiver).norm()/kSpeedOfLightMps;
+    for(int i=0;i<12;++i) {
+        const double a=kGpsEarthRotationRadps*tau;
+        const Eigen::Vector3d rotated(std::cos(a)*sat.x()+std::sin(a)*sat.y(),
+            -std::sin(a)*sat.x()+std::cos(a)*sat.y(),sat.z());
+        tau=(rotated-receiver).norm()/kSpeedOfLightMps;
+    }
+    return kSpeedOfLightMps*tau;
+}
+
+/** @brief Independent static APC/CLK/OSB reference, varying additive path gradient
+ * and partial precise coverage. */
+TEST(Spp, PreciseIndependentReference) {
+    const auto truth=receiver().position_ecef_m;
+    constexpr double rx_clock=4321.0;
+    constexpr double sv_clock=2e-4;
+    const std::array<Eigen::Vector3d,6> directions{{
+        Eigen::Vector3d(1,0,0),Eigen::Vector3d(0,1,0),Eigen::Vector3d(0,0,1),
+        Eigen::Vector3d(-1,0,0),Eigen::Vector3d(0,-1,0),Eigen::Vector3d(0,0,-1)}};
+    Sp3Data orbit{"sp3","IGS20","COD",30,{},{}, "FIT",{}};
+    ClockData clk{"clk",false,{},{}};
+    BiasSinexData bia{};
+    bia.source_id="bia";bia.agency="COD";bia.mode=BiasMode::Absolute;bia.time_system="G";
+    bia.gps_clock_reference=std::make_pair(std::string("C1W"),std::string("C2W"));
+    std::map<SatelliteId,Eigen::Vector3d> positions,gradients;
+    std::vector<EpochLinkRequest> requests;
+    for(std::size_t i=0;i<directions.size();++i) {
+        auto r=code();
+        r.observation.satellite.number=static_cast<decltype(kSat.number)>(i+1);
+        const auto sat=r.observation.satellite;
+        const Eigen::Vector3d pos=truth+directions[i]*22000000.0;
+        const Eigen::Vector3d grad=0.02*directions[(i+1)%directions.size()];
+        positions.emplace(sat,pos);gradients.emplace(sat,grad);
+        for(int j=0;j<=12;++j) {
+            orbit.satellites[sat].push_back({at(j*30),pos,false,false,false,"sp3"});
+            clk.satellites[sat].push_back({at(j*30),sv_clock,{},"clk"});
+        }
+        for(auto record:{osb("C1W",0,{},3*i+1),osb("C2W",0,{},3*i+2),osb("C1C",1.25+i*0.1,{},3*i+3)}) {
+            record.satellite=sat;
+            record.svn="G"+std::to_string(100+i);
+            bia.records.push_back(record);
+        }
+        r.observation.pseudorange_m.value=static_range(pos,truth)+rx_clock-
+            kSpeedOfLightMps*sv_clock+5.0+2.4+0.3+(1.25+i*0.1)*1e-9*kSpeedOfLightMps;
+        requests.push_back(r);
+    }
+    auto missing=code();missing.observation.satellite.number=30;requests.push_back(missing);
+    PreciseInterpolationPolicy ip;ip.orbit_nodes=9;ip.rotate_orbit_nodes=false;
+    auto model=binding();
+    model.orbit_reference=OrbitReference::AntennaPhaseCenter;
+    model.native_apc_signal=SignalId::GpsL1Ca;
+    model.periodic_relativity=PeriodicRelativity::Included;
+    model.antenna_model_id.clear();
+    PreciseProductBundle b{PreciseProducts({orbit},{clk},ip,{"test",false,datum()}),
+        PreciseBiasStore(std::move(bia),{"test-if",{"clk"},"C1W","C2W",0.2,"COD-test"}),model,{}};
+    auto s=selector(ProductMode::Precise,std::move(b));
+    auto seed=antenna_states();seed.broadcast.reset();
+    seed.precise->position_ecef_m+=Eigen::Vector3d(300,-200,150);
+    const auto path=[&](const EpochProductLink& link)->std::optional<fusion::SppPathTerms> {
+        const auto& g=std::get<PreciseLinkGeometry>(link.geometry);
+        const auto grad=gradients.at(link.request.observation.satellite);
+        auto c=corrections();
+        c.other_code_m+=grad.dot(g.link.antenna.position_ecef_m-truth);
+        return fusion::SppPathTerms{c,grad};
+    };
+    std::size_t weight_calls=0;
+    const auto noise=[&](const EpochProductLink&)->std::optional<double>{++weight_calls;return 2.0;};
+    const auto t=at(150).add_ns(73384000);
+    const auto r=fusion::solve_spp_epoch(s,t,t,seed,0,requests,path,noise);
+    ASSERT_EQ(r.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(r.solution && r.selection && r.linear_diagnostics);
+    EXPECT_EQ(r.solution->mode,ProductMode::Precise);
+    EXPECT_EQ(r.solution->frame,"IGS20");
+    EXPECT_EQ(r.solution->clock_datum,"test-if");
+    EXPECT_LT((r.solution->position_ecef_m-truth).norm(),1e-3);
+    EXPECT_NEAR(r.solution->clock_bias_m,rx_clock,1e-3);
+    EXPECT_EQ(r.solution->rows.size(),6u);
+    EXPECT_EQ(r.solution->distinct_satellites,6u);
+    EXPECT_EQ(weight_calls,6u);
+    EXPECT_FALSE(r.solution->frozen_path_jacobian);
+    EXPECT_EQ(r.selection->attempts[0].eligible_satellites,7u);
+    EXPECT_EQ(r.selection->attempts[0].ready_satellites,6u);
+    Eigen::MatrixXd H(6,4);
+    for(std::size_t i=0;i<r.solution->rows.size();++i) {
+        const auto sat=r.solution->rows[i].satellite;
+        const auto pos=positions.at(sat);
+        for(int j=0;j<3;++j) {
+            const Eigen::Vector3d dx=Eigen::Vector3d::Unit(j)*0.5;
+            H(i,j)=(static_range(pos,truth+dx)-static_range(pos,truth-dx))+
+                gradients.at(sat)(j);
+        }
+        H(i,3)=1;
+    }
+    const Eigen::Matrix4d expected=4.0*(H.transpose()*H).ldlt().solve(Eigen::Matrix4d::Identity());
+    EXPECT_TRUE(r.solution->covariance.isApprox(expected,1e-6));
+}
 
 }
 }

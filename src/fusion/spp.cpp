@@ -1,6 +1,8 @@
 #include "navref/fusion/spp.hpp"
 
 #include <cmath>
+#include <algorithm>
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -204,7 +206,14 @@ SppResult solve_spp_epoch(EpochProductSelector& selector,GnssTime reception,Gnss
             auto next=linearize(*locked.plan,indices,sigma,candidate_clock,path);
             if(!next) continue;
             model_available=true;
-            if(next->cost>=current->cost) continue;
+            if(next->cost>=current->cost) {
+                const double roundoff=64*std::numeric_limits<double>::epsilon()*
+                    std::max(1.0,current->cost);
+                if(next->cost-current->cost>roundoff) continue;
+                const auto check=estimation::solve_wls(next->H,next->residual,sigma,policy.wls);
+                if(!check.increment || check.increment->head<3>().norm()>policy.position_tolerance_m ||
+                   std::abs((*check.increment)(3))>policy.clock_tolerance_m) continue;
+            }
             if(refreshed) ++result.context_refreshes;
             antenna=std::move(candidate);
             clock=candidate_clock;
