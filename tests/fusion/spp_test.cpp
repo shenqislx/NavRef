@@ -696,11 +696,13 @@ TEST(Doppler, BroadcastVelocityAndClockDrift) {
         r.observation.doppler_hz.value=-rate/ *lambda;
         r.observation.doppler_hz.standard_deviation=0.25+0.1*i;
         if(i==0) {
-            auto bad=r;bad.observation.doppler_hz.standard_deviation.reset();
+            auto bad=r;bad.observation.signal=SignalId::GpsL5Q;
+            bad.observation.doppler_hz.standard_deviation.reset();
             requests.push_back(bad);
         }
         records.push_back(e);requests.push_back(r);
-        if(i==1) requests.push_back(r);
+        if(i==1) {auto duplicate=r;duplicate.observation.signal=SignalId::GpsL5I;
+            requests.push_back(duplicate);}
     }
     auto missing=requests.back();missing.observation.satellite.number=30;requests.push_back(missing);
     EpochProductSelector s(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
