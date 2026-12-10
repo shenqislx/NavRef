@@ -16,14 +16,25 @@ struct SppPathTerms {
     /* Total additive code-path derivative in ECEF m/m (including frequency scaling).
      * Absence explicitly means frozen-path Jacobian approximation. */
     std::optional<Eigen::Vector3d> code_position_gradient;
+    gnss::CodeCorrectionContext correction_context;
 };
 using SppPathEvaluator = std::function<std::optional<SppPathTerms>(const gnss::EpochProductLink&)>;
 /* Absolute independent code sigma in metres, evaluated once at initialization. */
 using SppNoiseEvaluator = std::function<std::optional<double>(const gnss::EpochProductLink&)>;
 /* Correlated noise terms evaluated once, in the accepted link order. */
-using SppStochasticEvaluator = std::function<gnss::CodeNoiseResult(const gnss::EpochProductLink&)>;
+using SppStochasticEvaluator = std::function<gnss::CodeNoiseResult(const gnss::EpochProductLink&,
+    const gnss::CodeCorrectionContext&)>;
 
-enum class SppExclusionReason { MissingPath, InvalidWeight, PredictionFailure, DuplicateSatellite };
+enum class SppExclusionReason { MissingPath, InvalidWeight, PredictionFailure, DuplicateSatellite,
+    DuplicateFrequency, UncalibratedReceiverBias, UnsupportedCorrectionProvenance };
+
+struct SppReceiverBiasCalibration {
+    std::string source_id;
+    GnssTime valid_from;
+    GnssTime valid_until;
+    double additive_range_bias_m;
+    double residual_sigma_m;
+};
 
 struct SppPolicy {
     estimation::WlsPolicy wls;
@@ -32,12 +43,21 @@ struct SppPolicy {
     double position_tolerance_m{1e-4};
     double clock_tolerance_m{1e-4};
     bool allow_independent_multicode{false};
+    /* Clock absorbs receiver bias of this exact signal; every other signal
+     * requires a receiver-attested calibration. Do not also put it in other_code_m. */
+    SignalId clock_reference_signal{SignalId::GpsL1Ca};
+    std::string receiver_id;
+    std::map<SignalId,SppReceiverBiasCalibration> receiver_bias_calibration;
+    /* Number of additional outer solves after the initial solve. Zero freezes
+     * the initial model but still reports final consistency diagnostics. */
+    std::size_t max_outer_reweights{2};
+    double relative_covariance_tolerance{1e-3};
 };
 
 enum class SppStatus {
     Success, InvalidInput, ProductSelectionFailed, InsufficientCode,
     RankDeficient, IllConditioned, NumericalFailure, InvalidCovariance, ModelUnavailable,
-    LocalContextChanged, GeometryFailure, NoDescent, NonConvergence
+    LocalContextChanged, GeometryFailure, NoDescent, NonConvergence, ReweightingNonConvergence
 };
 
 struct SppRow {
@@ -74,6 +94,10 @@ struct SppSolution {
     bool frozen_path_jacobian;
     std::size_t distinct_satellites;
     Eigen::MatrixXd measurement_covariance_m2;
+    SignalId clock_reference_signal;
+    std::string receiver_id;
+    std::map<SignalId,SppReceiverBiasCalibration> applied_receiver_bias_calibration;
+    double measurement_correlation_condition;
 };
 
 struct SppResult {
@@ -87,6 +111,12 @@ struct SppResult {
     std::optional<SppSolution> solution;
     std::vector<gnss::CodeNoiseTerms> accepted_noise;
     std::vector<SppNoiseDiagnostic> noise_diagnostics;
+    std::vector<SppNoiseDiagnostic> final_noise_diagnostics;
+    std::vector<SppExclusion> final_screen_exclusions;
+    std::vector<gnss::EpochLinkDiagnostic> outer_product_diagnostics;
+    std::optional<bool> final_weight_consistent;
+    std::optional<double> final_relative_covariance_change;
+    std::size_t outer_reweights{0};
 };
 
 /* GPS code-only four-state SPP, with caller-provided seed, corrections and
@@ -98,8 +128,9 @@ struct SppResult {
     const SppPathEvaluator& path, const SppNoiseEvaluator& noise,
     const SppPolicy& policy = {});
 
-/* Correlated multicode path: retain all valid signals, build and factor R once.
- * No implicit independent multicode approximation. */
+/* Correlated multicode path: one eligible code per satellite/frequency band.
+ * Non-reference signals require explicit receiver calibration. Each inner solve
+ * freezes R; outer re-screening may change weights and accepted rows. */
 [[nodiscard]] SppResult solve_spp_epoch_correlated(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,

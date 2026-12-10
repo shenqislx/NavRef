@@ -97,7 +97,7 @@ std::optional<MeasurementWhitening> make_measurement_whitening(
     C=(0.5*C+0.5*C.transpose()).eval();
     C.diagonal().setOnes();
     std::vector<bool> seen(static_cast<std::size_t>(n),false);
-    MeasurementWhitening out{n,{},1.0};
+    MeasurementWhitening out(n);
     double lo=std::numeric_limits<double>::infinity(),hi=0;
     for(Eigen::Index i=0;i<n;++i) {
         if(seen[static_cast<std::size_t>(i)]) continue;

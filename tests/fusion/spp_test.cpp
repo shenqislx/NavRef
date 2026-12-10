@@ -100,6 +100,7 @@ GnssObservation observation(SignalId signal=SignalId::GpsL5Q) {
 }
 
 /** @brief Provide explicit atmosphere and remaining path terms. @return Corrections. */
+const CodeCorrectionContext kIndependent{IonosphereCorrectionSource::ExternalIndependent,"synthetic-iono","synthetic-tropo"};
 PathCorrections corrections() {return {5.0,2.4,0.004,0.001,0.3,-0.2,0.003,
     CorrectionAvailability::Applied,CorrectionAvailability::Applied,CorrectionAvailability::Applied};}
 
@@ -199,7 +200,7 @@ TEST(Spp, BroadcastPositionClockAndPartialProducts) {
     seed.broadcast->position_ecef_m+=Eigen::Vector3d(300,-200,150);
     const auto evaluate=[](const EpochProductLink& link)->std::optional<fusion::SppPathTerms> {
         if(link.request.observation.satellite.number==7) return std::nullopt;
-        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero()};
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
     };
     const auto r=fusion::solve_spp_epoch(selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;});
     ASSERT_EQ(r.status,fusion::SppStatus::Success);
@@ -221,7 +222,7 @@ TEST(Spp, BroadcastPositionClockAndPartialProducts) {
 TEST(Spp, RejectInsufficientCode) {
     auto s=selector(ProductMode::Precise,bundle());
     const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
-        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero()};
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
     };
     const auto r=fusion::solve_spp_epoch(s,at(150),at(150),antenna_states(),0,{code()},evaluate,[](const EpochProductLink&){return 1.0;});
     EXPECT_EQ(r.status,fusion::SppStatus::InsufficientCode);
@@ -298,7 +299,7 @@ TEST(Spp, PreciseIndependentReference) {
         const auto grad=gradients.at(link.request.observation.satellite);
         auto c=corrections();
         c.other_code_m+=grad.dot(g.link.antenna.position_ecef_m-truth);
-        return fusion::SppPathTerms{c,grad};
+        return fusion::SppPathTerms{c,grad,kIndependent};
     };
     std::size_t weight_calls=0;
     const auto noise=[&](const EpochProductLink&)->std::optional<double>{++weight_calls;return 2.0;};
@@ -313,7 +314,7 @@ TEST(Spp, PreciseIndependentReference) {
     EXPECT_NEAR(r.solution->clock_bias_m,rx_clock,1e-3);
     EXPECT_EQ(r.solution->rows.size(),6u);
     EXPECT_EQ(r.solution->distinct_satellites,6u);
-    EXPECT_EQ(weight_calls,6u);
+    EXPECT_EQ(weight_calls,12u);
     EXPECT_FALSE(r.solution->frozen_path_jacobian);
     EXPECT_EQ(r.selection->attempts[0].eligible_satellites,7u);
     EXPECT_EQ(r.selection->attempts[0].ready_satellites,6u);
@@ -395,21 +396,27 @@ TEST(Spp, PreciseCorrelatedMulticode) {
         const auto grad=gradients.at(link.request.observation.satellite);
         auto c=corrections();
         c.other_code_m+=grad.dot(g.link.antenna.position_ecef_m-truth);
-        return fusion::SppPathTerms{c,grad};
+        return fusion::SppPathTerms{c,grad,kIndependent};
     };
     std::size_t weight_calls=0;
     CodeNoisePolicy noise_policy;
     noise_policy.multipath_zenith_sigma_m=0;
-    noise_policy.precise={1.5,0.5,0.3,0};
+    noise_policy.precise={1.5,0};
+    noise_policy.zenith_tropo_sigma_m=0.5;
+    noise_policy.zenith_iono_l1_sigma_m=0.3;
+    noise_policy.iono_mapping=ElevationMapping::Cosecant;
     /* This synthetic geometry includes below-horizon directions by construction.
      * Inject a common external elevation to isolate the stochastic model math. */
     constexpr double elevation=0.523598775598298873;
-    const auto noise=[&](const EpochProductLink& link){
+    const auto noise=[&](const EpochProductLink& link,const CodeCorrectionContext& context){
         ++weight_calls;
-        return evaluate_code_noise(link.request.observation,elevation,ProductMode::Precise,noise_policy);
+        return evaluate_code_noise(link.request.observation,elevation,ProductMode::Precise,context,noise_policy);
     };
     const auto t=at(150).add_ns(73384000);
-    const auto r=fusion::solve_spp_epoch_correlated(s,t,t,seed,0,requests,path,noise);
+    fusion::SppPolicy spp_policy;spp_policy.receiver_id="synthetic";
+    spp_policy.receiver_bias_calibration.emplace(SignalId::GpsL5Q,
+        fusion::SppReceiverBiasCalibration{"synthetic-calibration",at(0),at(360),0,0});
+    const auto r=fusion::solve_spp_epoch_correlated(s,t,t,seed,0,requests,path,noise,spp_policy);
     ASSERT_EQ(r.status,fusion::SppStatus::Success);
     ASSERT_TRUE(r.solution && r.selection && r.linear_diagnostics);
     EXPECT_EQ(r.solution->mode,ProductMode::Precise);
@@ -419,7 +426,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     EXPECT_NEAR(r.solution->clock_bias_m,rx_clock,1e-3);
     EXPECT_EQ(r.solution->rows.size(),12u);
     EXPECT_EQ(r.solution->distinct_satellites,6u);
-    EXPECT_EQ(weight_calls,12u);
+    EXPECT_EQ(weight_calls,24u);
     EXPECT_FALSE(r.solution->frozen_path_jacobian);
     EXPECT_EQ(r.selection->attempts[0].eligible_satellites,7u);
     EXPECT_EQ(r.selection->attempts[0].ready_satellites,6u);

@@ -122,7 +122,7 @@ TEST(Wls, CorrelatedPermutationAndBlocks) {
     R.diagonal()<<4,9,16,25,36;
     R(0,3)=R(3,0)=2;R(1,4)=R(4,1)=-3;
     const auto w=make_measurement_whitening(R);
-    ASSERT_TRUE(w);EXPECT_EQ(w->blocks.size(),3u);
+    ASSERT_TRUE(w);EXPECT_EQ(w->block_count(),3u);
     const auto L=w->dense_factor();
     EXPECT_TRUE((L*L.transpose()).isApprox(R,1e-12));
     Eigen::MatrixXd H(5,2);H<<1,0,0,1,1,1,2,1,1,2;

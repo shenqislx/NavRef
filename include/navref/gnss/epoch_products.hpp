@@ -179,6 +179,11 @@ public:
     [[nodiscard]] LockedEpochResult refresh_local_context(const EpochProductPlan& plan,
         const EpochAntennaKinematics& antenna) const;
 
+    /* Outer iteration only: independently refresh initial product-available
+     * links, keeping available subset and explicit product failure diagnostics. */
+    [[nodiscard]] LockedEpochResult refresh_available_links(const EpochProductPlan& initial,
+        const EpochAntennaKinematics& antenna) const;
+
 private:
     Oracle oracle_;
     SignalBiasStore broadcast_biases_;

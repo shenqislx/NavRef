@@ -45,15 +45,22 @@ struct CovarianceBlock {
     Eigen::MatrixXd lower;
 };
 
-struct MeasurementWhitening {
-    Eigen::Index size;
-    std::vector<CovarianceBlock> blocks;
-    double correlation_condition_number;
+class MeasurementWhitening {
+public:
+    [[nodiscard]] std::size_t block_count() const noexcept {return blocks.size();}
+    [[nodiscard]] double condition_number() const noexcept {return correlation_condition_number;}
     [[nodiscard]] std::optional<Eigen::MatrixXd> apply_matrix(
         const Eigen::Ref<const Eigen::MatrixXd>& values) const;
     [[nodiscard]] std::optional<Eigen::VectorXd> apply_vector(
         const Eigen::Ref<const Eigen::VectorXd>& values) const;
     [[nodiscard]] Eigen::MatrixXd dense_factor() const;
+private:
+    friend std::optional<MeasurementWhitening> make_measurement_whitening(
+        const Eigen::Ref<const Eigen::MatrixXd>&,const CovariancePolicy&);
+    explicit MeasurementWhitening(Eigen::Index n):size(n) {}
+    Eigen::Index size;
+    std::vector<CovarianceBlock> blocks;
+    double correlation_condition_number{1.0};
 };
 
 [[nodiscard]] bool valid_covariance_policy(const CovariancePolicy& policy) noexcept;

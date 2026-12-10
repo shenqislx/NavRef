@@ -558,6 +558,32 @@ LockedEpochResult EpochProductSelector::refresh_local_context(const EpochProduct
     return result;
 }
 
+/** @brief Re-evaluate initial candidate links at an outer iteration boundary.
+ * @param initial Initial selector-owned plan. @param antenna Updated antenna.
+ * @return Available subset and diagnostics, without modifying history or adding
+ * previously product-unavailable links. Each retained link preserves provenance.
+ */
+LockedEpochResult EpochProductSelector::refresh_available_links(const EpochProductPlan& initial,
+    const EpochAntennaKinematics& antenna) const {
+    LockedEpochResult result{EpochProductStatus::StalePlan,{},std::nullopt};
+    if(initial.owner_!=owner_ || !last_epoch_ || initial.reception_time_!=*last_epoch_) return result;
+    std::vector<EpochProductLink> links;
+    for(std::size_t i=0;i<initial.links_.size();++i) {
+        const auto one=restrict_links(initial,{i});
+        if(!one) return result;
+        auto refreshed=refresh_local_context(*one,antenna);
+        if(refreshed.status==EpochProductStatus::InvalidInput) {
+            result.status=refreshed.status;return result;
+        }
+        for(auto& d:refreshed.diagnostics) result.diagnostics.push_back(std::move(d));
+        if(refreshed.plan) links.push_back(refreshed.plan->links().front());
+    }
+    result.status=links.empty()?EpochProductStatus::ProductsUnavailable:EpochProductStatus::Success;
+    if(!links.empty()) result.plan=EpochProductPlan(owner_,initial.mode_,initial.reception_time_,
+        initial.available_at_,std::move(links),initial.transition_);
+    return result;
+}
+
 /** @brief Evaluate only the selected observation rows using the locked adapter.
  * @param link Selected link. @param clock Receiver clock state.
  * @param corrections Path terms evaluated for this exact link/model.
