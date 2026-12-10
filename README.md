@@ -102,6 +102,8 @@ For differential positioning and RTK, base-station observations or suitable corr
 
 ## TODO
 
+- [ ] Phase 1.5.3: SP3 + CLK + compatible OSB/DCB precision products and one-way fallback to LNAV/CNAV broadcast products (see [GNSS conventions](docs/gnss-conventions.md)).
+
 - [ ] UBX and RINEX navigation parsers; single-point positioning (SPP), compared against UBX-NAV-PVT as an initial sanity check.
 - [ ] Doppler-based velocity estimation.
 - [ ] GNSS/IMU time synchronization and INS mechanization; loosely coupled integration to validate the inertial processing chain.
