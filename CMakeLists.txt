@@ -124,6 +124,7 @@ if(BUILD_TESTING)
         tests/gnss/precise_observation_model_test.cpp
         tests/gnss/epoch_products_test.cpp
         tests/estimation/wls_test.cpp
+        tests/fusion/spp_test.cpp
     )
     target_link_libraries(navref_tests PRIVATE navref_fusion navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)

@@ -176,6 +176,9 @@ public:
     [[nodiscard]] LockedEpochResult relinearize(const EpochProductPlan& plan,
         const EpochAntennaKinematics& antenna) const;
 
+    [[nodiscard]] LockedEpochResult refresh_local_context(const EpochProductPlan& plan,
+        const EpochAntennaKinematics& antenna) const;
+
 private:
     Oracle oracle_;
     SignalBiasStore broadcast_biases_;

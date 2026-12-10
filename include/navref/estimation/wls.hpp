@@ -18,6 +18,9 @@ struct WlsResult {
     std::optional<double> condition_number;
     std::optional<Eigen::VectorXd> increment;
     std::optional<Eigen::MatrixXd> covariance;
+    Eigen::VectorXd singular_values;
+    std::optional<Eigen::VectorXd> weakest_state_direction;
+    std::optional<Eigen::MatrixXd> covariance_factor;
 };
 
 /* Independent, absolute measurement standard deviations; no residual scaling,

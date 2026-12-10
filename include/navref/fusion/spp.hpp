@@ -11,15 +11,17 @@
 
 namespace navref::fusion {
 
-struct SppCodeTerms {
+struct SppPathTerms {
     gnss::PathCorrections corrections;
-    double sigma_m;
+    /* Total additive code-path derivative in ECEF m/m (including frequency scaling).
+     * Absence explicitly means frozen-path Jacobian approximation. */
+    std::optional<Eigen::Vector3d> code_position_gradient;
 };
+using SppPathEvaluator = std::function<std::optional<SppPathTerms>(const gnss::EpochProductLink&)>;
+/* Absolute independent code sigma in metres, evaluated once at initialization. */
+using SppNoiseEvaluator = std::function<std::optional<double>(const gnss::EpochProductLink&)>;
 
-/* Evaluate path corrections for the supplied geometry; absence excludes a row
- * at initialization. Sigma is an absolute independent code error standard
- * deviation, frozen at initialization. The callback must be deterministic. */
-using SppCodeEvaluator = std::function<std::optional<SppCodeTerms>(const gnss::EpochProductLink&)>;
+enum class SppExclusionReason { MissingPath, InvalidWeight, PredictionFailure, DuplicateSatellite };
 
 struct SppPolicy {
     estimation::WlsPolicy wls;
@@ -27,12 +29,13 @@ struct SppPolicy {
     std::size_t max_backtracks{8};
     double position_tolerance_m{1e-4};
     double clock_tolerance_m{1e-4};
+    bool allow_independent_multicode{false};
 };
 
 enum class SppStatus {
     Success, InvalidInput, ProductSelectionFailed, InsufficientCode,
     RankDeficient, IllConditioned, NumericalFailure, ModelUnavailable,
-    LocalContextChanged, NoDescent, NonConvergence
+    LocalContextChanged, GeometryFailure, NoDescent, NonConvergence
 };
 
 struct SppRow {
@@ -45,7 +48,8 @@ struct SppRow {
 struct SppExclusion {
     SatelliteId satellite;
     SignalId signal;
-    gnss::ObservationStatus status;
+    SppExclusionReason reason;
+    std::optional<gnss::ObservationStatus> status;
 };
 
 struct SppSolution {
@@ -59,6 +63,8 @@ struct SppSolution {
     std::vector<SppRow> rows;
     double weighted_residual_sum_squares;
     Eigen::Index degrees_of_freedom;
+    bool frozen_path_jacobian;
+    std::size_t distinct_satellites;
 };
 
 struct SppResult {
@@ -68,6 +74,7 @@ struct SppResult {
     std::vector<gnss::EpochLinkDiagnostic> local_diagnostics;
     std::optional<estimation::WlsResult> linear_diagnostics;
     std::size_t iterations{0};
+    std::size_t context_refreshes{0};
     std::optional<SppSolution> solution;
 };
 
@@ -77,6 +84,7 @@ struct SppResult {
 [[nodiscard]] SppResult solve_spp_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
-    const SppCodeEvaluator& evaluate, const SppPolicy& policy = {});
+    const SppPathEvaluator& path, const SppNoiseEvaluator& noise,
+    const SppPolicy& policy = {});
 
 }

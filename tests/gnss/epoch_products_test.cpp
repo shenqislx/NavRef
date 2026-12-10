@@ -1,5 +1,4 @@
 #include "navref/gnss/epoch_products.hpp"
-#include "navref/fusion/spp.hpp"
 
 #include <gtest/gtest.h>
 #include <cmath>
@@ -400,6 +399,10 @@ TEST(EpochProducts, LocalClockContextChange) {
     const auto x=s.relinearize(*r.plan,a);
     EXPECT_EQ(x.status,EpochProductStatus::LocalContextChanged);
     EXPECT_FALSE(x.plan);
+    const auto refresh=s.refresh_local_context(*r.plan,a);
+    ASSERT_TRUE(refresh.plan);
+    EXPECT_EQ(refresh.plan->mode(),ProductMode::Precise);
+    EXPECT_EQ(refresh.plan->transition().current_datum,r.plan->transition().current_datum);
     const auto retry=s.relinearize(*r.plan,antenna_states());
     ASSERT_TRUE(retry.plan);EXPECT_EQ(retry.plan->mode(),ProductMode::Precise);
 }
@@ -502,67 +505,6 @@ TEST(EpochProducts, RestrictSelectedLinks) {
     EXPECT_EQ(locked.plan->links().size(),1u);
     ASSERT_TRUE(s.begin_epoch(at(151),at(151),antenna_states(),{code()}).plan);
     EXPECT_FALSE(s.restrict_links(*r.plan,{0}));
-}
-
-/** @brief Use a known broadcast receiver and clock to synthesize code, then solve from a seed. */
-TEST(Spp, BroadcastPositionClockAndPartialProducts) {
-    const auto truth=receiver();
-    const auto t=at(150);
-    constexpr double clock=12345.0;
-    std::vector<GpsLnavEphemeris> records;
-    std::vector<EpochLinkRequest> requests;
-    for(int i=0;i<7;++i) {
-        auto e=broadcast_record();
-        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
-        e.m0_rad+=0.85*i;
-        e.omega0_rad+=0.9*i;
-        e.source_line=i+1;
-        const auto geometry=solve_gps_geometry(e,t,truth);
-        ASSERT_TRUE(geometry.geometry);
-        auto r=code();r.observation.satellite=e.satellite;
-        auto terms=corrections();
-        const auto predicted=predict_gps_observation(*geometry.geometry,r.observation,
-            {clock},terms,SignalHealth::Healthy,std::nullopt,std::nullopt);
-        ASSERT_TRUE(predicted.pseudorange.value);
-        r.observation.pseudorange_m.value=predicted.pseudorange.value->predicted;
-        records.push_back(e);requests.push_back(r);
-    }
-    auto missing=code();missing.observation.satellite.number=30;requests.push_back(missing);
-    EpochProductPolicy product_policy;product_policy.requested_mode=ProductMode::Broadcast;
-    EpochProductSelector selector(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
-        product_policy,std::nullopt);
-    auto seed=antenna_states();seed.precise.reset();
-    seed.broadcast->position_ecef_m+=Eigen::Vector3d(300,-200,150);
-    const auto evaluate=[](const EpochProductLink& link)->std::optional<fusion::SppCodeTerms> {
-        if(link.request.observation.satellite.number==7) return std::nullopt;
-        return fusion::SppCodeTerms{corrections(),2.0};
-    };
-    const auto r=fusion::solve_spp_epoch(selector,t,t,seed,0,requests,evaluate);
-    ASSERT_EQ(r.status,fusion::SppStatus::Success);
-    ASSERT_TRUE(r.solution && r.selection);
-    EXPECT_LT((r.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
-    EXPECT_NEAR(r.solution->clock_bias_m,clock,1e-3);
-    EXPECT_EQ(r.solution->mode,ProductMode::Broadcast);
-    EXPECT_EQ(r.solution->rows.size(),6u);
-    EXPECT_EQ(r.solution->degrees_of_freedom,2);
-    ASSERT_EQ(r.exclusions.size(),1u);
-    EXPECT_EQ(r.exclusions[0].satellite.number,7);
-    EXPECT_EQ(r.selection->attempts[0].eligible_satellites,8u);
-    EXPECT_EQ(r.selection->attempts[0].ready_satellites,7u);
-    EXPECT_TRUE(r.solution->covariance.allFinite());
-    EXPECT_GT(r.solution->covariance.diagonal().minCoeff(),0.0);
-}
-
-/** @brief A product-available code link does not imply an observable SPP solution. */
-TEST(Spp, RejectInsufficientCode) {
-    auto s=selector(ProductMode::Precise,bundle());
-    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppCodeTerms> {
-        return fusion::SppCodeTerms{corrections(),1.0};
-    };
-    const auto r=fusion::solve_spp_epoch(s,at(150),at(150),antenna_states(),0,{code()},evaluate);
-    EXPECT_EQ(r.status,fusion::SppStatus::InsufficientCode);
-    EXPECT_FALSE(r.solution);
-    ASSERT_TRUE(r.selection && r.selection->plan);
 }
 
 

@@ -498,6 +498,66 @@ LockedEpochResult EpochProductSelector::relinearize(const EpochProductPlan& plan
     return result;
 }
 
+/** @brief Refresh native precise interpolation context without changing session or row membership.
+ * @param plan Current selector-owned plan. @param antenna Trial receiver state.
+ * @return Complete candidate plan or failure; no selection-history mutation.
+ * @note Only verified continuous CLK segments and overlapping same-source orbit
+ * polynomials are accepted. Broadcast record and code-bias interval changes remain prohibited.
+ */
+LockedEpochResult EpochProductSelector::refresh_local_context(const EpochProductPlan& plan,
+    const EpochAntennaKinematics& antenna) const {
+    auto strict=relinearize(plan,antenna);
+    if(strict.plan || strict.status==EpochProductStatus::StalePlan ||
+       strict.status==EpochProductStatus::InvalidInput || plan.mode_!=ProductMode::Precise)
+        return strict;
+    LockedEpochResult result{EpochProductStatus::LocalContextChanged,{},std::nullopt};
+    std::vector<EpochProductLink> links;
+    bool geometry_failure=false;
+    for(const auto& old:plan.links_) {
+        auto x=build_precise(&*precise_,old.request,plan.reception_time_,*antenna.precise,nullptr);
+        auto& d=x.diagnostic;
+        geometry_failure=geometry_failure || d.status==EpochLinkStatus::GeometryFailure;
+        if(x.link && count_rows(x.link->request.required)==count_rows(old.request.required)) {
+            const auto& a=std::get<PreciseLinkGeometry>(old.geometry);
+            const auto& b=std::get<PreciseLinkGeometry>(x.link->geometry);
+            const auto t0=a.link.satellite.time,t1=b.link.satellite.time;
+            const auto sat=old.request.observation.satellite;
+            const auto continuity=precise_->products.clock_continuity(sat,std::min(t0,t1),std::max(t0,t1));
+            bool compatible=continuity==PreciseStatus::Success &&
+                a.native_clock.source_ids==b.native_clock.source_ids &&
+                a.native_clock.drift_sps.has_value()==b.native_clock.drift_sps.has_value() &&
+                a.native_orbit.source_ids==b.native_orbit.source_ids &&
+                (!old.request.required.code || same_bias_interval(a.code_bias.bias,b.code_bias.bias));
+            const auto& ac=a.native_orbit.interpolation_context;
+            const auto& bc=b.native_orbit.interpolation_context;
+            if(!ac || !bc) compatible=false;
+            else if(ac->nodes!=bc->nodes) {
+                /* Require a shared interval and compare both polynomials at both query
+                 * epochs; no extrapolation, product seam or discontinuous stencil change. */
+                const auto a1=precise_->products.evaluate_orbit(sat,t1,ac);
+                const auto b0=precise_->products.evaluate_orbit(sat,t0,bc);
+                compatible=compatible && a1.orbit && b0.orbit &&
+                    (a1.orbit->position_ecef_m-b.native_orbit.position_ecef_m).norm()<=0.01 &&
+                    (b0.orbit->position_ecef_m-a.native_orbit.position_ecef_m).norm()<=0.01 &&
+                    (a1.orbit->velocity_ecef_mps-b.native_orbit.velocity_ecef_mps).norm()<=1e-4 &&
+                    (b0.orbit->velocity_ecef_mps-a.native_orbit.velocity_ecef_mps).norm()<=1e-4;
+            }
+            if(compatible) links.push_back(std::move(*x.link));
+            else {d.status=EpochLinkStatus::LocalContextChanged;d.ready={};
+                  if(continuity!=PreciseStatus::Success) d.clock_status=continuity;}
+        } else if(x.link) {d.status=EpochLinkStatus::LocalContextChanged;d.ready={};}
+        result.diagnostics.push_back(std::move(d));
+    }
+    if(links.size()!=plan.links_.size()) {
+        if(geometry_failure) result.status=EpochProductStatus::GeometryFailure;
+        return result;
+    }
+    result.status=EpochProductStatus::Success;
+    result.plan=EpochProductPlan(owner_,plan.mode_,plan.reception_time_,plan.available_at_,
+        std::move(links),plan.transition_);
+    return result;
+}
+
 /** @brief Evaluate only the selected observation rows using the locked adapter.
  * @param link Selected link. @param clock Receiver clock state.
  * @param corrections Path terms evaluated for this exact link/model.

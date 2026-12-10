@@ -1,6 +1,8 @@
 #include "navref/estimation/wls.hpp"
 
 #include <Eigen/SVD>
+#include <Eigen/Eigenvalues>
+#include <limits>
 #include <cmath>
 
 namespace navref::estimation {
@@ -33,6 +35,8 @@ WlsResult solve_wls(const Eigen::Ref<const Eigen::MatrixXd>& H,
     if(svd.info()!=Eigen::Success || !svd.singularValues().allFinite()) return result;
     svd.setThreshold(policy.relative_rank_tolerance);
     result.rank=svd.rank();
+    result.singular_values=svd.singularValues();
+    if(H.rows()>=H.cols()) result.weakest_state_direction=svd.matrixV().col(H.cols()-1);
     if(result.rank!=H.cols()) {
         result.status=WlsStatus::RankDeficient;
         return result;
@@ -51,6 +55,11 @@ WlsResult solve_wls(const Eigen::Ref<const Eigen::MatrixXd>& H,
     const Eigen::MatrixXd covariance=factor*factor.transpose();
     if(!increment.allFinite() || !covariance.allFinite() ||
        (covariance.diagonal().array()<=0.0).any()) return result;
+    const Eigen::MatrixXd scaled=covariance/covariance.cwiseAbs().maxCoeff();
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eigen(scaled,Eigen::EigenvaluesOnly);
+    if(eigen.info()!=Eigen::Success || !eigen.eigenvalues().allFinite() ||
+       eigen.eigenvalues().minCoeff()<=0.0) return result;
+    result.covariance_factor=factor;
     result.status=WlsStatus::Success;
     result.increment=increment;
     result.covariance=covariance;
