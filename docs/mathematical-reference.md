@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.21. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.22. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -768,6 +768,34 @@ $$
 A same-source segment with at least one trend is rejected when no trend satisfies the residual limit; at a permitted cross-file seam both trends must satisfy it. Retain an absolute difference guard, reject clock events and within-source reference interval crossings. This is a provisional consistency screen, not an oscillator noise model or complete clock-jump detector. No implicit SP3 clock substitution. Sigma interpolation and orbit node sigma maxima are indicators, not independent calibrated covariance.
 
 These are native product values; clock relativity and bias datum compatibility remain separate. If the precise clock excludes the periodic relativistic term and the orbit reference supports it, the usual correction is $-2r^Tv/c^2$, with derivative $-2(v^Tv+r^Ta)/c^2$. No such term is applied automatically. See [SP3-d](https://files.igs.org/pub/data/format/sp3d.pdf) and [RINEX Clock 3.04](https://files.igs.org/pub/data/format/rinex_clock304.txt).
+
+### Bias-SINEX and the precise GPS clock datum (Phase 1.5.3b)
+
+Bias-SINEX sign convention is $B_j=O_j-O_{j,\mathrm{unbiased}}$; a code bias in ns becomes $c\,10^{-9} B_j$ meters. A DSB record $(i,j)$ is $D_{ij}=B_i-B_j$. For a finite validity interval $[t_a,t_b)$ and reported slope $s_B$ in ns/s,
+
+$$
+B(t)=B_0+s_B\left((t-t_a)-\tfrac12(t_b-t_a)\right).
+$$
+
+Absent slope means constant bias within this record only. Do not interpolate across separate intervals or infer continuity. Native sigma and slope sigma are retained, not combined into an independent variance.
+
+For explicit IF clock reference observations $r_1,r_2$ with distinct carrier frequencies $f_1,f_2$, let
+
+$$
+\alpha=\frac{f_1^2}{f_1^2-f_2^2},\qquad \beta=1-\alpha.
+$$
+
+The satellite clock reference code datum requires $\alpha B_{r_1}+\beta B_{r_2}=0$. For an absolute OSB product with matching declared reference and independently attested compatible CLK, require the target and both reference OSBs and check this constraint within the configured tolerance at both ends of the common validity interval. Use the target bias directly, without recentering.
+
+For a relative DSB product, assign an arbitrary graph potential $q_{r_1}=0$ and propagate $q_i-q_j=D_{ij}$ along active edges. Rates satisfy the same difference equations. Both the other reference and target must lie in the connected component of $r_1$. Check all redundant edges for closure over the common validity interval and reject mixed SVN or inconsistent edges. The graph has a one-dimensional additive gauge within each connected component. With the two-frequency IF datum constraint the unique resolved target is
+
+$$
+B_j=q_j-\alpha q_{r_1}-\beta q_{r_2}.
+$$
+
+Apply the same linear combination to rates. The first spanning path supplies the potentials; redundant edges are consistency checks, not independent least-squares observations. No cross-edge covariance or optimal graph adjustment is claimed. With tolerance 0.2 ns (configurable), consistent but noisy loops may yield path-dependent small differences; this is an engineering screen. The result's additive predicted range bias is $c\,10^{-9} B_j$; subtract the same bias if correcting the observation instead. Never do both or add broadcast TGD/ISC. Satellite DSB does not identify receiver DCB. Phase biases are preserved natively but not used in this code resolver. Compatibility is an explicit product binding, not a conclusion from agency or reference pair alone.
+
+See [Bias-SINEX 1.00](https://files.igs.org/pub/data/format/sinex_bias_100.pdf), Sections 5 and 6. The observation model still needs precise antenna/relativity handling and whole-bundle product selection.
 
 ## 8. Smoothing baseline
 

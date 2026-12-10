@@ -109,6 +109,8 @@ struct PreciseClock {
     GnssTime last_epoch;
     std::string source_id;
     std::vector<std::string> source_ids;
+    SatelliteId satellite{};
+    std::optional<GnssTime> query_time{};
 };
 
 struct PreciseStateResult {

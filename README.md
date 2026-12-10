@@ -61,7 +61,9 @@ Use the `release` preset for optimized builds. The CLI exposes help, version, va
 
 - GPS SP3-c/d position-mode and RINEX CLK ingestion, compatible multi-file orbit/clock series, rotated eleven-node orbit interpolation with analytic ECEF derivatives, independent clock bias/drift availability and discontinuity checks.
 
-No joint multi-satellite receiver DCB estimator, receiver-time calibration, INS propagation or navigation solver is implemented yet. Planned offline ionosphere support includes final IONEX GIM, bias-aware dual-frequency code/phase estimation and GIM-constrained estimation/smoothing; broadcast Klobuchar is a comparison or explicit fallback. Precise orbit/clock native data support is implemented; compatible bias products, observation-model integration and whole-bundle fallback remain planned. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
+- GPS satellite Bias-SINEX 1.00 code/phase record ingestion, datum-bound satellite OSB and DSB-to-IF-clock code bias resolution with validity and consistency checks.
+
+No joint multi-satellite receiver DCB estimator, receiver-time calibration, INS propagation or navigation solver is implemented yet. Planned offline ionosphere support includes final IONEX GIM, bias-aware dual-frequency code/phase estimation and GIM-constrained estimation/smoothing; broadcast Klobuchar is a comparison or explicit fallback. Native precise orbit/clock and GPS Bias-SINEX code bias support are implemented; complete observation-model integration, antenna/relativity adaptation and whole-bundle fallback remain planned. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
 
 ## Prepare an experiment
 
