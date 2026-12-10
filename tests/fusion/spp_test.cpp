@@ -1,4 +1,5 @@
 #include "navref/fusion/spp.hpp"
+#include "navref/fusion/doppler.hpp"
 
 #include <gtest/gtest.h>
 #include <cmath>
@@ -659,6 +660,89 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     const Eigen::MatrixXd Jref=jacobian(xref);
     const Eigen::Matrix4d info=Jref.transpose()*rfactor.solve(Jref);
     EXPECT_TRUE(nz.solution->covariance.isApprox(info.ldlt().solve(Eigen::Matrix4d::Identity()),1e-6));
+}
+
+}
+}
+
+namespace navref::gnss {
+namespace {
+
+/** @brief Verify nonzero velocity/drift, raw Hz conversion, partial coverage,
+ * duplicate fallback and fixed-position affine model at a nonzero seed. */
+TEST(Doppler, BroadcastVelocityAndClockDrift) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double drift=13.75;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<8;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.85*i;
+        e.omega0_rad+=0.9*i;
+        e.source_line=i+1;
+        const auto geometry=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(geometry.geometry);
+        auto r=code();r.required={false,false,true};
+        r.observation.satellite=e.satellite;
+        const auto terms=corrections();
+        const auto& g=*geometry.geometry;
+        const double rate=g.range_rate_mps+drift-kSpeedOfLightMps*g.satellite.clock_drift_sps*
+            g.transmission_time_rate+*terms.troposphere_rate_mps-*terms.ionosphere_l1_rate_mps+
+            terms.other_phase_rate_mps;
+        const auto lambda=wavelength_m(r.observation.signal);
+        ASSERT_TRUE(lambda);
+        r.observation.doppler_hz.value=-rate/ *lambda;
+        r.observation.doppler_hz.standard_deviation=0.25+0.1*i;
+        if(i==0) {
+            auto bad=r;bad.observation.doppler_hz.standard_deviation.reset();
+            requests.push_back(bad);
+        }
+        records.push_back(e);requests.push_back(r);
+        if(i==1) requests.push_back(r);
+    }
+    auto missing=requests.back();missing.observation.satellite.number=30;requests.push_back(missing);
+    EpochProductSelector s(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        EpochProductPolicy{},std::nullopt);
+    auto seed=antenna_states();seed.broadcast->velocity_ecef_mps=Eigen::Vector3d(-20,10,0);
+    auto path=[](const EpochProductLink& link)->std::optional<PathCorrections> {
+        if(link.request.observation.satellite.number==8) return std::nullopt;
+        return corrections();
+    };
+    const auto result=fusion::solve_doppler_epoch(s,t,t,seed,requests,path,fusion::raw_doppler_sigma);
+    ASSERT_EQ(result.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(result.solution && result.selection && result.selection->plan);
+    const auto& v=*result.solution;
+    EXPECT_LT((v.velocity_ecef_mps-truth.velocity_ecef_mps).norm(),1e-7);
+    EXPECT_NEAR(v.clock_drift_mps,drift,1e-7);
+    EXPECT_EQ(v.rows.size(),7u);
+    EXPECT_EQ(v.degrees_of_freedom,3);
+    EXPECT_LT(v.weighted_residual_sum_squares,1e-10);
+    EXPECT_TRUE(v.covariance.allFinite());
+    EXPECT_GT(v.covariance.diagonal().minCoeff(),0.0);
+    EXPECT_EQ(v.mode,ProductMode::Broadcast);
+    const auto again=fusion::solve_doppler_plan(*result.selection->plan,path,fusion::raw_doppler_sigma);
+    ASSERT_TRUE(again.solution);
+    EXPECT_LT((again.solution->velocity_ecef_mps-v.velocity_ecef_mps).norm(),1e-12);
+}
+
+/** @brief A single precise link cannot determine the four velocity states. */
+TEST(Doppler, InsufficientAndExplicitPathRate) {
+    auto s=selector(ProductMode::Precise,bundle());
+    auto r=code();r.required={false,false,true};
+    r.observation.doppler_hz.standard_deviation=0.5;
+    const auto result=fusion::solve_doppler_epoch(s,at(150),at(150),antenna_states(),{r},
+        [](const EpochProductLink&){return std::optional<PathCorrections>(corrections());},
+        fusion::raw_doppler_sigma);
+    ASSERT_TRUE(result.selection && result.selection->plan);
+    EXPECT_EQ(result.status,fusion::DopplerStatus::InsufficientDoppler);
+    const auto missing=fusion::solve_doppler_plan(*result.selection->plan,
+        [](const EpochProductLink&){auto p=corrections();p.phase_rate_availability=CorrectionAvailability::Unspecified;
+            return std::optional<PathCorrections>(p);},fusion::raw_doppler_sigma);
+    EXPECT_EQ(missing.status,fusion::DopplerStatus::InsufficientDoppler);
+    ASSERT_EQ(missing.exclusions.size(),1u);
+    EXPECT_EQ(missing.exclusions.front().reason,fusion::DopplerExclusionReason::MissingPath);
 }
 
 }

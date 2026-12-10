@@ -93,7 +93,7 @@ endif()
 
 add_library(navref_estimation STATIC src/estimation/wls.cpp)
 target_link_libraries(navref_estimation PUBLIC navref_core)
-add_library(navref_fusion STATIC src/fusion/spp.cpp)
+add_library(navref_fusion STATIC src/fusion/spp.cpp src/fusion/doppler.cpp)
 target_link_libraries(navref_fusion PUBLIC navref_estimation navref_gnss)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_estimation PRIVATE -Wall -Wextra -Wpedantic)

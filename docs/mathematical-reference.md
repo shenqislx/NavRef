@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.33. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.34. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -988,3 +988,23 @@ Further model-specific references and test evidence will be added when implement
 Phase 1.6 review: independent deterministic path and initial noise callbacks; optional total ECEF code-path gradient, otherwise flagged frozen-path approximation. Default selects first eligible code per satellite (caller orders calibrated preferred signals); independent multicode requires explicit opt-in. The accepted rows and weights remain fixed. Strict local context is refreshed only for same-source precise products with screened CLK continuity, unchanged bias interval and overlapping orbit polynomials agreeing at both query epochs (0.01 m, 0.0001 m/s). Broadcast record, BIA interval and source changes remain rejected. Covariance factor and singular spectrum diagnostics are retained; dense covariance must be numerically positive definite. Check convergence after the last permitted update. Product selection history is not estimator acceptance history.
 
 The independent synthetic Precise SPP reference uses static native APC positions, constant CLK bias, nonzero OSB and position-dependent path corrections. A separate light-time fixed-point computation generates measurements; finite-difference Jacobians verify covariance. This synthetic geometry is not a realistic orbital or multipath simulation. Line search permits roundoff-level objective ties only if the candidate's full WLS increment independently meets both convergence thresholds.
+
+
+### Phase 1.7a — fixed-position Doppler velocity WLS
+
+At fixed receiver antenna position and frozen product/atmosphere-rate context, the vacuum range rate is affine in receiver velocity:
+$$
+\dot\rho=\frac{u^T(w-v_r)}{d},\qquad
+d=1+\frac{u^T(w+\omega_e\times q)}{c},\qquad
+\dot t_s=1-\frac{\dot\rho}{c}.
+$$
+Here $q,w$ are the rotated satellite position and velocity defined by the shared light-time model. The observable is $z=-\lambda D$ in m/s, and the prediction is
+$$
+h=\dot\rho+\dot b_r-c\dot{\delta t}_s\dot t_s+
+\dot T-\gamma\dot I_1+\dot A.
+$$
+The fixed-position four-state design row is
+$$
+H_i=\left[-(1+\dot{\delta t}_s)u_i^T/d_i,\quad 1\right].
+$$
+With a finite seed velocity and zero drift, solve the affine increment by existing whitened thin-SVD WLS. Add the velocity increment to the seed; the clock drift equals the fourth increment. Absolute independent range-rate sigma may be caller-supplied or converted from raw Doppler Hz via $\sigma_{\dot\rho}=\lambda\sigma_D$. Postfit residual is $r-H\Delta x$ and covariance is the conditional WLS covariance, not scaled by residual variance. Position uncertainty, cross-satellite Doppler correlation, time-variable receiver inter-signal phase biases, and velocity-dependent path-rate derivatives are not modeled; calibrated external rate terms may be supplied. Default one accepted code per satellite in caller preference order (Doppler of that signal); failed rows do not block subsequent candidates. No SPP/velocity cross-covariance, joint epoch orchestration, or empirical calibration is claimed.
