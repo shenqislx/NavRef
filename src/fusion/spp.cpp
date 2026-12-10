@@ -142,6 +142,10 @@ SppResult solve_spp_epoch(EpochProductSelector& selector,GnssTime reception,Gnss
         satellites.insert(o.satellite);
     }
     if(satellites.size()<4) {result.status=SppStatus::InsufficientCode;return result;}
+    const auto restricted=selector.restrict_links(plan,indices);
+    if(!restricted) {result.status=SppStatus::LocalContextChanged;return result;}
+    plan=*restricted;
+    for(std::size_t i=0;i<indices.size();++i) indices[i]=i;
     const Eigen::VectorXd sigma=Eigen::Map<const Eigen::VectorXd>(
         sigmas.data(),static_cast<Eigen::Index>(sigmas.size()));
     auto antenna=seed;

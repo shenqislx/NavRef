@@ -446,6 +446,25 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
     return result;
 }
 
+/** @brief Derive a nonempty immutable subset of a current selector-owned plan.
+ * @param plan Current plan. @param indices Strictly increasing selected link indices.
+ * @return Restricted plan with unchanged provenance/transition, or absence on invalid input.
+ * @note Does not mutate selection history or permit adding previously rejected links. */
+std::optional<EpochProductPlan> EpochProductSelector::restrict_links(const EpochProductPlan& plan,
+    const std::vector<std::size_t>& indices) const {
+    if(plan.owner_!=owner_ || !last_epoch_ || plan.reception_time_!=*last_epoch_ ||
+       indices.empty()) return std::nullopt;
+    std::vector<EpochProductLink> links;
+    links.reserve(indices.size());
+    for(std::size_t i=0;i<indices.size();++i) {
+        if(indices[i]>=plan.links_.size() || (i>0 && indices[i]<=indices[i-1]))
+            return std::nullopt;
+        links.push_back(plan.links_[indices[i]]);
+    }
+    return EpochProductPlan(owner_,plan.mode_,plan.reception_time_,plan.available_at_,
+        std::move(links),plan.transition_);
+}
+
 /** @brief Recompute a selected epoch with exactly its frozen product context.
  * @param plan Current selector-owned plan. @param antenna Updated frame-specific kinematics.
  * @return Complete replacement plan or failure; never changes mode or selector state. */

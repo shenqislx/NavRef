@@ -484,6 +484,26 @@ TEST(EpochProducts, ClockContinuityAcrossEpochs) {
 }
 
 
+/** @brief A restricted plan retains chosen contexts and rejects invalid/stale indices. */
+TEST(EpochProducts, RestrictSelectedLinks) {
+    auto s=selector(ProductMode::Precise,bundle());
+    const auto r=s.begin_epoch(at(150),at(150),antenna_states(),{code(),code(SignalId::GpsL5Q)});
+    ASSERT_TRUE(r.plan);
+    EXPECT_FALSE(s.restrict_links(*r.plan,{}));
+    EXPECT_FALSE(s.restrict_links(*r.plan,{0,0}));
+    EXPECT_FALSE(s.restrict_links(*r.plan,{1,0}));
+    EXPECT_FALSE(s.restrict_links(*r.plan,{2}));
+    const auto subset=s.restrict_links(*r.plan,{1});
+    ASSERT_TRUE(subset);
+    ASSERT_EQ(subset->links().size(),1u);
+    EXPECT_EQ(subset->links()[0].request.observation.signal,SignalId::GpsL5Q);
+    const auto locked=s.relinearize(*subset,antenna_states());
+    ASSERT_TRUE(locked.plan);
+    EXPECT_EQ(locked.plan->links().size(),1u);
+    ASSERT_TRUE(s.begin_epoch(at(151),at(151),antenna_states(),{code()}).plan);
+    EXPECT_FALSE(s.restrict_links(*r.plan,{0}));
+}
+
 /** @brief Use a known broadcast receiver and clock to synthesize code, then solve from a seed. */
 TEST(Spp, BroadcastPositionClockAndPartialProducts) {
     const auto truth=receiver();
@@ -513,7 +533,8 @@ TEST(Spp, BroadcastPositionClockAndPartialProducts) {
         product_policy,std::nullopt);
     auto seed=antenna_states();seed.precise.reset();
     seed.broadcast->position_ecef_m+=Eigen::Vector3d(300,-200,150);
-    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppCodeTerms> {
+    const auto evaluate=[](const EpochProductLink& link)->std::optional<fusion::SppCodeTerms> {
+        if(link.request.observation.satellite.number==7) return std::nullopt;
         return fusion::SppCodeTerms{corrections(),2.0};
     };
     const auto r=fusion::solve_spp_epoch(selector,t,t,seed,0,requests,evaluate);
@@ -522,8 +543,10 @@ TEST(Spp, BroadcastPositionClockAndPartialProducts) {
     EXPECT_LT((r.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
     EXPECT_NEAR(r.solution->clock_bias_m,clock,1e-3);
     EXPECT_EQ(r.solution->mode,ProductMode::Broadcast);
-    EXPECT_EQ(r.solution->rows.size(),7u);
-    EXPECT_EQ(r.solution->degrees_of_freedom,3);
+    EXPECT_EQ(r.solution->rows.size(),6u);
+    EXPECT_EQ(r.solution->degrees_of_freedom,2);
+    ASSERT_EQ(r.exclusions.size(),1u);
+    EXPECT_EQ(r.exclusions[0].satellite.number,7);
     EXPECT_EQ(r.selection->attempts[0].eligible_satellites,8u);
     EXPECT_EQ(r.selection->attempts[0].ready_satellites,7u);
     EXPECT_TRUE(r.solution->covariance.allFinite());
