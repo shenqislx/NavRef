@@ -43,7 +43,7 @@ struct PreciseProductBundle {
 };
 
 enum class EpochLinkStatus {
-    Ready, NotRequested, UnsupportedSignal, UnknownHealth, Unhealthy,
+    Ready, PartialReady, NotRequested, UnsupportedSignal, UnknownHealth, Unhealthy,
     InvalidMeasurement, MissingEphemeris, MissingBroadcastBias,
     MissingPreciseBundle, PreciseModelFailure, MissingPreciseBias,
     MissingClockDrift, BroadcastBoundary, LocalContextChanged, GeometryFailure
@@ -62,13 +62,20 @@ struct EpochLinkDiagnostic {
     std::optional<PreciseStatus> clock_drift_status{};
     std::optional<PreciseBiasStatus> bias_status{};
     RequiredObservables requested{};
+    RequiredObservables ready{};
+    std::optional<EpochLinkStatus> code_rejection{};
+    std::optional<EpochLinkStatus> doppler_rejection{};
 };
 
 struct EpochProductAttempt {
     ProductMode mode;
     std::vector<EpochLinkDiagnostic> links;
     std::size_t required_links{0};
-    std::size_t ready_links{0};
+    std::size_t ready_links{0}; // At least one usable row.
+    std::size_t eligible_rows{0};
+    std::size_t ready_rows{0};
+    std::size_t eligible_satellites{0};
+    std::size_t ready_satellites{0};
 };
 
 enum class EpochProductStatus {
@@ -84,7 +91,8 @@ enum class ProductTransition {
  * datum identity is caller-attested; unverified phase continuity is not implied. */
 enum class LinkTransitionReason {
     NewLink, BroadcastRecordChanged, BroadcastBiasChanged,
-    PreciseClockDiscontinuity, PreciseBiasChanged
+    PreciseClockDiscontinuity, PreciseBiasChanged,
+    LinkResumed, PhaseRowResumed, CodeRowResumed
 };
 
 struct EpochLinkTransition {
@@ -175,6 +183,8 @@ private:
     std::string last_datum_;
     bool outage_{false};
     std::vector<EpochProductLink> last_links_;
+    // Last usable context per GPS satellite/signal, retained across partial gaps.
+    std::vector<EpochProductLink> link_history_;
 };
 
 /* Predict requested eligible rows only; corrections must be evaluated for

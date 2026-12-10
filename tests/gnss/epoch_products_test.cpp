@@ -199,34 +199,100 @@ TEST(EpochProducts, PreciseModeLockedAcrossCoverageGap) {
     EXPECT_EQ(first.actual_mode,ProductMode::Precise);
     auto other=code();other.observation.satellite.number=13;
     const auto gap=s.begin_epoch(at(151),at(151),antenna,{code(),other});
-    EXPECT_EQ(gap.status,EpochProductStatus::ProductsUnavailable);
-    EXPECT_FALSE(gap.plan || gap.actual_mode);
+    ASSERT_TRUE(gap.plan);
+    EXPECT_EQ(gap.status,EpochProductStatus::Success);
+    EXPECT_EQ(gap.actual_mode,ProductMode::Precise);
     ASSERT_EQ(gap.attempts.size(),1u);
     EXPECT_EQ(gap.attempts[0].mode,ProductMode::Precise);
     EXPECT_EQ(gap.attempts[0].ready_links,1u);
+    EXPECT_EQ(gap.attempts[0].eligible_satellites,2u);
+    EXPECT_EQ(gap.attempts[0].ready_satellites,1u);
+    EXPECT_EQ(gap.attempts[0].eligible_rows,2u);
+    EXPECT_EQ(gap.attempts[0].ready_rows,1u);
+    ASSERT_EQ(gap.plan->links().size(),1u);
+    EXPECT_EQ(gap.plan->transition().kind,ProductTransition::Unchanged);
+    ASSERT_TRUE(s.relinearize(*gap.plan,antenna).plan);
     EXPECT_EQ(s.relinearize(*first.plan,antenna).status,EpochProductStatus::StalePlan);
-    const auto next=s.begin_epoch(at(152),at(152),antenna,{code()});
+    const auto empty=s.begin_epoch(at(152),at(152),antenna,{other});
+    EXPECT_EQ(empty.status,EpochProductStatus::ProductsUnavailable);
+    EXPECT_FALSE(empty.plan || empty.actual_mode);
+    const auto next=s.begin_epoch(at(153),at(153),antenna,{code()});
     ASSERT_TRUE(next.plan);
     EXPECT_EQ(next.actual_mode,ProductMode::Precise);
     EXPECT_EQ(next.plan->transition().kind,ProductTransition::AfterOutage);
     EXPECT_EQ(next.plan->transition().previous_datum,first.plan->transition().current_datum);
     EXPECT_EQ(next.plan->transition().current_datum,first.plan->transition().current_datum);
-    const auto steady=s.begin_epoch(at(153),at(153),antenna,{code()});
+    const auto steady=s.begin_epoch(at(154),at(154),antenna,{code()});
     ASSERT_TRUE(steady.plan);
     EXPECT_EQ(steady.plan->transition().kind,ProductTransition::Unchanged);
     EXPECT_FALSE(steady.plan->transition().requires_state_reinitialization);
 }
 
-/** @brief Missing required L5 bias fails Precise without any broadcast attempt. */
+/** @brief Missing L5 bias excludes only its code, never substitutes Broadcast. */
 TEST(EpochProducts, MissingPreciseBiasNoSubstitution) {
     auto s=selector(ProductMode::Precise,bundle(false));
-    const auto r=s.begin_epoch(at(150),at(150),antenna_states(),
-        {code(),code(SignalId::GpsL5Q)});
-    EXPECT_EQ(r.status,EpochProductStatus::ProductsUnavailable);
-    EXPECT_FALSE(r.plan || r.actual_mode);
+    auto l5=code(SignalId::GpsL5Q);l5.required={true,true,true};
+    const auto r=s.begin_epoch(at(150),at(150),antenna_states(),{code(),l5});
+    ASSERT_TRUE(r.plan);
+    EXPECT_EQ(r.status,EpochProductStatus::Success);
+    EXPECT_EQ(r.actual_mode,ProductMode::Precise);
     ASSERT_EQ(r.attempts.size(),1u);
-    EXPECT_EQ(r.attempts[0].links[1].status,EpochLinkStatus::MissingPreciseBias);
-    EXPECT_EQ(r.attempts[0].ready_links,1u);
+    const auto& d=r.attempts[0].links[1];
+    EXPECT_EQ(d.status,EpochLinkStatus::PartialReady);
+    EXPECT_EQ(d.code_rejection,EpochLinkStatus::MissingPreciseBias);
+    EXPECT_FALSE(d.ready.code);EXPECT_TRUE(d.ready.phase && d.ready.doppler);
+    EXPECT_EQ(r.attempts[0].ready_links,2u);
+    EXPECT_EQ(r.attempts[0].eligible_rows,4u);
+    EXPECT_EQ(r.attempts[0].ready_rows,3u);
+    ASSERT_EQ(r.plan->links().size(),2u);
+    const auto pred=predict_epoch_link(r.plan->links()[1],{0,0},corrections(),10);
+    EXPECT_FALSE(pred.pseudorange.value);
+    EXPECT_TRUE(pred.carrier_phase.value && pred.range_rate.value);
+    const auto locked=s.relinearize(*r.plan,antenna_states());
+    ASSERT_TRUE(locked.plan);
+    EXPECT_FALSE(locked.plan->links()[1].request.required.code);
+    const auto no_code=s.begin_epoch(at(151),at(151),antenna_states(),{code(SignalId::GpsL5Q)});
+    EXPECT_EQ(no_code.status,EpochProductStatus::ProductsUnavailable);
+    EXPECT_FALSE(no_code.plan);
+}
+
+/** @brief Broadcast missing code correction leaves phase and Doppler usable. */
+TEST(EpochProducts, BroadcastPartialRows) {
+    auto s=selector(ProductMode::Broadcast,bundle());
+    auto l5=code(SignalId::GpsL5Q);l5.required={true,true,true};
+    const auto r=s.begin_epoch(at(150),at(150),antenna_states(),{code(),l5});
+    ASSERT_TRUE(r.plan);
+    ASSERT_EQ(r.attempts[0].links.size(),2u);
+    const auto& d=r.attempts[0].links[1];
+    EXPECT_EQ(d.status,EpochLinkStatus::PartialReady);
+    EXPECT_EQ(d.code_rejection,EpochLinkStatus::MissingBroadcastBias);
+    EXPECT_FALSE(d.ready.code);EXPECT_TRUE(d.ready.phase && d.ready.doppler);
+    const auto locked=s.relinearize(*r.plan,antenna_states());
+    ASSERT_TRUE(locked.plan);
+    EXPECT_FALSE(locked.plan->links()[1].request.required.code);
+}
+
+/** @brief Returning links and rows are distinct from first-seen links and global outage. */
+TEST(EpochProducts, PartialGapResumption) {
+    auto s=selector(ProductMode::Precise,bundle());
+    auto l5=code(SignalId::GpsL5Q);l5.required={true,true,true};
+    ASSERT_TRUE(s.begin_epoch(at(150),at(150),antenna_states(),{code(),l5}).plan);
+    ASSERT_TRUE(s.begin_epoch(at(151),at(151),antenna_states(),{code()}).plan);
+    const auto r=s.begin_epoch(at(152),at(152),antenna_states(),{code(),l5});
+    ASSERT_TRUE(r.plan);
+    const auto& tr=r.plan->transition();
+    EXPECT_EQ(tr.kind,ProductTransition::Unchanged);
+    EXPECT_FALSE(tr.requires_state_reinitialization);
+    ASSERT_EQ(tr.link_changes.size(),3u);
+    EXPECT_EQ(tr.link_changes[0].reason,LinkTransitionReason::LinkResumed);
+    EXPECT_EQ(tr.link_changes[1].reason,LinkTransitionReason::PhaseRowResumed);
+    EXPECT_EQ(tr.link_changes[2].reason,LinkTransitionReason::CodeRowResumed);
+    auto code_only=l5;code_only.required={true,false,true};
+    ASSERT_TRUE(s.begin_epoch(at(153),at(153),antenna_states(),{code(),code_only}).plan);
+    const auto row=s.begin_epoch(at(154),at(154),antenna_states(),{code(),l5});
+    ASSERT_TRUE(row.plan);
+    ASSERT_EQ(row.plan->transition().link_changes.size(),1u);
+    EXPECT_EQ(row.plan->transition().link_changes[0].reason,LinkTransitionReason::PhaseRowResumed);
 }
 
 /** @brief Do not require unused code biases, missing raw rows or excluded health. */
