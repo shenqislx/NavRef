@@ -5,7 +5,7 @@
 
 namespace navref::estimation {
 
-enum class WlsStatus { Success, InvalidInput, RankDeficient, IllConditioned, NumericalFailure };
+enum class WlsStatus { Success, InvalidInput, RankDeficient, IllConditioned, NumericalFailure, InvalidCovariance };
 
 struct WlsPolicy {
     double relative_rank_tolerance{1e-12};
@@ -28,6 +28,17 @@ struct WlsResult {
 [[nodiscard]] WlsResult solve_wls(const Eigen::Ref<const Eigen::MatrixXd>& H,
     const Eigen::Ref<const Eigen::VectorXd>& residual,
     const Eigen::Ref<const Eigen::VectorXd>& sigma,
+    const WlsPolicy& policy = {});
+
+/* Validate and factor an absolute SPD measurement covariance. Tiny asymmetry
+ * within 64 machine eps in normalized correlation coordinates is averaged;
+ * indefinite/singular matrices are rejected without regularization. */
+[[nodiscard]] std::optional<Eigen::MatrixXd> measurement_covariance_factor(
+    const Eigen::Ref<const Eigen::MatrixXd>& covariance);
+
+[[nodiscard]] WlsResult solve_wls_covariance(const Eigen::Ref<const Eigen::MatrixXd>& H,
+    const Eigen::Ref<const Eigen::VectorXd>& residual,
+    const Eigen::Ref<const Eigen::MatrixXd>& covariance,
     const WlsPolicy& policy = {});
 
 }

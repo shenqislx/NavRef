@@ -1,7 +1,7 @@
 #pragma once
 
 #include "navref/estimation/wls.hpp"
-#include "navref/gnss/epoch_products.hpp"
+#include "navref/gnss/stochastic_model.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -20,6 +20,8 @@ struct SppPathTerms {
 using SppPathEvaluator = std::function<std::optional<SppPathTerms>(const gnss::EpochProductLink&)>;
 /* Absolute independent code sigma in metres, evaluated once at initialization. */
 using SppNoiseEvaluator = std::function<std::optional<double>(const gnss::EpochProductLink&)>;
+/* Correlated noise terms evaluated once, in the accepted link order. */
+using SppStochasticEvaluator = std::function<std::optional<gnss::CodeNoiseTerms>(const gnss::EpochProductLink&)>;
 
 enum class SppExclusionReason { MissingPath, InvalidWeight, PredictionFailure, DuplicateSatellite };
 
@@ -34,7 +36,7 @@ struct SppPolicy {
 
 enum class SppStatus {
     Success, InvalidInput, ProductSelectionFailed, InsufficientCode,
-    RankDeficient, IllConditioned, NumericalFailure, ModelUnavailable,
+    RankDeficient, IllConditioned, NumericalFailure, InvalidCovariance, ModelUnavailable,
     LocalContextChanged, GeometryFailure, NoDescent, NonConvergence
 };
 
@@ -65,6 +67,7 @@ struct SppSolution {
     Eigen::Index degrees_of_freedom;
     bool frozen_path_jacobian;
     std::size_t distinct_satellites;
+    Eigen::MatrixXd measurement_covariance_m2;
 };
 
 struct SppResult {
@@ -76,6 +79,7 @@ struct SppResult {
     std::size_t iterations{0};
     std::size_t context_refreshes{0};
     std::optional<SppSolution> solution;
+    std::vector<gnss::CodeNoiseTerms> accepted_noise;
 };
 
 /* GPS code-only four-state SPP, with caller-provided seed, corrections and
@@ -85,6 +89,14 @@ struct SppResult {
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
     const SppPathEvaluator& path, const SppNoiseEvaluator& noise,
+    const SppPolicy& policy = {});
+
+/* Correlated multicode path: retain all valid signals, build and factor R once.
+ * No implicit independent multicode approximation. */
+[[nodiscard]] SppResult solve_spp_epoch_correlated(gnss::EpochProductSelector& selector,
+    GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
+    double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
+    const SppPathEvaluator& path, const SppStochasticEvaluator& noise,
     const SppPolicy& policy = {});
 
 }
