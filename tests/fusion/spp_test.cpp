@@ -747,5 +747,74 @@ TEST(Doppler, InsufficientAndExplicitPathRate) {
     EXPECT_EQ(missing.exclusions.front().reason,fusion::DopplerExclusionReason::MissingPath);
 }
 
+
+/** @brief Verify precise APC/CLK velocity with independent finite-difference
+ * light-time reference and unequal absolute Doppler sigmas. */
+TEST(Doppler, PreciseIndependentReference) {
+    const auto truth=receiver();
+    const double drift=4.5,sv_drift=3e-10,dt=0.25;
+    const std::array<Eigen::Vector3d,6> directions{{
+        Eigen::Vector3d(1,0,0),Eigen::Vector3d(0,1,0),Eigen::Vector3d(0,0,1),
+        Eigen::Vector3d(-1,0,0),Eigen::Vector3d(0,-1,0),Eigen::Vector3d(0,0,-1)}};
+    Sp3Data orbit{"sp3","IGS20","COD",30,{},{},"FIT",{}};
+    ClockData clk{"clk",false,{},{}};
+    BiasSinexData bia{};
+    bia.source_id="bia";bia.agency="COD";bia.mode=BiasMode::Absolute;bia.time_system="G";
+    bia.gps_clock_reference=std::make_pair(std::string("C1W"),std::string("C2W"));
+    std::vector<EpochLinkRequest> requests;
+    Eigen::MatrixXd H(6,4);
+    Eigen::VectorXd sigmas(6);
+    for(std::size_t i=0;i<directions.size();++i) {
+        auto r=code();r.required={false,false,true};
+        r.observation.satellite.number=static_cast<decltype(kSat.number)>(i+1);
+        const auto sat=r.observation.satellite;
+        const Eigen::Vector3d pos=truth.position_ecef_m+directions[i]*22000000.0;
+        for(int j=0;j<=12;++j) {
+            orbit.satellites[sat].push_back({at(j*30),pos,false,false,false,"sp3"});
+            clk.satellites[sat].push_back({at(j*30),2e-4+sv_drift*j*30,{},"clk"});
+        }
+        for(auto record:{osb("C1W",0,{},3*i+1),osb("C2W",0,{},3*i+2),osb("C1C",1.25,{},3*i+3)}) {
+            record.satellite=sat;record.svn="G"+std::to_string(100+i);bia.records.push_back(record);
+        }
+        const double rate=(static_range(pos,truth.position_ecef_m+truth.velocity_ecef_mps*dt)-
+            static_range(pos,truth.position_ecef_m-truth.velocity_ecef_mps*dt))/(2*dt);
+        const auto p=corrections();
+        const double z=(1+sv_drift)*rate+drift-kSpeedOfLightMps*sv_drift+
+            *p.troposphere_rate_mps-*p.ionosphere_l1_rate_mps+p.other_phase_rate_mps;
+        const double lambda=*wavelength_m(r.observation.signal);
+        r.observation.doppler_hz.value=-z/lambda;
+        r.observation.doppler_hz.standard_deviation=0.2+0.05*i;
+        sigmas(i)=lambda* *r.observation.doppler_hz.standard_deviation;
+        for(int j=0;j<3;++j) {
+            const Eigen::Vector3d dx=Eigen::Vector3d::Unit(j)*0.5;
+            H(i,j)=(1+sv_drift)*(static_range(pos,truth.position_ecef_m+dx)-
+                static_range(pos,truth.position_ecef_m-dx));
+        }
+        H(i,3)=1;
+        requests.push_back(r);
+    }
+    PreciseInterpolationPolicy ip;ip.orbit_nodes=9;ip.rotate_orbit_nodes=false;
+    auto model=binding();model.orbit_reference=OrbitReference::AntennaPhaseCenter;
+    model.native_apc_signal=SignalId::GpsL1Ca;model.periodic_relativity=PeriodicRelativity::Included;
+    model.antenna_model_id.clear();
+    PreciseProductBundle b{PreciseProducts({orbit},{clk},ip,{"test",false,datum()}),
+        PreciseBiasStore(std::move(bia),{"test-if",{"clk"},"C1W","C2W",0.2,"COD-test"}),model,{}};
+    auto s=selector(ProductMode::Precise,std::move(b));
+    auto seed=antenna_states();seed.precise->velocity_ecef_mps.setZero();
+    const auto t=at(150).add_ns(73384000);
+    const auto r=fusion::solve_doppler_epoch(s,t,t,seed,requests,
+        [](const EpochProductLink&){return std::optional<PathCorrections>(corrections());},
+        fusion::raw_doppler_sigma);
+    ASSERT_EQ(r.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(r.solution);
+    EXPECT_EQ(r.solution->frame,"IGS20");
+    EXPECT_EQ(r.solution->clock_datum,"test-if");
+    EXPECT_LT((r.solution->velocity_ecef_mps-truth.velocity_ecef_mps).norm(),1e-5);
+    EXPECT_NEAR(r.solution->clock_drift_mps,drift,1e-5);
+    const Eigen::MatrixXd A=(H.array().colwise()/sigmas.array()).matrix();
+    const Eigen::Matrix4d expected=(A.transpose()*A).ldlt().solve(Eigen::Matrix4d::Identity());
+    EXPECT_TRUE(r.solution->covariance.isApprox(expected,1e-6));
+}
+
 }
 }
