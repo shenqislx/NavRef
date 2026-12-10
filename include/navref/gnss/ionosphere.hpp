@@ -68,7 +68,8 @@ struct IonospherePolicy {
     double phase_variance_m2;
     double initial_rate_variance_m2ps2;
     double acceleration_spectral_density_m2ps3;
-    double max_gap_s;
+    double max_prediction_gap_s;
+    double max_phase_gap_s;
     bool allow_approximate_time{false};
     double lock_time_tolerance_s{0.002};
     std::optional<double> lock_time_saturation_s{64.5};
@@ -78,7 +79,15 @@ struct IonospherePolicy {
 
 enum class IonosphereAnchor { ExternalPrior, CalibratedCode };
 enum class IonosphereStatus {
-    Success, NoPhasePair, AwaitingAnchor, PhaseInnovationRejected, NumericalFailure
+    Success, PredictionOnly, PredictionHorizonExceeded, NoPhasePair,
+    AwaitingAnchor, PhaseInnovationRejected, NumericalFailure
+};
+
+enum class TrackingContinuity { Unknown, Continuous, Discontinuous };
+
+enum class ArcBreakReason {
+    None, TrackingMetadata, ClockDiscontinuity, PhaseGapExceeded,
+    UnhealthySignal, PhaseInnovationRejected, NumericalFailure
 };
 
 enum class MeasurementUpdateStatus { Accepted, Rejected, NumericalFailure };
@@ -108,6 +117,8 @@ struct IonosphereResult {
     std::optional<IonosphereEstimate> estimate;
     std::optional<InnovationDiagnostics> code_innovation;
     std::optional<InnovationDiagnostics> phase_innovation;
+    TrackingContinuity continuity;
+    ArcBreakReason arc_break_reason;
 };
 
 class IonosphereFilter {
@@ -132,7 +143,9 @@ private:
     SatelliteId satellite_;
     SignalId l5_signal_;
     IonospherePolicy policy_;
-    std::optional<GeometryFreeEpoch> previous_;
+    std::optional<GeometryFreeEpoch> last_epoch_;
+    std::optional<GeometryFreeEpoch> last_valid_phase_;
+    std::optional<GnssTime> last_update_time_;
     std::uint64_t arc_id_{0};
     std::optional<State> state_;
 };

@@ -61,7 +61,8 @@ bool positive(double value) {
  * @throws std::invalid_argument For invalid or nonfinite values. */
 void validate_policy(const IonospherePolicy& policy) {
     if (!positive(policy.code_variance_m2) || !positive(policy.phase_variance_m2) ||
-        !positive(policy.initial_rate_variance_m2ps2) || !positive(policy.max_gap_s) ||
+        !positive(policy.initial_rate_variance_m2ps2) || !positive(policy.max_prediction_gap_s) ||
+        !positive(policy.max_phase_gap_s) ||
         !std::isfinite(policy.acceleration_spectral_density_m2ps3) ||
         policy.acceleration_spectral_density_m2ps3 < 0.0 ||
         !std::isfinite(policy.lock_time_tolerance_s) || policy.lock_time_tolerance_s < 0.0 ||
@@ -106,6 +107,50 @@ bool tracking_continuous(const PhaseTracking& old, const PhaseTracking& current,
     }
     return *current.lock_time_s >= *old.lock_time_s &&
         *current.lock_time_s + policy.lock_time_tolerance_s >= expected;
+}
+
+/** @brief Check whether available tracking metadata rules out arc reuse.
+ * @param current Metadata, possibly absent for one signal.
+ * @return True for a reported slip or explicitly unresolved half-cycle. */
+bool explicit_tracking_break(const PhaseTracking& current) {
+    return current.cycle_slip.value_or(false) ||
+        (current.half_cycle_resolved && !*current.half_cycle_resolved);
+}
+
+/** @brief Check partial tracking evidence without treating absent fields as a loss.
+ * @param old Metadata at the last usable phase pair.
+ * @param current Metadata from a partial or temporarily unusable pair.
+ * @param dt Elapsed seconds since the last usable phase pair.
+ * @param policy Counter policy.
+ * @return True if present metadata contradicts arc continuity. */
+bool partial_tracking_break(const PhaseTracking& old, const PhaseTracking& current,
+                            double dt, const IonospherePolicy& policy) {
+    if (explicit_tracking_break(current) || !valid_lock_time(current, policy) ||
+        (old.arc_id && current.arc_id && old.arc_id != current.arc_id) ||
+        (old.half_cycle_subtracted && current.half_cycle_subtracted &&
+         old.half_cycle_subtracted != current.half_cycle_subtracted)) {
+        return true;
+    }
+    if (!old.lock_time_s || !current.lock_time_s) {
+        return false;
+    }
+    double expected = *old.lock_time_s + dt;
+    if (policy.lock_time_saturation_s) {
+        expected = std::min(expected, *policy.lock_time_saturation_s);
+    }
+    return *current.lock_time_s < *old.lock_time_s ||
+        *current.lock_time_s + policy.lock_time_tolerance_s < expected;
+}
+
+/** @brief Compute a positive elapsed interval or infinity on integer overflow.
+ * @param current Later GPST instant. @param previous Earlier GPST instant.
+ * @return Elapsed seconds; infinity forces expiration rather than wraparound. */
+double elapsed_seconds(GnssTime current, GnssTime previous) {
+    try {
+        return current.difference_seconds(previous);
+    } catch (const std::overflow_error&) {
+        return std::numeric_limits<double>::infinity();
+    }
 }
 
 /** @brief Validate an optional finite scalar. @param value Scalar.
@@ -258,7 +303,8 @@ std::optional<InnovationDiagnostics> measurement_update(
  * @return Raw P5-P1 and lambda1*phi1-lambda5*phi5, independently optional.
  * @throws std::invalid_argument For unsupported identity, time or duplicates.
  * @note No code-bias or phase correction is applied. L1 orbit/health and quality
- * screening remain caller responsibilities. No pairing across epochs.
+ * screening remain caller responsibilities. Retain available per-signal tracking
+ * metadata even when a pair or health is unavailable. No pairing across epochs.
  */
 GeometryFreeEpoch make_geometry_free_epoch(
     const GnssEpoch& epoch, SatelliteId satellite, SignalId l5_signal,
@@ -275,6 +321,14 @@ GeometryFreeEpoch make_geometry_free_epoch(
         std::nullopt, std::nullopt};
     const auto* l1 = find_observation(epoch, satellite, SignalId::GpsL1Ca);
     const auto* l5 = find_observation(epoch, satellite, l5_signal);
+    if (l1 && l1->has_supported_signal()) {
+        result.l1_tracking = l1->tracking;
+        result.l1_source = l1->source;
+    }
+    if (l5 && l5->has_supported_signal()) {
+        result.l5_tracking = l5->tracking;
+        result.l5_source = l5->source;
+    }
     if (health != SignalHealth::Healthy) {
         result.status = health == SignalHealth::Unhealthy ? GfStatus::Unhealthy :
             GfStatus::UnknownHealth;
@@ -284,10 +338,6 @@ GeometryFreeEpoch make_geometry_free_epoch(
         return result;
     }
     result.status = GfStatus::Ready;
-    result.l1_tracking = l1->tracking;
-    result.l5_tracking = l5->tracking;
-    result.l1_source = l1->source;
-    result.l5_source = l5->source;
     if (l1->pseudorange_m.usable() && l5->pseudorange_m.usable()) {
         const double value = *l5->pseudorange_m.value - *l1->pseudorange_m.value;
         if (std::isfinite(value)) {
@@ -329,8 +379,11 @@ IonosphereFilter::IonosphereFilter(std::string receiver_id, SatelliteId satellit
  * initialization only (preferred to calibrated code when both are present).
  * @return Conditional delay/rate/offset and covariance, or explicit unavailable status.
  * @throws std::invalid_argument For mismatched identity, time order or malformed inputs.
- * @note Missing phase ends the arc; reanchor on a new arc. Code without full DCB
- * calibration is not used. Noise is caller-supplied conditional GF variance;
+ * @note Missing phase alone does not retire an arc. Predict only within the output
+ * horizon and compare recovered phase against the last usable pair, not the last
+ * received epoch. Explicit tracking/clock breaks, unhealthy signal, arc timeout or
+ * rejected phase innovation retire the arc. Code-only epochs do not update this model.
+ * Code without full DCB calibration is not used. Noise is caller-supplied conditional GF variance;
  * independent white code/phase noise and independent anchor/rate prior are assumed.
  * Code NIS rejection skips that update; phase rejection discards the arc state.
  * Initialization has no independent innovation test. The estimate reuses raw observations.
@@ -339,45 +392,96 @@ IonosphereResult IonosphereFilter::process_epoch(
     const GeometryFreeEpoch& sample, const std::optional<GfCodeCalibration>& calibration,
     const std::optional<SlantIonospherePrior>& prior) {
     if (sample.receiver_id != receiver_id_ || !(sample.satellite == satellite_) ||
-        sample.l5_signal != l5_signal_ || (previous_ && sample.time <= previous_->time)) {
+        sample.l5_signal != l5_signal_ || (last_epoch_ && sample.time <= last_epoch_->time)) {
         throw std::invalid_argument("Ionosphere sample identity or time order mismatch");
     }
     validate_sample(sample, calibration, prior, policy_);
-    double dt = 0.0;
-    if (previous_) {
-        try {
-            dt = sample.time.difference_seconds(previous_->time);
-        } catch (const std::overflow_error&) {
-            dt = std::numeric_limits<double>::infinity();
+
+    auto continuity = TrackingContinuity::Unknown;
+    auto break_reason = ArcBreakReason::None;
+    const auto retire_arc = [this]() {
+        state_.reset();
+        last_valid_phase_.reset();
+        last_update_time_.reset();
+    };
+    const double phase_gap = last_valid_phase_ ?
+        elapsed_seconds(sample.time, last_valid_phase_->time) : 0.0;
+    const bool clock_break = sample.clock_reset || (last_epoch_ &&
+        (sample.clock_domain != last_epoch_->clock_domain ||
+         sample.clock_segment != last_epoch_->clock_segment ||
+         sample.time_quality != last_epoch_->time_quality));
+    if (last_valid_phase_) {
+        if (clock_break) {
+            break_reason = ArcBreakReason::ClockDiscontinuity;
+            continuity = TrackingContinuity::Discontinuous;
+        } else if (sample.status == GfStatus::Unhealthy) {
+            break_reason = ArcBreakReason::UnhealthySignal;
+        } else if (phase_gap > policy_.max_phase_gap_s) {
+            break_reason = ArcBreakReason::PhaseGapExceeded;
+        } else if (partial_tracking_break(last_valid_phase_->l1_tracking,
+                                          sample.l1_tracking, phase_gap, policy_) ||
+                   partial_tracking_break(last_valid_phase_->l5_tracking,
+                                          sample.l5_tracking, phase_gap, policy_) ||
+                   (sample.phase_15_m &&
+                    (!tracking_continuous(last_valid_phase_->l1_tracking,
+                                          sample.l1_tracking, phase_gap, policy_) ||
+                     !tracking_continuous(last_valid_phase_->l5_tracking,
+                                          sample.l5_tracking, phase_gap, policy_)))) {
+            break_reason = ArcBreakReason::TrackingMetadata;
+            continuity = TrackingContinuity::Discontinuous;
+        } else if (sample.phase_15_m) {
+            continuity = TrackingContinuity::Continuous;
+        }
+        if (break_reason != ArcBreakReason::None) {
+            retire_arc();
         }
     }
-    const bool continuous = previous_ && previous_->phase_15_m && sample.phase_15_m &&
-        dt <= policy_.max_gap_s && !sample.clock_reset &&
-        sample.clock_domain == previous_->clock_domain &&
-        sample.clock_segment == previous_->clock_segment &&
-        sample.time_quality == previous_->time_quality &&
-        tracking_continuous(previous_->l1_tracking, sample.l1_tracking, dt, policy_) &&
-        tracking_continuous(previous_->l5_tracking, sample.l5_tracking, dt, policy_);
+    last_epoch_ = sample;
+
+    std::optional<InnovationDiagnostics> code_innovation, phase_innovation;
+    std::optional<std::string> code_source;
+    const auto result = [&](IonosphereStatus status, bool include_estimate) {
+        std::optional<IonosphereEstimate> estimate;
+        if (include_estimate) {
+            const auto& s = *state_;
+            estimate = IonosphereEstimate{sample.time, arc_id_, s.mean[0], s.mean[1],
+                s.mean[2], s.covariance, s.anchor, s.anchor_source, code_source};
+        }
+        return IonosphereResult{status, last_valid_phase_ ?
+            std::optional<std::uint64_t>(arc_id_) : std::nullopt,
+            estimate, code_innovation, phase_innovation, continuity, break_reason};
+    };
+    const auto failure = [&]() {
+        auto failed = result(IonosphereStatus::NumericalFailure, false);
+        failed.arc_break_reason = ArcBreakReason::NumericalFailure;
+        failed.continuity = TrackingContinuity::Unknown;
+        retire_arc();
+        return failed;
+    };
+
     if (!sample.phase_15_m) {
-        state_.reset();
-        previous_ = sample;
-        return {IonosphereStatus::NoPhasePair, std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+        if (!state_) {
+            return result(IonosphereStatus::NoPhasePair, false);
+        }
+        if (phase_gap > policy_.max_prediction_gap_s) {
+            return result(IonosphereStatus::PredictionHorizonExceeded, false);
+        }
+        const double dt = elapsed_seconds(sample.time, *last_update_time_);
+        if (!time_update(state_->mean, state_->covariance, dt,
+                         policy_.acceleration_spectral_density_m2ps3)) {
+            return failure();
+        }
+        last_update_time_ = sample.time;
+        return result(IonosphereStatus::PredictionOnly, true);
     }
-    if (!continuous) {
+
+    if (!last_valid_phase_) {
         if (arc_id_ == std::numeric_limits<std::uint64_t>::max()) {
             throw std::overflow_error("Ionosphere arc counter exhausted");
         }
         ++arc_id_;
-        state_.reset();
     }
-    previous_ = sample;
-    std::optional<InnovationDiagnostics> code_innovation, phase_innovation;
-    const auto failure = [this, &code_innovation, &phase_innovation]() {
-        state_.reset();
-        previous_->phase_15_m.reset();
-        return IonosphereResult{IonosphereStatus::NumericalFailure, arc_id_, std::nullopt,
-                                code_innovation, phase_innovation};
-    };
+    last_valid_phase_ = sample;
     std::optional<double> corrected_code;
     if (calibration && sample.code_51_m) {
         corrected_code = *sample.code_51_m - calibration->satellite_51_m -
@@ -386,11 +490,10 @@ IonosphereResult IonosphereFilter::process_epoch(
             return failure();
         }
     }
-    std::optional<std::string> code_source;
     const double k = kGpsL1L5Kappa;
     if (!state_) {
         if (!prior && !corrected_code) {
-            return {IonosphereStatus::AwaitingAnchor, arc_id_, std::nullopt, std::nullopt, std::nullopt};
+            return result(IonosphereStatus::AwaitingAnchor, false);
         }
         const double delay = prior ? prior->delay_l1_m : *corrected_code / k;
         const double variance = prior ? prior->variance_m2 : policy_.code_variance_m2 / (k*k);
@@ -411,6 +514,7 @@ IonosphereResult IonosphereFilter::process_epoch(
         state_ = std::move(initial);
     } else {
         auto& s = *state_;
+        const double dt = elapsed_seconds(sample.time, *last_update_time_);
         if (!time_update(s.mean, s.covariance, dt, policy_.acceleration_spectral_density_m2ps3)) {
             return failure();
         }
@@ -430,16 +534,15 @@ IonosphereResult IonosphereFilter::process_epoch(
             return failure();
         }
         if (phase_innovation->status == MeasurementUpdateStatus::Rejected) {
-            state_.reset();
-            previous_->phase_15_m.reset();
-            return {IonosphereStatus::PhaseInnovationRejected, arc_id_, std::nullopt,
-                    code_innovation, phase_innovation};
+            auto rejected = result(IonosphereStatus::PhaseInnovationRejected, false);
+            rejected.arc_break_reason = ArcBreakReason::PhaseInnovationRejected;
+            rejected.continuity = TrackingContinuity::Unknown;
+            retire_arc();
+            return rejected;
         }
     }
-    const auto& s = *state_;
-    return {IonosphereStatus::Success, arc_id_, IonosphereEstimate{sample.time, arc_id_,
-        s.mean[0], s.mean[1], s.mean[2], s.covariance, s.anchor, s.anchor_source,
-        code_source}, code_innovation, phase_innovation};
+    last_update_time_ = sample.time;
+    return result(IonosphereStatus::Success, true);
 }
 
 }

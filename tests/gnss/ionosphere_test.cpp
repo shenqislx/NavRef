@@ -52,7 +52,7 @@ GeometryFreeEpoch gf(const GnssEpoch& e) {
 
 /** @brief Construct explicit fixture noise/dynamics. @return Filter policy. */
 IonospherePolicy policy() {
-    return {1.0, 1e-6, 0.04, 1e-8, 5.0};
+    return {1.0, 1e-6, 0.04, 1e-8, 5.0, 5.0};
 }
 
 /** @brief Construct a same-epoch external slant prior.
@@ -184,7 +184,7 @@ TEST(IonosphereFilter, CalibratedCode) {
     EXPECT_LT(c.estimate->covariance(0,0),a.estimate->covariance(0,0));
 }
 
-/** @brief Reanchor on metadata boundaries; missing phase and unhealthy signal end arcs. */
+/** @brief Reanchor on explicit metadata boundaries and unhealthy signals. */
 TEST(IonosphereFilter, ArcBoundaries) {
     auto f = filter();
     auto r = f.process_epoch(gf(epoch(0)),std::nullopt,prior_at(0));
@@ -392,6 +392,221 @@ TEST(IonosphereFilter, CovariancePositiveSemidefinite) {
         EXPECT_TRUE(diag.positive_semidefinite);
         EXPECT_GE(covariance(0,0),1e4-1e-6);
     }
+}
+
+
+/** @brief Compare a skipped packet sequence to explicitly supplied empty epochs. */
+TEST(IonosphereFilter, PacketLossEquivalentTimeUpdates) {
+    auto direct = filter();
+    auto explicit_gaps = filter();
+    const auto a = gf(epoch(0));
+    const auto first = direct.process_epoch(a,std::nullopt,prior_at(0));
+    ASSERT_TRUE(first.estimate);
+    ASSERT_TRUE(explicit_gaps.process_epoch(a,std::nullopt,prior_at(0)).estimate);
+    for (int i=1;i<=2;++i) {
+        auto e = epoch(i);
+        e.observations.clear();
+        const auto r = explicit_gaps.process_epoch(gf(e),calibration());
+        ASSERT_TRUE(r.estimate);
+        EXPECT_EQ(r.status,IonosphereStatus::PredictionOnly);
+        EXPECT_EQ(r.continuity,TrackingContinuity::Unknown);
+        EXPECT_EQ(r.arc_id,1u);
+        EXPECT_FALSE(r.code_innovation || r.phase_innovation);
+        EXPECT_FALSE(r.estimate->code_source);
+        EXPECT_DOUBLE_EQ(r.estimate->phase_offset_m,first.estimate->phase_offset_m);
+        const double dt = i;
+        Eigen::Matrix3d transition = Eigen::Matrix3d::Identity();
+        transition(0,1)=dt;
+        Eigen::Matrix3d q = Eigen::Matrix3d::Zero();
+        q(0,0)=1e-8*dt*dt*dt/3;
+        q(0,1)=q(1,0)=1e-8*dt*dt/2;
+        q(1,1)=1e-8*dt;
+        const Eigen::Matrix3d expected =
+            transition*first.estimate->covariance*transition.transpose()+q;
+        EXPECT_TRUE(r.estimate->covariance.isApprox(expected,1e-12));
+        EXPECT_EQ(r.estimate->time,*e.measurement_time.gpst);
+    }
+    const auto b = gf(epoch(3,5.06));
+    const auto x = direct.process_epoch(b);
+    const auto y = explicit_gaps.process_epoch(b);
+    ASSERT_TRUE(x.estimate && y.estimate);
+    EXPECT_EQ(x.arc_id,1u);
+    EXPECT_EQ(y.arc_id,1u);
+    EXPECT_EQ(y.continuity,TrackingContinuity::Continuous);
+    EXPECT_EQ(y.arc_break_reason,ArcBreakReason::None);
+    EXPECT_NEAR(x.estimate->delay_l1_m,y.estimate->delay_l1_m,1e-10);
+    EXPECT_NEAR(x.estimate->rate_l1_mps,y.estimate->rate_l1_mps,1e-10);
+    EXPECT_NEAR(x.estimate->phase_offset_m,y.estimate->phase_offset_m,1e-10);
+    EXPECT_TRUE(x.estimate->covariance.isApprox(y.estimate->covariance,1e-11));
+}
+
+/** @brief Preserve a partially missing pair, and do not update even with usable code only. */
+TEST(IonosphereFilter, MissingSatelliteOrPhase) {
+    auto f = filter();
+    ASSERT_TRUE(f.process_epoch(gf(epoch(0)),std::nullopt,prior_at(0)).estimate);
+    auto e = epoch(1);
+    e.observations.pop_back();
+    const auto partial = gf(e);
+    EXPECT_EQ(partial.status,GfStatus::MissingPair);
+    EXPECT_TRUE(partial.l1_source);
+    EXPECT_FALSE(partial.l5_source);
+    auto r = f.process_epoch(partial);
+    ASSERT_TRUE(r.estimate);
+    EXPECT_EQ(r.status,IonosphereStatus::PredictionOnly);
+    e = epoch(2);
+    e.observations[1].carrier_phase_cycles.status=MeasurementStatus::Invalid;
+    *e.observations[1].pseudorange_m.value+=1000;
+    const auto code_only = gf(e);
+    ASSERT_TRUE(code_only.code_51_m);
+    ASSERT_FALSE(code_only.phase_15_m);
+    r = f.process_epoch(code_only,calibration());
+    ASSERT_TRUE(r.estimate);
+    EXPECT_EQ(r.status,IonosphereStatus::PredictionOnly);
+    EXPECT_FALSE(r.code_innovation || r.phase_innovation);
+    EXPECT_NEAR(r.estimate->delay_l1_m,5,1e-10);
+    e=epoch(3);
+    const auto unknown=make_geometry_free_epoch(e,kSatellite,SignalId::GpsL5Q,
+        SignalHealth::Unknown);
+    r=f.process_epoch(unknown);
+    ASSERT_TRUE(r.estimate);
+    EXPECT_EQ(r.status,IonosphereStatus::PredictionOnly);
+    r=f.process_epoch(gf(epoch(4)));
+    ASSERT_TRUE(r.estimate);
+    EXPECT_EQ(r.arc_id,1u);
+}
+
+/** @brief Recover saturated lock counters across a gap but reject actual reacquisition. */
+TEST(IonosphereFilter, SaturatedGapAndReacquisition) {
+    auto f = filter();
+    auto a=gf(epoch(0));
+    a.l1_tracking.lock_time_s=63;
+    a.l5_tracking.lock_time_s=64.5;
+    ASSERT_TRUE(f.process_epoch(a,std::nullopt,prior_at(0)).estimate);
+    auto e=epoch(1);
+    e.observations.clear();
+    ASSERT_EQ(f.process_epoch(gf(e)).status,IonosphereStatus::PredictionOnly);
+    auto b=gf(epoch(3));
+    b.l1_tracking.lock_time_s=64.5;
+    b.l5_tracking.lock_time_s=64.5;
+    const auto recovered=f.process_epoch(b);
+    ASSERT_TRUE(recovered.estimate);
+    EXPECT_EQ(recovered.arc_id,1u);
+    e=epoch(4);
+    e.observations.clear();
+    ASSERT_EQ(f.process_epoch(gf(e)).status,IonosphereStatus::PredictionOnly);
+    auto c=gf(epoch(6));
+    c.l1_tracking.lock_time_s=1;
+    c.l5_tracking.lock_time_s=64.5;
+    const auto lost=f.process_epoch(c);
+    EXPECT_EQ(lost.status,IonosphereStatus::AwaitingAnchor);
+    EXPECT_EQ(lost.arc_id,2u);
+    EXPECT_EQ(lost.continuity,TrackingContinuity::Discontinuous);
+    EXPECT_EQ(lost.arc_break_reason,ArcBreakReason::TrackingMetadata);
+}
+
+/** @brief Retire immediately on a partial-pair slip or clock reset, even without phase. */
+TEST(IonosphereFilter, DiscontinuityDuringGap) {
+    auto f=filter();
+    ASSERT_TRUE(f.process_epoch(gf(epoch(0)),std::nullopt,prior_at(0)).estimate);
+    auto e=epoch(1);
+    e.observations[0].tracking.cycle_slip=true;
+    e.observations.pop_back();
+    auto r=f.process_epoch(gf(e));
+    EXPECT_EQ(r.status,IonosphereStatus::NoPhasePair);
+    EXPECT_FALSE(r.estimate || r.arc_id);
+    EXPECT_EQ(r.arc_break_reason,ArcBreakReason::TrackingMetadata);
+    EXPECT_EQ(r.continuity,TrackingContinuity::Discontinuous);
+    r=f.process_epoch(gf(epoch(2)),std::nullopt,prior_at(2));
+    ASSERT_TRUE(r.estimate);
+    EXPECT_EQ(r.arc_id,2u);
+    e=epoch(3);
+    e.observations.clear();
+    e.receiver_clock_reset=true;
+    r=f.process_epoch(gf(e));
+    EXPECT_FALSE(r.estimate || r.arc_id);
+    EXPECT_EQ(r.arc_break_reason,ArcBreakReason::ClockDiscontinuity);
+    r=f.process_epoch(gf(epoch(4)),std::nullopt,prior_at(4));
+    ASSERT_TRUE(r.estimate);
+    EXPECT_EQ(r.arc_id,3u);
+    e=epoch(5);
+    e.observations[0].tracking.half_cycle_resolved=false;
+    r=f.process_epoch(gf(e));
+    EXPECT_FALSE(r.estimate);
+    EXPECT_EQ(r.arc_break_reason,ArcBreakReason::TrackingMetadata);
+}
+
+/** @brief Bound prediction output and arc reuse independently using total phase age. */
+TEST(IonosphereFilter, IndependentPredictionAndArcHorizons) {
+    auto p=policy();
+    p.max_prediction_gap_s=1;
+    p.max_phase_gap_s=4;
+    IonosphereFilter f("rover",kSatellite,SignalId::GpsL5Q,p);
+    auto direct=IonosphereFilter("rover",kSatellite,SignalId::GpsL5Q,p);
+    ASSERT_TRUE(f.process_epoch(gf(epoch(0)),std::nullopt,prior_at(0)).estimate);
+    ASSERT_TRUE(direct.process_epoch(gf(epoch(0)),std::nullopt,prior_at(0)).estimate);
+    for (int i=1;i<=3;++i) {
+        auto e=epoch(i);
+        e.observations.clear();
+        const auto r=f.process_epoch(gf(e));
+        EXPECT_EQ(r.status,i==1?IonosphereStatus::PredictionOnly:
+            IonosphereStatus::PredictionHorizonExceeded);
+        EXPECT_EQ(r.estimate.has_value(),i==1);
+        EXPECT_EQ(r.arc_id,1u);
+    }
+    const auto x=f.process_epoch(gf(epoch(4)));
+    const auto y=direct.process_epoch(gf(epoch(4)));
+    ASSERT_TRUE(x.estimate && y.estimate);
+    EXPECT_EQ(x.arc_id,1u);
+    EXPECT_TRUE(x.estimate->covariance.isApprox(y.estimate->covariance,1e-11));
+    for (int i=5;i<=9;++i) {
+        auto e=epoch(i);
+        e.observations.clear();
+        const auto r=f.process_epoch(gf(e));
+        if (i==9) {
+            EXPECT_EQ(r.status,IonosphereStatus::NoPhasePair);
+            EXPECT_EQ(r.arc_break_reason,ArcBreakReason::PhaseGapExceeded);
+            EXPECT_FALSE(r.arc_id || r.estimate);
+        }
+    }
+    const auto expired=f.process_epoch(gf(epoch(10)));
+    EXPECT_EQ(expired.status,IonosphereStatus::AwaitingAnchor);
+    EXPECT_EQ(expired.arc_id,2u);
+    const auto direct_expired=direct.process_epoch(gf(epoch(10)));
+    EXPECT_EQ(direct_expired.status,IonosphereStatus::AwaitingAnchor);
+    EXPECT_EQ(direct_expired.arc_break_reason,ArcBreakReason::PhaseGapExceeded);
+    EXPECT_EQ(direct_expired.arc_id,2u);
+    p.max_prediction_gap_s=0;
+    EXPECT_THROW(static_cast<void>(IonosphereFilter("rover",kSatellite,SignalId::GpsL5Q,p)),
+        std::invalid_argument);
+    p=policy();
+    p.max_phase_gap_s=0;
+    EXPECT_THROW(static_cast<void>(IonosphereFilter("rover",kSatellite,SignalId::GpsL5Q,p)),
+        std::invalid_argument);
+}
+
+/** @brief Never invent an initial state during missing data or bypass phase gating on recovery. */
+TEST(IonosphereFilter, MissingBeforeAnchorAndRecoveryGate) {
+    auto f=filter();
+    auto e=epoch(0);
+    e.observations.clear();
+    auto r=f.process_epoch(gf(e),std::nullopt,prior_at(0));
+    EXPECT_EQ(r.status,IonosphereStatus::NoPhasePair);
+    EXPECT_FALSE(r.arc_id || r.estimate);
+    r=f.process_epoch(gf(epoch(1)),std::nullopt,prior_at(1));
+    ASSERT_TRUE(r.estimate);
+    ASSERT_TRUE(f.process_epoch(gf(epoch(2))).estimate);
+    e=epoch(3);
+    e.observations.clear();
+    ASSERT_EQ(f.process_epoch(gf(e)).status,IonosphereStatus::PredictionOnly);
+    auto b=gf(epoch(4));
+    *b.phase_15_m+=100;
+    r=f.process_epoch(b);
+    EXPECT_EQ(r.status,IonosphereStatus::PhaseInnovationRejected);
+    EXPECT_EQ(r.arc_break_reason,ArcBreakReason::PhaseInnovationRejected);
+    EXPECT_FALSE(r.estimate);
+    ASSERT_TRUE(r.phase_innovation);
+    EXPECT_EQ(r.phase_innovation->status,MeasurementUpdateStatus::Rejected);
+    EXPECT_EQ(f.process_epoch(gf(epoch(5))).status,IonosphereStatus::AwaitingAnchor);
 }
 
 
