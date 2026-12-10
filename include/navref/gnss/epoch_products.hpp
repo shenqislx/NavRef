@@ -31,7 +31,6 @@ struct EpochAntennaKinematics {
 
 struct EpochProductPolicy {
     ProductMode requested_mode{ProductMode::Broadcast};
-    bool allow_broadcast_fallback{false};
     EphemerisSelectionPolicy ephemeris;
     SignalBiasPolicy signal_bias;
 };
@@ -78,7 +77,7 @@ enum class EpochProductStatus {
 };
 
 enum class ProductTransition {
-    Initial, Unchanged, Fallback, Recovery, DatumChanged, AfterOutage
+    Initial, Unchanged, DatumChanged, AfterOutage
 };
 
 /* A conservative estimator notification, not an actual state reset. A stable
@@ -149,8 +148,8 @@ struct LockedEpochResult {
 };
 
 /* One selector per receiver processing stream. Own immutable product inputs and
- * reject repeated/out-of-order begin_epoch calls. No mode change is permitted
- * when relinearizing an already selected epoch. */
+ * lock the requested product mode and datum for the entire stream; reject
+ * repeated/out-of-order begin_epoch calls. Missing coverage never changes mode. */
 class EpochProductSelector {
 public:
     EpochProductSelector(Oracle oracle, SignalBiasStore broadcast_biases,
@@ -168,7 +167,7 @@ public:
 private:
     Oracle oracle_;
     SignalBiasStore broadcast_biases_;
-    EpochProductPolicy policy_;
+    const EpochProductPolicy policy_;
     std::optional<PreciseProductBundle> precise_;
     std::shared_ptr<const int> owner_;
     std::optional<GnssTime> last_epoch_;

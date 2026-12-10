@@ -153,13 +153,12 @@ EpochLinkRequest code(SignalId signal=SignalId::GpsL1Ca) {
 }
 
 /** @brief Build a product selector with no CNAV ISC, optional precise products.
- * @param mode Requested mode. @param fallback Enable complete broadcast fallback.
+ * @param mode Fixed session mode.
  * @param precise Precise bundle. @param broadcast Include broadcast orbit.
  * @return Owning selector via C++17 guaranteed copy elision. */
-EpochProductSelector selector(ProductMode mode,bool fallback,
+EpochProductSelector selector(ProductMode mode,
     std::optional<PreciseProductBundle> precise,bool broadcast=true) {
     EpochProductPolicy policy;policy.requested_mode=mode;
-    policy.allow_broadcast_fallback=fallback;
     std::vector<GpsLnavEphemeris> records;
     if(broadcast) records.push_back(broadcast_record());
     return EpochProductSelector(Oracle(std::move(records),{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
@@ -168,7 +167,7 @@ EpochProductSelector selector(ProductMode mode,bool fallback,
 
 /** @brief Accept all requested precise rows and keep requested mode across local updates. */
 TEST(EpochProducts, PreciseCompleteSetAndLockedUpdate) {
-    auto s=selector(ProductMode::Precise,true,bundle());
+    auto s=selector(ProductMode::Precise,bundle());
     const auto r=s.begin_epoch(at(150),at(150),antenna_states(),
         {code(),code(SignalId::GpsL5Q)});
     ASSERT_TRUE(r.plan);
@@ -189,56 +188,50 @@ TEST(EpochProducts, PreciseCompleteSetAndLockedUpdate) {
     }
 }
 
-/** @brief Missing precise coverage for one satellite must discard all precise links. */
-TEST(EpochProducts, WholeBundleFallbackAndRecovery) {
+/** @brief Precise gaps never select Broadcast, even when all broadcast records exist. */
+TEST(EpochProducts, PreciseModeLockedAcrossCoverageGap) {
     auto e=broadcast_record();auto e2=e;e2.satellite.number=13;e2.source_line=2;
     EpochProductPolicy policy;policy.requested_mode=ProductMode::Precise;
-    policy.allow_broadcast_fallback=true;
     EpochProductSelector s(Oracle({e,e2},{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),policy,bundle());
+    auto antenna=antenna_states();antenna.broadcast.reset();
+    const auto first=s.begin_epoch(at(150),at(150),antenna,{code()});
+    ASSERT_TRUE(first.plan);
+    EXPECT_EQ(first.actual_mode,ProductMode::Precise);
     auto other=code();other.observation.satellite.number=13;
-    const auto r=s.begin_epoch(at(150),at(150),antenna_states(),{code(),other});
-    ASSERT_TRUE(r.plan);
-    EXPECT_EQ(r.actual_mode,ProductMode::Broadcast);
-    ASSERT_EQ(r.attempts.size(),2u);
-    EXPECT_EQ(r.attempts[0].ready_links,1u);
-    EXPECT_EQ(r.attempts[1].ready_links,2u);
-    EXPECT_EQ(r.plan->transition().kind,ProductTransition::Fallback);
-    EXPECT_TRUE(r.plan->transition().requires_state_reinitialization);
-    for(const auto& link:r.plan->links()) {
-        EXPECT_TRUE(std::holds_alternative<GpsSignalGeometry>(link.geometry));
-        EXPECT_TRUE(predict_epoch_link(link,{0},corrections(),{}).pseudorange.value);
-    }
-    const auto locked=s.relinearize(*r.plan,antenna_states());
-    ASSERT_TRUE(locked.plan);EXPECT_EQ(locked.plan->mode(),ProductMode::Broadcast);
-    const auto next=s.begin_epoch(at(151),at(151),antenna_states(),{code()});
+    const auto gap=s.begin_epoch(at(151),at(151),antenna,{code(),other});
+    EXPECT_EQ(gap.status,EpochProductStatus::ProductsUnavailable);
+    EXPECT_FALSE(gap.plan || gap.actual_mode);
+    ASSERT_EQ(gap.attempts.size(),1u);
+    EXPECT_EQ(gap.attempts[0].mode,ProductMode::Precise);
+    EXPECT_EQ(gap.attempts[0].ready_links,1u);
+    EXPECT_EQ(s.relinearize(*first.plan,antenna).status,EpochProductStatus::StalePlan);
+    const auto next=s.begin_epoch(at(152),at(152),antenna,{code()});
     ASSERT_TRUE(next.plan);
     EXPECT_EQ(next.actual_mode,ProductMode::Precise);
-    EXPECT_EQ(next.plan->transition().kind,ProductTransition::Recovery);
-    EXPECT_TRUE(next.plan->transition().requires_state_reinitialization);
-    EXPECT_EQ(s.relinearize(*r.plan,antenna_states()).status,EpochProductStatus::StalePlan);
-    const auto steady=s.begin_epoch(at(152),at(152),antenna_states(),{code()});
+    EXPECT_EQ(next.plan->transition().kind,ProductTransition::AfterOutage);
+    EXPECT_EQ(next.plan->transition().previous_datum,first.plan->transition().current_datum);
+    EXPECT_EQ(next.plan->transition().current_datum,first.plan->transition().current_datum);
+    const auto steady=s.begin_epoch(at(153),at(153),antenna,{code()});
     ASSERT_TRUE(steady.plan);
     EXPECT_EQ(steady.plan->transition().kind,ProductTransition::Unchanged);
     EXPECT_FALSE(steady.plan->transition().requires_state_reinitialization);
 }
 
-/** @brief Missing required L5 bias fails both modes; no partial usable plan leaks. */
-TEST(EpochProducts, BothModesUnavailableAndNoHybrid) {
-    auto s=selector(ProductMode::Precise,true,bundle(false));
+/** @brief Missing required L5 bias fails Precise without any broadcast attempt. */
+TEST(EpochProducts, MissingPreciseBiasNoSubstitution) {
+    auto s=selector(ProductMode::Precise,bundle(false));
     const auto r=s.begin_epoch(at(150),at(150),antenna_states(),
         {code(),code(SignalId::GpsL5Q)});
     EXPECT_EQ(r.status,EpochProductStatus::ProductsUnavailable);
     EXPECT_FALSE(r.plan || r.actual_mode);
-    ASSERT_EQ(r.attempts.size(),2u);
+    ASSERT_EQ(r.attempts.size(),1u);
     EXPECT_EQ(r.attempts[0].links[1].status,EpochLinkStatus::MissingPreciseBias);
-    EXPECT_EQ(r.attempts[1].links[1].status,EpochLinkStatus::MissingBroadcastBias);
     EXPECT_EQ(r.attempts[0].ready_links,1u);
-    EXPECT_EQ(r.attempts[1].ready_links,1u);
 }
 
 /** @brief Do not require unused code biases, missing raw rows or excluded health. */
 TEST(EpochProducts, OnlyEligibleRequiredRows) {
-    auto s=selector(ProductMode::Precise,true,bundle(false));
+    auto s=selector(ProductMode::Precise,bundle(false));
     auto phase=code(SignalId::GpsL5Q);phase.required={false,true,true};
     auto unhealthy=code(SignalId::GpsL5I);unhealthy.health=SignalHealth::Unhealthy;
     auto invalid=code();invalid.observation.pseudorange_m.status=MeasurementStatus::Invalid;
@@ -255,27 +248,40 @@ TEST(EpochProducts, OnlyEligibleRequiredRows) {
     EXPECT_FALSE(unavailable.carrier_phase.value || unavailable.range_rate.value);
 }
 
-/** @brief No fallback when disabled, and Broadcast never auto-upgrades. */
+/** @brief Missing bundle never changes mode; Broadcast never auto-upgrades. */
 TEST(EpochProducts, PolicyAndMissingBundle) {
-    auto no=selector(ProductMode::Precise,false,std::nullopt);
-    const auto r=no.begin_epoch(at(150),at(150),antenna_states(),{code()});
+    auto no=selector(ProductMode::Precise,std::nullopt);
+    auto antenna=antenna_states();antenna.broadcast.reset();
+    const auto r=no.begin_epoch(at(150),at(150),antenna,{code()});
     EXPECT_EQ(r.status,EpochProductStatus::ProductsUnavailable);
-    EXPECT_EQ(r.attempts.size(),1u);
-    auto yes=selector(ProductMode::Precise,true,std::nullopt);
-    const auto f=yes.begin_epoch(at(150),at(150),antenna_states(),{code()});
-    ASSERT_TRUE(f.plan);EXPECT_EQ(f.actual_mode,ProductMode::Broadcast);
-    auto b=selector(ProductMode::Broadcast,false,bundle(),false);
-    const auto x=b.begin_epoch(at(150),at(150),antenna_states(),{code()});
-    EXPECT_FALSE(x.plan);ASSERT_EQ(x.attempts.size(),1u);
+    EXPECT_FALSE(r.plan || r.actual_mode);
+    ASSERT_EQ(r.attempts.size(),1u);
+    EXPECT_EQ(r.attempts.front().mode,ProductMode::Precise);
+    EXPECT_EQ(r.attempts.front().links.front().status,EpochLinkStatus::MissingPreciseBundle);
+    auto b=selector(ProductMode::Broadcast,bundle(),false);
+    antenna=antenna_states();antenna.precise.reset();
+    const auto x=b.begin_epoch(at(150),at(150),antenna,{code()});
+    EXPECT_EQ(x.status,EpochProductStatus::ProductsUnavailable);
+    EXPECT_FALSE(x.plan || x.actual_mode);ASSERT_EQ(x.attempts.size(),1u);
     EXPECT_EQ(x.attempts.front().mode,ProductMode::Broadcast);
+    auto valid=selector(ProductMode::Broadcast,bundle());
+    const auto first=valid.begin_epoch(at(150),at(150),antenna,{code()});
+    ASSERT_TRUE(first.plan);EXPECT_EQ(first.actual_mode,ProductMode::Broadcast);
+    const auto gap=valid.begin_epoch(at(151),at(151),antenna,{code(SignalId::GpsL5Q)});
+    EXPECT_EQ(gap.status,EpochProductStatus::ProductsUnavailable);
+    EXPECT_FALSE(gap.plan || gap.actual_mode);ASSERT_EQ(gap.attempts.size(),1u);
+    EXPECT_EQ(gap.attempts.front().mode,ProductMode::Broadcast);
+    const auto next=valid.begin_epoch(at(152),at(152),antenna,{code()});
+    ASSERT_TRUE(next.plan);EXPECT_EQ(next.actual_mode,ProductMode::Broadcast);
+    EXPECT_EQ(next.plan->transition().kind,ProductTransition::AfterOutage);
 }
 
 /** @brief Empty epochs, repeated epochs and foreign plans are explicitly rejected. */
 TEST(EpochProducts, EpochLifecycle) {
-    auto s=selector(ProductMode::Precise,true,bundle());
+    auto s=selector(ProductMode::Precise,bundle());
     const auto r=s.begin_epoch(at(150),at(150),antenna_states(),{code()});
     ASSERT_TRUE(r.plan);
-    auto foreign=selector(ProductMode::Precise,true,bundle());
+    auto foreign=selector(ProductMode::Precise,bundle());
     ASSERT_TRUE(foreign.begin_epoch(at(150),at(150),antenna_states(),{code()}).plan);
     EXPECT_EQ(foreign.relinearize(*r.plan,antenna_states()).status,EpochProductStatus::StalePlan);
     EXPECT_EQ(s.begin_epoch(at(150),at(150),antenna_states(),{code()}).status,
@@ -288,9 +294,9 @@ TEST(EpochProducts, EpochLifecycle) {
     EXPECT_TRUE(next.plan->transition().requires_state_reinitialization);
 }
 
-/** @brief A local CLK bracket change invalidates relinearization without fallback. */
+/** @brief A local CLK bracket change invalidates relinearization without changing mode. */
 TEST(EpochProducts, LocalClockContextChange) {
-    auto s=selector(ProductMode::Precise,true,bundle());
+    auto s=selector(ProductMode::Precise,bundle());
     const auto t=at(150).add_ns(77000000);
     const auto r=s.begin_epoch(t,t,antenna_states(),{code()});
     ASSERT_TRUE(r.plan);
@@ -306,8 +312,8 @@ TEST(EpochProducts, LocalClockContextChange) {
 }
 
 /** @brief Invalid frame/kinematics are not interpreted as product coverage failures. */
-TEST(EpochProducts, InvalidInputNoFallback) {
-    auto s=selector(ProductMode::Precise,true,bundle());
+TEST(EpochProducts, InvalidInputDoesNotChangeMode) {
+    auto s=selector(ProductMode::Precise,bundle());
     auto a=antenna_states();a.precise_frame="wrong";
     auto r=s.begin_epoch(at(150),at(150),a,{code()});
     EXPECT_EQ(r.status,EpochProductStatus::InvalidInput);
@@ -331,10 +337,9 @@ GpsCnavEphemeris modern_bias() {
     return e;
 }
 
-/** @brief Rebuild all rows with broadcast TGD/ISC when one precise code is absent. */
-TEST(EpochProducts, BroadcastFallbackBiasConvention) {
-    EpochProductPolicy policy;policy.requested_mode=ProductMode::Precise;
-    policy.allow_broadcast_fallback=true;
+/** @brief Use broadcast TGD/ISC only in a locked Broadcast session. */
+TEST(EpochProducts, BroadcastBiasConvention) {
+    EpochProductPolicy policy;policy.requested_mode=ProductMode::Broadcast;
     EpochProductSelector s(Oracle({broadcast_record()},{}),SignalBiasStore({modern_bias()}),
         policy,bundle(false));
     const auto r=s.begin_epoch(at(150),at(150),antenna_states(),{code(),code(SignalId::GpsL5Q)});
@@ -368,7 +373,7 @@ TEST(EpochProducts, ClockContinuityAcrossEpochs) {
     PreciseProducts jump({orbit},{clock},policy,{"test",false,datum()});
     EXPECT_EQ(jump.clock_continuity(kSat,at(119),at(151)),PreciseStatus::ClockJump);
     auto b=PreciseProductBundle{std::move(jump),biases(),binding(),offset};
-    auto s=selector(ProductMode::Precise,true,std::move(b));
+    auto s=selector(ProductMode::Precise,std::move(b));
     const auto first=s.begin_epoch(at(119),at(119),antenna_states(),{code()});
     ASSERT_TRUE(first.plan);
     const auto second=s.begin_epoch(at(151),at(151),antenna_states(),{code()});

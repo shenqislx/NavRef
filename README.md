@@ -63,7 +63,7 @@ Use the `release` preset for optimized builds. The CLI exposes help, version, va
 
 - GPS satellite Bias-SINEX 1.00 code/phase record ingestion, datum-bound satellite OSB and DSB-to-IF-clock code bias resolution with validity and consistency checks.
 
-No joint multi-satellite receiver DCB estimator, receiver-time calibration, INS propagation or navigation solver is implemented yet. Planned offline ionosphere support includes final IONEX GIM, bias-aware dual-frequency code/phase estimation and GIM-constrained estimation/smoothing; broadcast Klobuchar is a comparison or explicit fallback. Native precise orbit/clock and GPS Bias-SINEX code bias support are implemented; complete observation-model integration, antenna/relativity adaptation and whole-bundle fallback remain planned. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
+No joint multi-satellite receiver DCB estimator, receiver-time calibration, INS propagation or navigation solver is implemented yet. Planned offline ionosphere support includes final IONEX GIM, bias-aware dual-frequency code/phase estimation and GIM-constrained estimation/smoothing; broadcast Klobuchar is a comparison or explicit fallback. Native precise orbit/clock and GPS Bias-SINEX code bias support are implemented; complete observation-model integration, antenna/relativity adaptation and session-level product locking remain planned. RAWX support is protocol-based and has not yet been validated with actual F9K logs.
 
 ## Prepare an experiment
 
@@ -108,7 +108,7 @@ For differential positioning and RTK, base-station observations or suitable corr
 
 ## TODO
 
-- [ ] Phase 1.5.3: SP3 + CLK + compatible OSB/DCB precision products and one-way fallback to LNAV/CNAV broadcast products (see [GNSS conventions](docs/gnss-conventions.md)).
+- [ ] Phase 1.5.3: SP3 + CLK + compatible OSB/DCB precision products or LNAV/CNAV broadcast products, locked per processing session (see [GNSS conventions](docs/gnss-conventions.md)).
 
 - [ ] UBX and RINEX navigation parsers; single-point positioning (SPP), compared against UBX-NAV-PVT as an initial sanity check.
 - [ ] Doppler-based velocity estimation.
@@ -138,8 +138,8 @@ NavRef is licensed under the [BSD 3-Clause License](LICENSE).
 
 Third-party libraries and incorporated source code remain subject to their respective licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
 
-Phase 1.5.3c1 adds shared GPS light-time and observation equations with a precise SP3/CLK/BIA adapter, explicit clock/relativity convention and caller-supplied signal-specific antenna offset/rate. The original broadcast API remains available. Automatic ANTEX/attitude calibration, epoch-wide product locking and whole-bundle fallback, WLS SPP and trajectory output are not implemented by this workstream.
+Phase 1.5.3c1 adds shared GPS light-time and observation equations with a precise SP3/CLK/BIA adapter, explicit clock/relativity convention and caller-supplied signal-specific antenna offset/rate. The original broadcast API remains available. Automatic ANTEX/attitude calibration, session-level product locking, WLS SPP and trajectory output are not implemented by this workstream.
 
-The c1 review revision separates orbit-only light-time iteration from final CLK/BIA evaluation, supports exact local SP3 node locks, and binds common observation contexts. Precise aggregate path corrections require explicit availability; broadcast reference APC is distinguished from signal-specific APC. Receiver clock bias/drift are independently gated. Epoch-level bundle fallback remains c2.
+The c1 review revision separates orbit-only light-time iteration from final CLK/BIA evaluation, supports exact local SP3 node locks, and binds common observation contexts. Precise aggregate path corrections require explicit availability; broadcast reference APC is distinguished from signal-specific APC. Receiver clock bias/drift are independently gated. Session-level product locking remains c2.
 
-Phase 1.5.3c2 adds library-level epoch product selection with two modes, whole-bundle Precise-to-Broadcast fallback, recovery at later epochs and locked local relinearization. It reports exclusions, attempted product coverage and transition/reset notifications; no mixed-mode epoch, no SPP solver, no automatic ANTEX/attitude model or new CLI/YAML product configuration yet.
+Phase 1.5.3c2 adds library-level session-locked Broadcast or Precise product mode, complete-set epoch availability checks and locked local relinearization. Missing product coverage yields no plan; later epochs may resume only the same mode. It reports exclusions, product coverage and continuity/reset notifications; no cross-mode substitution, SPP solver, automatic ANTEX/attitude model or new CLI/YAML product configuration yet.

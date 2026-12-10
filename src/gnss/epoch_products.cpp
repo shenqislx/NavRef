@@ -289,14 +289,13 @@ const EpochProductTransition& EpochProductPlan::transition() const noexcept {ret
 
 /** @brief Own fixed product inputs for one receiver stream.
  * @param oracle Broadcast ephemerides. @param broadcast_biases CNAV metadata.
- * @param policy Requested mode and fallback policy. @param precise Optional precise bundle.
+ * @param policy Fixed session mode and selection policy. @param precise Optional precise bundle.
  * @throws std::invalid_argument For unsupported policy. */
 EpochProductSelector::EpochProductSelector(Oracle oracle,SignalBiasStore broadcast_biases,
     EpochProductPolicy policy,std::optional<PreciseProductBundle> precise)
     :oracle_(std::move(oracle)),broadcast_biases_(std::move(broadcast_biases)),
      policy_(policy),precise_(std::move(precise)),owner_(std::make_shared<const int>(0)) {
-    if((policy_.requested_mode!=ProductMode::Broadcast && policy_.requested_mode!=ProductMode::Precise) ||
-       (policy_.requested_mode==ProductMode::Broadcast && policy_.allow_broadcast_fallback))
+    if(policy_.requested_mode!=ProductMode::Broadcast && policy_.requested_mode!=ProductMode::Precise)
         throw std::invalid_argument("Invalid epoch product policy");
     if(precise_ && (precise_->binding.model_id.empty() || precise_->binding.clock_datum.datum_id.empty()))
         throw std::invalid_argument("Missing precise model/datum identity");
@@ -306,14 +305,14 @@ EpochProductSelector::EpochProductSelector(Oracle oracle,SignalBiasStore broadca
  * @param reception Physical GPST. @param cutoff Broadcast information cutoff.
  * @param antenna Mode-specific antenna coordinates. @param requests Raw/QC link requests.
  * @return All-or-nothing plan and attempted-mode diagnostics.
- * @note No geometry/estimation failures, missing raw data, receiver clock,
- * atmospheric correction or ambiguity availability can trigger fallback. */
+ * @note Product gaps never change the session mode. Receiver clock,
+ * atmospheric correction and ambiguity availability are estimator inputs. */
 EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTime cutoff,
     const EpochAntennaKinematics& antenna,const std::vector<EpochLinkRequest>& requests) {
     EpochSelectionResult result{EpochProductStatus::InvalidInput,policy_.requested_mode,
         std::nullopt,{},{},std::nullopt};
     if(last_epoch_ && reception<=*last_epoch_) return result;
-    if((policy_.requested_mode==ProductMode::Broadcast || policy_.allow_broadcast_fallback) &&
+    if(policy_.requested_mode==ProductMode::Broadcast &&
        !valid_antenna(antenna.broadcast)) return result;
     if(policy_.requested_mode==ProductMode::Precise && precise_ &&
        (!valid_antenna(antenna.precise) || antenna.precise_frame!=precise_->binding.frame)) return result;
@@ -345,19 +344,13 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
     }
     last_epoch_=reception;
     if(active.empty()) {result.status=EpochProductStatus::NoEligibleObservations;outage_=true;return result;}
-    auto mode=policy_.requested_mode;
-    /* Missing precise bundle may explicitly degrade without dereferencing absent coordinates. */
+    const auto mode=policy_.requested_mode;
+    /* Missing precise bundle is reported without dereferencing absent coordinates. */
     const auto initial_antenna=mode==ProductMode::Broadcast?*antenna.broadcast:
         (precise_?*antenna.precise:AntennaKinematics{Eigen::Vector3d::Zero(),Eigen::Vector3d::Zero()});
     auto a=attempt(mode,oracle_,broadcast_biases_,policy_,precise_?&*precise_:nullptr,
         active,reception,cutoff,initial_antenna);
     result.attempts.push_back(a.report);
-    if(a.links.size()!=active.size() && mode==ProductMode::Precise &&
-       policy_.allow_broadcast_fallback && !a.geometry_failure) {
-        mode=ProductMode::Broadcast;
-        a=attempt(mode,oracle_,broadcast_biases_,policy_,nullptr,active,reception,cutoff,*antenna.broadcast);
-        result.attempts.push_back(a.report);
-    }
     if(a.links.size()!=active.size()) {
         result.status=a.geometry_failure?EpochProductStatus::GeometryFailure:EpochProductStatus::ProductsUnavailable;
         outage_=true;return result;
@@ -365,10 +358,7 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
     const std::string datum=mode==ProductMode::Broadcast?"gps-broadcast-if-reference":
         precise_->binding.clock_datum.datum_id;
     ProductTransition kind=ProductTransition::Initial;
-    if(last_mode_ && *last_mode_!=mode)
-        kind=mode==ProductMode::Broadcast?ProductTransition::Fallback:ProductTransition::Recovery;
-    else if(!last_mode_ && mode!=policy_.requested_mode) kind=ProductTransition::Fallback;
-    else if(last_mode_ && last_datum_!=datum) kind=ProductTransition::DatumChanged;
+    if(last_mode_ && last_datum_!=datum) kind=ProductTransition::DatumChanged;
     else if(outage_) kind=ProductTransition::AfterOutage;
     else if(last_mode_) kind=ProductTransition::Unchanged;
     auto changes=link_transitions(last_links_,a.links,mode==ProductMode::Precise?&*precise_:nullptr);

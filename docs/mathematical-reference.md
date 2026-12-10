@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.26. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.27. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -828,9 +828,9 @@ $$
 A_k(M)=\bigwedge_{i\in\mathcal E_k}a_i(M),\qquad |\mathcal E_k|>0.
 $$
 
-For a Precise request, accept Precise if its entire set is available; otherwise, for a product-coverage failure only and enabled fallback, retry the complete set with Broadcast. If either attempt includes a general geometry/numerical failure, do not interpret that failure as a product-coverage event. Return no partial solution if the selected complete set fails. This is a deterministic conservative policy, not a statistical model selection or positioning algorithm.
+For a fixed session mode $M$, accept an epoch plan only when every eligible required row has its required products. Otherwise report product unavailability (or a distinct geometry/numerical failure) and return no plan. The mode and compatible datum do not change when coverage is missing; subsequent covered epochs use the same model. This is a deterministic conservative availability policy, not statistical model selection or a positioning algorithm.
 
-For local state perturbations, retain the selected mode and the same native polynomial/clock/bias interval identities. A model boundary invalidates that local linearization rather than evaluating residuals and Jacobians under different models. Across epochs, a mode or datum transition must not be interpreted as motion or a physical cycle slip. For a known state-coordinate transformation $x^+=g(x^-)$, the covariance transformation is $P^+=J_g P^-J_g^T$ with any additional transformation uncertainty modeled separately. Without a verified mapping, reinitialize affected clock, ambiguity and ionosphere/receiver-bias states with consistent cross-covariance handling. The selector emits conservative transition/reset notifications only; it performs no state estimation, reset or covariance transformation. Product identity is not proof of phase continuity.
+For local state perturbations, retain the selected mode and the same native polynomial/clock/bias interval identities. A model boundary invalidates that local linearization rather than evaluating residuals and Jacobians under different models. Across epochs, a same-mode product discontinuity or outage must not be interpreted as motion or a physical cycle slip. The estimator may propagate its state/covariance through missing GNSS updates, subject to its prediction validity policy; an outage alone does not establish a changed datum. Separate modes must use separate estimator sessions. For a known state-coordinate transformation $x^+=g(x^-)$, the covariance transformation is $P^+=J_g P^-J_g^T$ with any additional transformation uncertainty modeled separately. Without a verified mapping, reinitialize affected clock, ambiguity and ionosphere/receiver-bias states with consistent cross-covariance handling. The selector emits conservative transition/reset notifications only; it performs no state estimation, reset or covariance transformation. Product identity is not proof of phase continuity.
 
 ## 8. Smoothing baseline
 
