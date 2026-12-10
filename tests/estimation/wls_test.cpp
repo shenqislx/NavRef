@@ -89,4 +89,54 @@ TEST(Wls, DiagonalCovarianceEquivalence) {
     EXPECT_TRUE(a.increment->isApprox(*b.increment,1e-12));
     EXPECT_TRUE(a.covariance->isApprox(*b.covariance,1e-12));
 }
+/** @brief Scaling must not turn exact singularity into a valid covariance. */
+TEST(Wls, ScaledSingularCovariance) {
+    Eigen::MatrixXd R(2,2);R<<2,30,30,450;
+    EXPECT_FALSE(make_measurement_whitening(R));
+    R<<1,1-1e-14,1-1e-14,1;
+    EXPECT_FALSE(make_measurement_whitening(R));
+    R<<1,1-1e-8,1-1e-8,1;
+    EXPECT_TRUE(make_measurement_whitening(R));
+    CovariancePolicy p;p.max_condition_number=1e6;
+    EXPECT_FALSE(make_measurement_whitening(R,p));
+}
+
+/** @brief Unequal variance correlation changes both estimate and covariance. */
+TEST(Wls, CorrelatedUnequalVariance) {
+    Eigen::MatrixXd H=Eigen::MatrixXd::Ones(2,1);
+    Eigen::VectorXd y(2);y<<2,6;
+    Eigen::MatrixXd R(2,2);R<<4,3,3,9;
+    const auto r=solve_wls_covariance(H,y,R);
+    ASSERT_TRUE(r.increment && r.covariance);
+    EXPECT_NEAR((*r.increment)(0),18.0/7.0,1e-12);
+    EXPECT_NEAR((*r.covariance)(0,0),27.0/7.0,1e-12);
+    const Eigen::VectorXd sig=R.diagonal().cwiseSqrt();
+    const auto diag=solve_wls(H,y,sig);
+    ASSERT_TRUE(diag.increment);
+    EXPECT_NEAR((*diag.increment)(0),42.0/13.0,1e-12);
+}
+
+/** @brief Interleaved correlated blocks and singletons preserve row order and metric. */
+TEST(Wls, CorrelatedPermutationAndBlocks) {
+    Eigen::MatrixXd R=Eigen::MatrixXd::Zero(5,5);
+    R.diagonal()<<4,9,16,25,36;
+    R(0,3)=R(3,0)=2;R(1,4)=R(4,1)=-3;
+    const auto w=make_measurement_whitening(R);
+    ASSERT_TRUE(w);EXPECT_EQ(w->blocks.size(),3u);
+    const auto L=w->dense_factor();
+    EXPECT_TRUE((L*L.transpose()).isApprox(R,1e-12));
+    Eigen::MatrixXd H(5,2);H<<1,0,0,1,1,1,2,1,1,2;
+    Eigen::VectorXd y(5);y<<2,6,3,-1,7;
+    const auto a=solve_wls_covariance(H,y,R);
+    const Eigen::MatrixXd Hr=H.colwise().reverse();
+    const Eigen::VectorXd yr=y.reverse();
+    const Eigen::MatrixXd Rr=R.colwise().reverse().rowwise().reverse();
+    const auto b=solve_wls_covariance(Hr,yr,Rr);
+    ASSERT_TRUE(a.increment && b.increment && a.covariance && b.covariance);
+    EXPECT_TRUE(a.increment->isApprox(*b.increment,1e-12));
+    EXPECT_TRUE(a.covariance->isApprox(*b.covariance,1e-12));
+    const Eigen::MatrixXd I=Eigen::MatrixXd::Identity(5,5);
+    const auto W=w->apply_matrix(I);ASSERT_TRUE(W);
+    EXPECT_TRUE((*W*R*W->transpose()).isApprox(I,1e-12));
+}
 }

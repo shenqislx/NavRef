@@ -2,14 +2,22 @@
 
 #include <Eigen/Core>
 #include <optional>
+#include <vector>
 
 namespace navref::estimation {
 
 enum class WlsStatus { Success, InvalidInput, RankDeficient, IllConditioned, NumericalFailure, InvalidCovariance };
 
+struct CovariancePolicy {
+    double symmetry_tolerance{64.0*2.2204460492503131e-16};
+    double relative_eigenvalue_tolerance{1e-12};
+    double max_condition_number{1e12};
+};
+
 struct WlsPolicy {
     double relative_rank_tolerance{1e-12};
     double max_condition_number{1e8};
+    CovariancePolicy measurement_covariance;
 };
 
 struct WlsResult {
@@ -30,11 +38,29 @@ struct WlsResult {
     const Eigen::Ref<const Eigen::VectorXd>& sigma,
     const WlsPolicy& policy = {});
 
-/* Validate and factor an absolute SPD measurement covariance. Tiny asymmetry
- * within 64 machine eps in normalized correlation coordinates is averaged;
- * indefinite/singular matrices are rejected without regularization. */
+/* Connected components of the exact nonzero covariance pattern; original row
+ * order is retained in all whitened outputs. Each block stores its lower factor. */
+struct CovarianceBlock {
+    std::vector<Eigen::Index> rows;
+    Eigen::MatrixXd lower;
+};
+
+struct MeasurementWhitening {
+    Eigen::Index size;
+    std::vector<CovarianceBlock> blocks;
+    double correlation_condition_number;
+    [[nodiscard]] std::optional<Eigen::MatrixXd> apply_matrix(
+        const Eigen::Ref<const Eigen::MatrixXd>& values) const;
+    [[nodiscard]] std::optional<Eigen::VectorXd> apply_vector(
+        const Eigen::Ref<const Eigen::VectorXd>& values) const;
+    [[nodiscard]] Eigen::MatrixXd dense_factor() const;
+};
+
+[[nodiscard]] bool valid_covariance_policy(const CovariancePolicy& policy) noexcept;
+[[nodiscard]] std::optional<MeasurementWhitening> make_measurement_whitening(
+    const Eigen::Ref<const Eigen::MatrixXd>& covariance, const CovariancePolicy& policy = {});
 [[nodiscard]] std::optional<Eigen::MatrixXd> measurement_covariance_factor(
-    const Eigen::Ref<const Eigen::MatrixXd>& covariance);
+    const Eigen::Ref<const Eigen::MatrixXd>& covariance, const CovariancePolicy& policy = {});
 
 [[nodiscard]] WlsResult solve_wls_covariance(const Eigen::Ref<const Eigen::MatrixXd>& H,
     const Eigen::Ref<const Eigen::VectorXd>& residual,
