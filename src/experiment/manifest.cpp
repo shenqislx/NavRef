@@ -247,7 +247,7 @@ void write_sensor_audit_summary(const std::filesystem::path& destination,const I
         {"reader",{{"bytes_read",s.bytes_read},{"discarded_bytes",s.discarded_bytes},{"valid_frames",s.valid_frames},
             {"checksum_failures",s.checksum_failures},{"oversized_candidates",s.oversized_candidates},
             {"truncated_candidates",s.truncated_candidates}}},
-        {"coverage_rule","at least two timed RAWX, two timed TIMEGPS, two complete unique tag groups in RAW or MEAS, no reader/decode defects"},
+        {"coverage_rule","positive interval in one RAWX segment and one TIMEGPS stream segment, at least two complete unique tag groups in one sensor domain segment, no reader/decode defects"},
         {"notes","Coverage only; not absolute synchronization. Consult segment/window CSVs for native time spans. Capture settings are user-attested."}};
     write_json(destination,value);
 }

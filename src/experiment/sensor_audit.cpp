@@ -216,9 +216,10 @@ struct Audit {
         windows.cut();
     }
     /** @brief Track GNSS time streams. @param name Stream. @param t Time. @param offset Offset. @param why Boundary. */
-    void gnss_time(const std::string& name,std::optional<Tick> t,std::uint64_t offset,const std::string& why={}) {
+    std::optional<std::uint64_t> gnss_time(const std::string& name,std::optional<Tick> t,std::uint64_t offset,const std::string& why={}) {
         auto& s=series[name];s.unit="ns";const auto id=s.add(t,offset,why);
         if(id&&t) windows.add(name,*id,*t,offset);
+        return id;
     }
     /** @brief Export one sensor measurement and collect timing evidence.
      * @param offset Offset. @param i Record. @param s Word. @param t Native time.
@@ -272,7 +273,12 @@ void export_epochs(Audit& a) {
         quote(o,k.domain);o<<','<<k.segment<<','<<k.tick<<','<<e.first_offset<<','<<e.last_offset;
         for(auto n:e.counts)o<<','<<n;
         o<<','<<e.complete()<<'\n';
-        if(!e.complete())continue;
+        if(!e.complete()) {
+            if(k.domain.find(":esf_raw_sensor")==std::string::npos) {
+                quote(a.out.association,k.domain);a.out.association<<','<<k.segment<<','<<k.tick<<','<<e.first_offset<<",,,,incomplete_or_repeated_meas_axes\n";
+            }
+            continue;
+        }
         if(k.domain.find(":esf_raw_sensor")!=std::string::npos) {
             raw[e.signature].push_back({&k,&e});++a.result.raw_complete;
         } else {
@@ -360,7 +366,7 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
     for(auto* o:streams){o->imbue(std::locale::classic());*o<<std::setprecision(17);}
     constexpr auto stats="min,p05,p50,p95,max,mean,population_stddev,mad,short_lt_half_p50,long_gt_1_5_p50";
     out.sensors<<"byte_offset,record,clock_domain,native_tick,data_type,raw_word,compatibility,unit,value,calib_receiver_ms,domain_segment,axis_segment\n";
-    out.gnss<<"byte_offset,message,week,tow_s,itow_ms,ftow_ns,gpst_ns,time_quality,flags,receiver_clock_reset,time_accuracy_ns,num_observations\n";
+    out.gnss<<"byte_offset,message,week,tow_s,itow_ms,ftow_ns,gpst_ns,time_quality,flags,receiver_clock_reset,time_accuracy_ns,num_observations,segment_id\n";
     out.frames<<"byte_offset,stream,present_axes,repeated_axes,complete_unique_axis_tag_span_ticks,gyro_span_ticks,accel_span_ticks,gyro_minus_accel_median_ticks\n";
     out.summary<<"stream,interval_unit,samples,invalid,duplicates,backwards,boundary_events,segments,positive_intervals,"<<stats<<'\n';
     out.segments<<"stream,interval_unit,segment_id,boundary_reason,first_offset,last_offset,first_tick,last_tick,span,samples,duplicates,positive_intervals,"<<stats<<'\n';
@@ -389,18 +395,20 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                 const bool reset=e.receiver_clock_reset.value_or(false);
                 if(t)++a.result.rawx_timed;
                 a.windows.anchor(t,reset);
-                a.gnss_time("RAWX:gpst_ns",t,f->byte_offset,reset?"rawx_clock_reset":"");
+                const auto id=a.gnss_time("RAWX:gpst_ns",t,f->byte_offset,reset?"rawx_clock_reset":"");
                 out.gnss<<f->byte_offset<<",RAWX,";cell(out.gnss,e.native_gps_week);out.gnss<<',';cell(out.gnss,e.native_tow_s);
                 out.gnss<<",,,";cell(out.gnss,t);out.gnss<<','<<int(e.measurement_time.quality)<<','
-                    <<unsigned(x.receiver_status)<<','<<reset<<",,"<<e.observations.size()<<'\n';
+                    <<unsigned(x.receiver_status)<<','<<reset<<",,"<<e.observations.size()<<',';
+                cell(out.gnss,id);out.gnss<<'\n';
                 if(reset)event(out.diagnostics,f->byte_offset,"RAWX_CLOCK_RESET","GNSS boundary; sensor reset not inferred");
             } else if(is_nav_timegps(*f)) {
                 const auto x=decode_nav_timegps(*f,receiver_id,source_id);++a.result.timegps_frames;
                 const auto name=f->id.message_class==1?"NAV-TIMEGPS":"NAV2-TIMEGPS";
                 const auto t=gpst(x.measurement_time);if(t)++a.result.timegps_timed;
-                a.gnss_time(std::string(name)+":gpst_ns",t,f->byte_offset);
+                const auto id=a.gnss_time(std::string(name)+":gpst_ns",t,f->byte_offset);
                 out.gnss<<f->byte_offset<<','<<name<<','<<x.week<<",,"<<x.itow_ms<<','<<x.ftow_ns<<',';
-                cell(out.gnss,t);out.gnss<<','<<int(x.measurement_time.quality)<<','<<unsigned(x.valid)<<",,"<<x.accuracy_ns<<",\n";
+                cell(out.gnss,t);out.gnss<<','<<int(x.measurement_time.quality)<<','<<unsigned(x.valid)<<",,"<<x.accuracy_ns<<",,";
+                cell(out.gnss,id);out.gnss<<'\n';
             } else if(is_esf(*f)) {
                 const auto x=decode_esf(*f,receiver_id,source_id);
                 if(const auto* raw=std::get_if<EsfRaw>(&x.payload)) {
@@ -468,8 +476,18 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
         std::accumulate(a.result.meas_axes.begin(),a.result.meas_axes.end(),std::uint64_t{0});
     const bool integrity=a.result.decode_failures==0 && a.result.reader.discarded_bytes==0 &&
         a.result.reader.checksum_failures==0 && a.result.reader.truncated_candidates==0 && a.result.reader.oversized_candidates==0;
-    const bool coverage=a.result.rawx_timed>=2 && a.result.timegps_timed>=2 &&
-        (a.result.raw_complete>=2 || a.result.meas_complete>=2);
+    auto has_interval=[&](const std::string& name) {
+        const auto it=a.series.find(name);
+        if(it==a.series.end())return false;
+        return std::any_of(it->second.segments.begin(),it->second.segments.end(),
+            [](const Segment& s){return !s.positive.empty();});
+    };
+    std::map<std::pair<std::string,std::uint64_t>,std::uint64_t> complete;
+    for(const auto& [key,e]:a.epochs)if(e.complete())++complete[{key.domain,key.segment}];
+    const bool imu_interval=std::any_of(complete.begin(),complete.end(),
+        [](const auto& item){return item.second>=2;});
+    const bool coverage=has_interval("RAWX:gpst_ns") &&
+        (has_interval("NAV-TIMEGPS:gpst_ns") || has_interval("NAV2-TIMEGPS:gpst_ns")) && imu_interval;
     a.result.status=coverage&&integrity?SensorAuditStatus::Success:
         (imu||a.result.rawx_timed||a.result.timegps_timed?SensorAuditStatus::PartialData:SensorAuditStatus::NoUsableData);
     out.diagnostics<<",\"SYNC_STATUS\",\"UNRESOLVED: no independently paired sensor-to-GPST anchors\"\n";

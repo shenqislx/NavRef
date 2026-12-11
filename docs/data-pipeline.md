@@ -235,3 +235,5 @@ All supported UBX message payload types and decoders (RXM-RAWX, NAV-PVT/NAV2-PVT
 ## Phase 1.8b1 sensor timing audit
 
 See [sensor timing assessment](sensor-timing-assessment.md). NAV/NAV2-TIMEGPS decoding and sensor-audit export independent timing streams and diagnostics. Absolute sensor-to-GPST alignment requires independently justified anchors; file order is not a time anchor. PVT comparison follows timing feasibility assessment.
+
+Phase 1.8b1 review extends the audit with conservative candidate segments, unique six-axis RAW/MEAS associations, file-order RAWX-labeled windows, exact native-tag cross-frame grouping, dynamic reference exports and persisted audit coverage/provenance. See sensor-timing-assessment.md for schema 2, coverage exit codes and limitations; no calibrated offset or drift.
