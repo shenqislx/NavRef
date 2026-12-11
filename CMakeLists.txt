@@ -114,6 +114,7 @@ if(BUILD_TESTING)
         tests/math/so3_test.cpp
         tests/math/nav_state_test.cpp
         tests/experiment/experiment_test.cpp
+        tests/experiment/sensor_audit_test.cpp
         tests/io/ubx_reader_test.cpp
         tests/io/ubx_rawx_test.cpp
         tests/io/ubx_nav_pvt_test.cpp

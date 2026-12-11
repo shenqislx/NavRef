@@ -167,3 +167,5 @@ Phase 1.8a additionally decodes all six F9 LAP 1.50 ESF IDs and primary NAV-ATT/
 Phase 1.8a review: enforce unique nonzero MEAS types, expose named sensor types and RAW/MEAS compatibility, separate navigation priority group from the common unresolved iTOW domain, preserve native sensor/provider and receiver-local tick identities, and gate alignment angles by range/status/errors. Mixed wire-log and independent axis tests cover all decoded message families.
 
 UBX message payload decoding uses one public header (`navref/io/ubx_protocol.hpp`) and one implementation (`src/io/ubx_protocol.cpp`), shared by RAWX, NAV and ESF. Reader and payload byte access remain independent.
+
+Phase 1.8b1: `navref sensor-audit --input recording.ubx --output-dir audit` inspects native GNSS/IMU timing before PVT comparison. See [sensor timing assessment](docs/sensor-timing-assessment.md). No inferred absolute synchronization.
