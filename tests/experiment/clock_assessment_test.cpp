@@ -284,10 +284,14 @@ TEST(ClockAssessment, CalibratedTagDrift) {
     Capture o;const auto r=o.run(meas(100,205,1)+meas(200,405,1)+meas(300,605,1)+
         meas(100,100,2)+meas(200,200,2));
     EXPECT_EQ(r.calibrated_fits,2u);
-    const auto s=rows(o.calibrated.str());ASSERT_EQ(s.size(),2u);
-    EXPECT_NEAR(std::stod(s[0].at("calib_ms_per_meas_tick")),2,1e-12);
-    EXPECT_NEAR(std::stod(s[0].at("intercept_calib_ms")),5,1e-12);
-    EXPECT_NEAR(std::stod(s[1].at("calib_ms_per_meas_tick")),1,1e-12);
+    const auto s=rows(o.calibrated.str());ASSERT_EQ(s.size(),4u);
+    unsigned segments=0;
+    for(const auto& row:s)if(row.at("record_kind")=="segment"){
+        ++segments;const bool first=row.at("provider")=="1";
+        EXPECT_NEAR(std::stod(row.at("calib_ms_per_meas_tick")),first?2:1,1e-12);
+        EXPECT_NEAR(std::stod(row.at("intercept_calib_ms")),first?5:0,1e-12);
+    }
+    EXPECT_EQ(segments,2u);
 }
 
 /**
@@ -339,6 +343,23 @@ TEST(ClockAssessment, GeneratedStreamingLog) {
     const auto r=assess_clocks(in,"r","s",{oa,ob,oc,od,oe,of,og});
     EXPECT_EQ(r.raw_frames,300000u);EXPECT_EQ(r.sensor_streams,1u);
     EXPECT_EQ(r.raw_cadence_segments,1u);EXPECT_TRUE(r.basic_coverage);
+}
+
+/**
+ * @brief Verify calibrated-tag drift is visible in local windows and the owning segment.
+ */
+TEST(ClockAssessment, CalibratedTagWindows) {
+    std::string bytes;
+    for(unsigned sec=0;sec<=1200;++sec)
+        bytes+=meas(1000*sec,1000*sec+(sec>=600?sec-600:0));
+    Capture o;const auto r=o.run(bytes);EXPECT_EQ(r.calibrated_fits,1u);
+    const auto s=rows(o.calibrated.str());unsigned windows=0;
+    for(const auto& row:s)if(row.at("record_kind")=="window"){
+        ++windows;EXPECT_EQ(row.at("parent_segment"),"0");
+        if(row.at("reference_meas_tick")=="0")EXPECT_NEAR(std::stod(row.at("calib_ms_per_meas_tick")),1,1e-10);
+        if(row.at("reference_meas_tick")=="600000")EXPECT_NEAR(std::stod(row.at("calib_ms_per_meas_tick")),1.001,1e-10);
+    }
+    EXPECT_EQ(windows,3u);
 }
 
 }

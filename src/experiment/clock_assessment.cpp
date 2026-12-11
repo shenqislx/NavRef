@@ -200,7 +200,7 @@ struct Domain {
 struct PairFit {
     Counter x,y;
     std::uint64_t segment{0},first_offset{0},last_offset{0},x0{0},y0{0};
-    Regression training;
+    Regression training,holdout_trend;
     Moments holdout,difference;
     bool frozen{false};
     std::string reason{"first_pair"};
@@ -218,7 +218,9 @@ struct PairFit {
         if(uptime) {
             const double t=dx*.001,z=(dy-dx)*1e6;
             if(t>=kTraining)frozen=true;
-            if(frozen){if(training.usable())holdout.add(z-training.predict(t));}
+            if(frozen){if(training.usable()){
+                const double residual=z-training.predict(t);holdout.add(residual);holdout_trend.add(t,residual);
+            }}
             else training.add(t,z);
         } else {
             training.add(dx,dy);
@@ -227,12 +229,16 @@ struct PairFit {
         }
     }
 };
+struct CalibrationState {
+    PairFit segment,window;
+    std::uint64_t bucket{0};
+};
 struct Assessment {
     ClockAssessmentOutputs out;
     ClockAssessmentResult result;
     std::map<std::string,Domain> domains;
     std::set<std::uint16_t> providers;
-    std::map<std::uint16_t,PairFit> calibrated;
+    std::map<std::uint16_t,CalibrationState> calibrated;
     std::optional<std::int64_t> gpst;
     std::uint64_t last_rawx_offset{0},seq{0},generation{0},evidence_generation{0};
     PairFit uptime;
@@ -336,22 +342,27 @@ struct Assessment {
      * @param f Pair state.
      * @param reason Next boundary.
      * @param provider Optional MEAS provider, absent for uptime.
+     * @param window True for a local calibrated-tag window rather than a segment.
+     * @param parent Owning calibrated candidate segment ID for window rows.
      */
-    void close_pair(PairFit& f,const std::string& reason,std::optional<std::uint16_t> provider={}) {
+    void close_pair(PairFit& f,const std::string& reason,std::optional<std::uint16_t> provider={},bool window=false,std::optional<std::uint64_t> parent={}) {
         if(f.training.n) {
             auto& o=provider?out.calibrated:out.uptime;
-            if(provider)o<<*provider<<',';
+            if(provider)o<<*provider<<','<<(window?"window":"segment")<<','<<parent.value_or(f.segment)<<',';
             o<<generation<<','<<f.segment<<',';quote(o,f.reason);
             o<<','<<f.first_offset<<','<<f.last_offset<<','<<f.x0<<','<<f.y0<<','<<f.training.n<<','<<f.training.last-f.training.first<<','<<f.training.max_gap<<',';
             if(provider) {
                 f.training.write(o);o<<',';
-                if(f.training.usable()){o<<double(f.y0)+f.training.predict(0)-f.training.slope()*double(f.x0);++result.calibrated_fits;}
-                o<<',';f.difference.write(o);
+                if(f.training.usable()){o<<double(f.y0)+f.training.predict(0)-f.training.slope()*double(f.x0);if(!window)++result.calibrated_fits;}
+                o<<',';f.difference.write(o);o<<','<<f.x.unwrapped<<','<<f.y.unwrapped;
             } else {
                 if(f.training.usable()){o<<double(f.y0)-double(f.x0)+f.training.predict(0)*1e-6;++result.uptime_fits;}
-                o<<',';f.training.write(o);o<<','<<(f.training.dense()?(f.holdout.n?"HeldOutAvailable":"TrainingOnly"):"InsufficientCoverage")<<',';
-                f.holdout.write(o);
-                if(f.training.dense()&&f.holdout.n)++result.uptime_validated;
+                const bool validated=f.training.dense()&&f.holdout_trend.dense();
+                o<<',';f.training.write(o);o<<','<<(validated?"ValidatedCoverage":f.training.dense()?"TrainingOnly":"InsufficientCoverage")<<',';
+                f.holdout.write(o);o<<','<<f.holdout_trend.last-f.holdout_trend.first<<','<<f.holdout_trend.max_gap<<',';
+                if(f.holdout.n)o<<f.holdout.rms();
+                o<<',';f.holdout_trend.write(o);
+                if(validated)++result.uptime_validated;
             }
             o<<'\n';
         }
@@ -379,7 +390,7 @@ struct Assessment {
         event(offset,"boundary",reason);
         for(auto& [label,d]:domains)close_domain(label,d,reason);
         close_pair(uptime,reason);
-        for(auto& [p,f]:calibrated)close_pair(f,reason,p);
+        for(auto& [p,s]:calibrated){close_pair(s.window,reason,p,true,s.segment.segment);close_pair(s.segment,reason,p);s.bucket=0;}
         gpst.reset();last_rawx_offset=offset;++generation;++evidence_generation;++result.global_boundaries;
     }
     /**
@@ -474,15 +485,21 @@ struct Assessment {
         if(!m.calibrated_time_tag_ms)return;
         ++result.calibrated_tags;
         if(*m.calibrated_time_tag_ms==m.time_tag)++result.calibrated_equal;else ++result.calibrated_different;
-        auto& f=calibrated[m.provider_id];
+        auto& state=calibrated[m.provider_id];auto& f=state.segment;
         auto u=f.x,v=f.y;const auto a=u.update(m.time_tag,kMod,10000),b=v.update(*m.calibrated_time_tag_ms,kMod,10000);
         if(boundary(a)||boundary(b)) {
-            close_pair(f,"tag_discontinuity",m.provider_id);event(offset,"calibrated_boundary",std::to_string(m.provider_id));
+            close_pair(state.window,"tag_discontinuity",m.provider_id,true,f.segment);
+            close_pair(f,"tag_discontinuity",m.provider_id);state.bucket=0;event(offset,"calibrated_boundary",std::to_string(m.provider_id));
             u={};v={};u.update(m.time_tag,kMod,10000);v.update(*m.calibrated_time_tag_ms,kMod,10000);
         }
         if(f.x.last&&f.y.last&&u.unwrapped==f.x.unwrapped&&v.unwrapped==f.y.unwrapped)return;
         if(a==Step::Wrap||b==Step::Wrap)event(offset,"calibrated_candidate_wrap",std::to_string(m.provider_id));
         f.x=u;f.y=v;f.add(u.unwrapped,v.unwrapped,offset,false);
+        // calibTtag has documented millisecond units; windowing does not assume timeTag scale.
+        const auto bucket=(v.unwrapped-f.y0)/600000;
+        if(state.window.training.n&&bucket!=state.bucket)close_pair(state.window,"window_end",m.provider_id,true,f.segment);
+        state.bucket=bucket;state.window.x=u;state.window.y=v;
+        state.window.add(u.unwrapped,v.unwrapped,offset,false);
     }
 };
 }
@@ -500,8 +517,8 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     out.windows<<"stream,generation,segment,evidence_generation,nominal_window_s,window_index,pairs,first_rawx_gpst_ns,last_rawx_gpst_ns,first_sensor_tick,last_sensor_tick,first_sensor_offset,last_sensor_offset,span_s,file_order_rate_ticks_per_s,regression_rate_ticks_per_s,regression_rms_ticks,slope_iid_se_ticks_per_s,max_gap_s,coverage_fraction,adequate_600s_coverage\n";
     out.models<<"stream,generation,segment,evidence_generation,closing_reason,reference_gpst_ns,reference_tick,training_pairs,training_span_s,training_max_gap_s,training_coverage,training_rate_ticks_per_s,training_rms_ticks,slope_iid_se_ticks_per_s,intercept_relative_ticks,fit_status,holdout_count,holdout_min_ppm,holdout_max_ppm,holdout_mean_ppm,holdout_stddev_ppm,phase_count,phase_min_s,phase_max_s,phase_mean_s,phase_stddev_s,phase_rms_s\n";
     out.validation<<"stream,generation,segment,evidence_generation,nominal_window_s,window_index,first_rawx_gpst_ns,last_rawx_gpst_ns,span_s,phase_count,phase_min_s,phase_max_s,phase_mean_s,phase_stddev_s,phase_rms_s,phase_max_abs_s,local_rate_error_ppm,adequate_600s_coverage\n";
-    out.uptime<<"generation,segment,boundary_reason,first_offset,last_offset,reference_uptime_ms,reference_itow_ms,training_count,training_span_s,training_max_gap_s,offset_at_reference_ms,offset_slope_ns_per_s,training_rms_ns,slope_iid_se_ns_per_s,fit_status,holdout_count,holdout_min_ns,holdout_max_ns,holdout_mean_ns,holdout_stddev_ns\n";
-    out.calibrated<<"provider,generation,segment,boundary_reason,first_offset,last_offset,reference_meas_tick,reference_calib_ms,pairs,meas_span_ticks,max_gap_ticks,calib_ms_per_meas_tick,rms_calib_ms,slope_iid_se_ms_per_tick,intercept_calib_ms,unwrapped_numeric_difference_count,unwrapped_numeric_difference_min,unwrapped_numeric_difference_max,unwrapped_numeric_difference_mean,unwrapped_numeric_difference_stddev\n";
+    out.uptime<<"generation,segment,boundary_reason,first_offset,last_offset,reference_uptime_ms,reference_itow_ms,training_count,training_span_s,training_max_gap_s,offset_at_reference_ms,offset_slope_ns_per_s,training_rms_ns,slope_iid_se_ns_per_s,fit_status,holdout_count,holdout_min_ns,holdout_max_ns,holdout_mean_ns,holdout_stddev_ns,holdout_span_s,holdout_max_gap_s,holdout_rms_ns,holdout_residual_slope_ns_per_s,holdout_residual_trend_rms_ns,holdout_slope_iid_se_ns_per_s\n";
+    out.calibrated<<"provider,record_kind,parent_segment,generation,segment,boundary_reason,first_offset,last_offset,reference_meas_tick,reference_calib_ms,pairs,meas_span_ticks,max_gap_ticks,calib_ms_per_meas_tick,rms_calib_ms,slope_iid_se_ms_per_tick,intercept_calib_ms,unwrapped_numeric_difference_count,unwrapped_numeric_difference_min,unwrapped_numeric_difference_max,unwrapped_numeric_difference_mean,unwrapped_numeric_difference_stddev,last_meas_unwrapped_tick,last_calib_unwrapped_ms\n";
     out.events<<"byte_offset,generation,evidence_generation,event,detail\n";
     Assessment a{out,{}, {}, {}, {}, {},0,0,0,0,{}};UbxReader reader(input);std::uint64_t end=0;
     std::optional<std::uint32_t> startup;
@@ -559,7 +576,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     a.result.sensor_streams=observed_streams.size();
     for(auto& [label,d]:a.domains)a.close_domain(label,d,"eof");
     a.close_pair(a.uptime,"eof");
-    for(auto& [p,f]:a.calibrated)a.close_pair(f,"eof",p);
+    for(auto& [p,s]:a.calibrated){a.close_pair(s.window,"eof",p,true,s.segment.segment);a.close_pair(s.segment,"eof",p);}
     a.result.basic_coverage=a.result.raw_cadence_segments||a.result.meas_cadence_segments||a.result.uptime_fits||a.result.calibrated_fits;
     for(auto* o:outputs)if(!*o)throw std::runtime_error("Clock assessment output failure");
     return a.result;
