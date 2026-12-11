@@ -703,17 +703,22 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
     }
     // Match exact iTOW in the same receiver evidence generation and candidate cycle.
     // Repeated status rows are ambiguous even if flags agree; never borrow the most recent status.
+    std::map<StatusKey,std::size_t> clock_counts;
+    for(const auto& row:clocks)if(row.clock.measurement_time.native_tick)
+        ++clock_counts[{row.generation,row.cycle,row.clock.itow_ms}];
     const ClockRow* previous_clock=nullptr;
     bool previous_confirmed=false;
     for(const auto& row:clocks) {
         const auto& x=row.clock;
-        const auto it=statuses.find({row.generation,row.cycle,x.itow_ms});
+        const StatusKey key{row.generation,row.cycle,x.itow_ms};
+        const auto it=statuses.find(key);
+        const bool unique_clock=clock_counts[key]==1;
         const StatusRow* status=nullptr;
-        if(x.measurement_time.native_tick&&it!=statuses.end()&&it->second.size()==1)status=&it->second.front();
+        if(x.measurement_time.native_tick&&unique_clock&&it!=statuses.end()&&it->second.size()==1)status=&it->second.front();
         const bool confirmed=status&&status->week&&status->tow;
         if(confirmed)++a.result.clock_gnss_time_confirmed;
         const char* evidence=!x.measurement_time.native_tick?"invalid_itow":
-            it==statuses.end()?"missing_status":it->second.size()!=1?"ambiguous_status":
+            !unique_clock?"ambiguous_clock":it==statuses.end()?"missing_status":it->second.size()!=1?"ambiguous_status":
             confirmed?"week_tow_set":"week_or_tow_unset";
         auto& o=out.clock;o<<x.source.byte_offset.value_or(0)<<','<<x.itow_ms<<','<<bool(x.measurement_time.native_tick)<<',';
         cell(o,row.segment);o<<','<<x.clock_bias_ns<<','<<x.clock_drift_nsps<<','<<x.time_accuracy_ns<<','<<x.frequency_accuracy_psps<<','<<evidence<<',';

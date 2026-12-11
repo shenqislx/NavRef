@@ -138,6 +138,8 @@ if(BUILD_TESTING)
     target_link_libraries(navref_tests PRIVATE navref_fusion navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)
     gtest_discover_tests(navref_tests)
+    add_test(NAME doxygen_io_style COMMAND ${CMAKE_COMMAND}
+        -DROOT=${PROJECT_SOURCE_DIR} -P ${PROJECT_SOURCE_DIR}/tests/io/doxygen_style.cmake)
     add_test(NAME cli_version COMMAND navref --version)
     add_test(NAME cli_prepare_help COMMAND navref prepare --help)
     add_test(NAME cli_sensor_audit_help COMMAND navref sensor-audit --help)

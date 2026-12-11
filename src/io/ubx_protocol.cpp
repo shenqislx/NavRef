@@ -820,6 +820,7 @@ CfgValgetResult decode_cfg_valget(const UbxFrame& f,const std::string& source_id
         {0x30060021,"CFG-SFIMU-IMU2ANT_LA_Y",CfgDataType::I2,1,"cm"},
         {0x30060022,"CFG-SFIMU-IMU2ANT_LA_Z",CfgDataType::I2,1,"cm"},
         {0x10060027,"CFG-SFIMU-AUTO_MNTALG_ENA",CfgDataType::L,1,""},
+        {0x4006002d,"CFG-SFIMU-IMU_MNTALG_YAW",CfgDataType::U4,0.01,"deg"},
         {0x3006002e,"CFG-SFIMU-IMU_MNTALG_PITCH",CfgDataType::I2,0.01,"deg"},
         {0x3006002f,"CFG-SFIMU-IMU_MNTALG_ROLL",CfgDataType::I2,0.01,"deg"},
         {0x40520001,"CFG-UART1-BAUDRATE",CfgDataType::U4,1,"bit/s"}
@@ -844,8 +845,8 @@ CfgValgetResult decode_cfg_valget(const UbxFrame& f,const std::string& source_id
                 if(desc->type==CfgDataType::I2 && (bits&0x8000u))numeric-=65536;
                 if(desc->type==CfgDataType::L)valid=bits<=1;
                 if(desc->type==CfgDataType::E1) {
-                    constexpr const char* labels[]={"UTC","GPS","GLONASS","BEIDOU","GALILEO"};
-                    valid=bits<5;if(valid)v.enum_label=labels[bits];
+                    constexpr const char* labels[]={"UTC","GPS","GLONASS","BEIDOU","GALILEO","NAVIC"};
+                    valid=bits<6;if(valid)v.enum_label=labels[bits];
                 }
                 if(v.key==0x30210001)valid=bits>0;
                 if(v.key==0x30210002)valid=bits>=1&&bits<=127;

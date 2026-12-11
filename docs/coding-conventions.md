@@ -115,3 +115,5 @@ Use multiline `/** ... */` documentation blocks for functions. Each Doxygen comm
  * @return True if the class and ID match.
  */
 ```
+
+The `doxygen_io_style` CTest checks migrated UBX/NMEA/audit sources and tests for multiple Doxygen commands on one line and literal `\\n` after documentation blocks. Other modules can be migrated separately.
