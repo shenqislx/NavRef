@@ -8,10 +8,22 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace navref::fusion {
 
-using DopplerPathEvaluator = std::function<std::optional<gnss::PathCorrections>(const gnss::EpochProductLink&)>;
+struct DopplerPathTerms {
+    gnss::PathCorrections corrections;
+    gnss::DopplerCorrectionContext noise_context;
+    /** @brief Bind path and residual budgets. @param path Corrections. @param context Residual budgets. */
+    DopplerPathTerms(gnss::PathCorrections path,gnss::DopplerCorrectionContext context = {})
+        :corrections(std::move(path)),noise_context(std::move(context)) {}
+};
+using DopplerPathEvaluator = std::function<std::optional<DopplerPathTerms>(const gnss::EpochProductLink&)>;
+struct DopplerPolicy {
+    estimation::WlsPolicy wls;
+    gnss::DopplerNoisePolicy noise;
+};
 /** Caller-supplied total independent range-rate standard deviation, in m/s.
  * Raw receiver tracking sigma alone is not a calibrated total error budget. */
 using DopplerNoiseEvaluator = std::function<std::optional<double>(const gnss::EpochProductLink&)>;
@@ -19,7 +31,7 @@ using DopplerNoiseEvaluator = std::function<std::optional<double>(const gnss::Ep
 enum class DopplerStatus { Success, InvalidInput, ProductSelectionFailed, InsufficientDoppler,
     RankDeficient, IllConditioned, NumericalFailure, InvalidCovariance };
 enum class DopplerExclusionReason { MissingPath, InvalidWeight, PredictionFailure, DuplicateSatellite,
-    BelowElevationMask };
+    BelowElevationMask, AboveSigmaLimit };
 
 /** Noise reports retain failed candidates; accepted terms are in solution row order. */
 struct DopplerNoiseDiagnostic {
@@ -27,10 +39,6 @@ struct DopplerNoiseDiagnostic {
     SignalId signal;
     gnss::DopplerNoiseResult report;
 };
-
-/** The callback supplies residual budgets consistent with the actual path-rate terms. */
-using DopplerStochasticEvaluator = std::function<gnss::DopplerNoiseResult(
-    const gnss::EpochProductLink&,const gnss::PathCorrections&)>;
 
 struct DopplerExclusion {
     SatelliteId satellite;
@@ -60,9 +68,7 @@ struct DopplerSolution {
     std::vector<DopplerRow> rows;
     double weighted_residual_sum_squares;
     Eigen::Index degrees_of_freedom;
-    /** Actual observation covariance in (m/s)^2, ordered as rows. */
-    Eigen::MatrixXd measurement_covariance_m2ps2;
-    double correlation_condition_number{1.0};
+
 };
 
 struct DopplerResult {
@@ -82,67 +88,40 @@ struct DopplerResult {
  * Using it as the WLS callback is an explicitly simplified noise model. */
 [[nodiscard]] std::optional<double> raw_doppler_sigma(const gnss::EpochProductLink& link);
 
-/** @brief Solve velocity and common receiver clock drift at the fixed antenna
- * position in an immutable Doppler-enabled plan. First usable signal per satellite
- * wins in plan order. Legacy absolute independent weights are frozen with path rates; position
- * uncertainty and cross-observation correlations are not propagated.
- * @param plan Product plan containing eligible Doppler observations.
- * @param path Explicit deterministic path rate corrections.
- * @param noise Absolute range-rate sigma callback.
- * @param policy Generic WLS numerical policy.
- * @return Conditional four-state solution and diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_plan(const gnss::EpochProductContext& plan,
-    const DopplerPathEvaluator& path, const DopplerNoiseEvaluator& noise,
-    const estimation::WlsPolicy& policy = {});
+/** @brief Bind a non-initial GF ionosphere estimate to the Doppler path.
+ * @param path Path and residual budget. @param estimate Existing GF state.
+ * @param link Selected link. @param receiver_id Expected receiver. @return True on success.
+ * @note Caller decides whether prediction-only estimates are acceptable. */
+[[nodiscard]] bool apply_ionosphere_rate(DopplerPathTerms& path,const gnss::IonosphereEstimate& estimate,
+    const gnss::EpochProductLink& link,const std::string& receiver_id);
 
-/** @brief Select Doppler products once and solve at the given antenna position.
- * @param selector Dedicated processing stream; do not call after SPP has already
- * consumed this epoch on the same selector.
- * @param reception Physical GPST reception epoch.
- * @param available_at Broadcast information cutoff.
- * @param antenna Fixed frame-specific position and finite velocity linearization seed.
- * @param requests Observations and independent health; only requested Doppler is used.
- * @param path Explicit path-rate callback.
- * @param noise Absolute range-rate sigma callback.
- * @param policy Generic WLS policy.
- * @return Selection, exclusions, solution and WLS diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_epoch(gnss::EpochProductSelector& selector,
-    GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& antenna,
-    const std::vector<gnss::EpochLinkRequest>& requests, const DopplerPathEvaluator& path,
-    const DopplerNoiseEvaluator& noise, const estimation::WlsPolicy& policy = {});
+/** @brief Solve fixed-position velocity with built-in independent noise.
+ * @param context Selected epoch products. @param path Path terms. @param policy Solver/noise policy.
+ * @return Conditional four-state result. */
+[[nodiscard]] DopplerResult solve_doppler_velocity(const gnss::EpochProductContext& context,
+    const DopplerPathEvaluator& path,const DopplerPolicy& policy = {});
 
+/** @brief Solve fixed-position velocity with external absolute independent sigma.
+ * @param context Selected epoch products. @param path Path terms. @param noise Total sigma.
+ * @param policy Solver and sigma bounds. @return Conditional four-state result. */
+[[nodiscard]] DopplerResult solve_doppler_velocity(const gnss::EpochProductContext& context,
+    const DopplerPathEvaluator& path,const DopplerNoiseEvaluator& noise,const DopplerPolicy& policy = {});
 
-/** @brief Solve with explicit component budgets and full covariance on an immutable plan.
- * @param plan Doppler plan. @param path Frozen path rates. @param noise Budget callback.
- * @param policy WLS and covariance policy. @return Conditional solution and diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_plan_correlated(const gnss::EpochProductContext& plan,
-    const DopplerPathEvaluator& path,const DopplerStochasticEvaluator& noise,
-    const estimation::WlsPolicy& policy = {});
-
-/** @brief Select one epoch and solve correlated Doppler WLS.
- * @param selector Dedicated stream. @param reception GPST. @param available_at Cutoff.
- * @param antenna Fixed antenna kinematics. @param requests Raw links. @param path Path rates.
- * @param noise Budget callback. @param policy Numerical policy. @return Solution and diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_epoch_correlated(gnss::EpochProductSelector& selector,
+/** @brief Select an epoch and solve using built-in independent noise.
+ * @param selector Stream. @param reception GPST. @param available_at Cutoff. @param antenna Fixed state.
+ * @param requests Raw links. @param path Path terms. @param policy Solver/noise policy. @return Result. */
+[[nodiscard]] DopplerResult solve_doppler_velocity_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception,GnssTime available_at,const gnss::EpochAntennaKinematics& antenna,
     const std::vector<gnss::EpochLinkRequest>& requests,const DopplerPathEvaluator& path,
-    const DopplerStochasticEvaluator& noise,const estimation::WlsPolicy& policy = {});
+    const DopplerPolicy& policy = {});
 
-/** @brief Use the built-in empirical model with default residual context.
- * @param plan Doppler plan in an ellipsoid-compatible ECEF frame. @param path Path rates.
- * @param noise Noise policy. @param policy WLS policy. @return Solution and diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_plan_modeled(const gnss::EpochProductContext& plan,
-    const DopplerPathEvaluator& path,const gnss::DopplerNoisePolicy& noise = {},
-    const estimation::WlsPolicy& policy = {});
-
-/** @brief Validate built-in noise policy before consuming an epoch and solve.
- * @param selector Dedicated stream. @param reception GPST. @param available_at Cutoff.
- * @param antenna Ellipsoid-compatible ECEF antenna. @param requests Raw links.
- * @param path Path rates. @param noise Noise policy. @param policy WLS policy.
- * @return Conditional solution and diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_epoch_modeled(gnss::EpochProductSelector& selector,
+/** @brief Select an epoch and solve with external independent sigma.
+ * @param selector Stream. @param reception GPST. @param available_at Cutoff. @param antenna Fixed state.
+ * @param requests Raw links. @param path Path terms. @param noise Total sigma.
+ * @param policy Solver/noise policy. @return Result. */
+[[nodiscard]] DopplerResult solve_doppler_velocity_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception,GnssTime available_at,const gnss::EpochAntennaKinematics& antenna,
     const std::vector<gnss::EpochLinkRequest>& requests,const DopplerPathEvaluator& path,
-    const gnss::DopplerNoisePolicy& noise = {},const estimation::WlsPolicy& policy = {});
+    const DopplerNoiseEvaluator& noise,const DopplerPolicy& policy = {});
 
 }

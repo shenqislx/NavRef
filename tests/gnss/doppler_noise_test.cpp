@@ -72,7 +72,7 @@ TEST(DopplerNoise, ElevationAndResidualOverrides) {
     DopplerCorrectionContext c;
     c.slant_tropo_rate_sigma_mps=0.02;c.slant_iono_l1_rate_sigma_mps=0.04;
     c.orbit_rate_sigma_mps=0.03;c.clock_rate_sigma_mps=0.0;
-    c.other_independent_rate_sigma_mps=0.07;c.receiver_signal_rate_loading_mps=0.06;
+    c.other_independent_rate_sigma_mps=0.07;
     const auto r=evaluate_doppler_noise(sample(SignalId::GpsL5I),e,ProductMode::Precise,c,p);
     ASSERT_TRUE(r.terms);
     EXPECT_EQ(r.terms->tracking_sigma_mps,0.4);
@@ -82,30 +82,29 @@ TEST(DopplerNoise, ElevationAndResidualOverrides) {
     EXPECT_EQ(r.terms->orbit_rate_sigma_mps,0.03);
     EXPECT_EQ(r.terms->clock_rate_sigma_mps,0.0);
     EXPECT_EQ(r.terms->other_independent_rate_sigma_mps,0.07);
-    EXPECT_EQ(r.terms->receiver_signal_rate_loading_mps,0.06);
 }
 
-/** @brief Verify independent plus shared exact-signal covariance and validation. */
-TEST(DopplerNoise, CovarianceAndInvalidInputs) {
-    DopplerNoiseTerms a{{Constellation::Gps,1},SignalId::GpsL1Ca,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9};
-    auto b=a;b.satellite.number=2;b.receiver_signal_rate_loading_mps=0.4;
-    auto c=b;c.satellite.number=3;c.signal=SignalId::GpsL5I;
-    const auto R=assemble_doppler_covariance({a,c,b});
-    ASSERT_TRUE(R);
-    EXPECT_NEAR((*R)(0,0),2.85,1e-12);
-    EXPECT_NEAR((*R)(0,2),0.36,1e-12);
-    EXPECT_EQ((*R)(0,1),0.0);EXPECT_EQ((*R)(1,2),0.0);
-    EXPECT_TRUE(R->isApprox(R->transpose(),1e-12));
-    EXPECT_FALSE(assemble_doppler_covariance({a,a}));
-    c.satellite=a.satellite;EXPECT_FALSE(assemble_doppler_covariance({a,c}));
-    DopplerNoiseTerms empty{{Constellation::Gps,4},SignalId::GpsL1Ca};
-    empty.receiver_signal_rate_loading_mps=1.0;
-    EXPECT_FALSE(assemble_doppler_covariance({empty}));
+/** @brief Verify total sigma limits and invalid budgets. */
+TEST(DopplerNoise, SigmaBounds) {
+    DopplerNoisePolicy p;
+    DopplerNoiseTerms a{{Constellation::Gps,1},SignalId::GpsL1Ca,0.03,0.04};
+    auto r=bound_doppler_noise(a,p);
+    ASSERT_TRUE(r.sigma_mps);EXPECT_NEAR(*r.sigma_mps,0.05,1e-12);
+    a.tracking_sigma_mps=0.001;a.multipath_sigma_mps=0;
+    r=bound_doppler_noise(a,p);
+    EXPECT_EQ(r.raw_sigma_mps,0.001);EXPECT_EQ(r.sigma_mps,0.02);
+    a.tracking_sigma_mps=1;
+    EXPECT_EQ(bound_doppler_noise(a,p).sigma_mps,1.0);
+    a.tracking_sigma_mps=1.01;
+    EXPECT_EQ(bound_doppler_noise(a,p).status,DopplerNoiseStatus::AboveSigmaLimit);
+    a.tracking_sigma_mps=1e155;
+    EXPECT_EQ(bound_doppler_noise(a,p).status,DopplerNoiseStatus::AboveSigmaLimit);
     a.tracking_sigma_mps=std::numeric_limits<double>::infinity();
-    EXPECT_FALSE(assemble_doppler_covariance({a}));
-    DopplerNoisePolicy p;p.signal_tracking[SignalId::GpsL5Q].floor_mps=-1;
+    EXPECT_FALSE(bound_doppler_noise(a,p).sigma_mps);
+    a.tracking_sigma_mps=0;
+    EXPECT_FALSE(bound_doppler_noise(a,p).sigma_mps);
+    p.signal_tracking[SignalId::GpsL5Q].floor_mps=-1;
     EXPECT_FALSE(valid_doppler_noise_policy(p));
-    EXPECT_EQ(evaluate_doppler_noise(sample(),1.0,ProductMode::Precise,{},p).status,DopplerNoiseStatus::InvalidInput);
     DopplerCorrectionContext invalid;invalid.slant_iono_l1_rate_sigma_mps=-1;
     EXPECT_EQ(evaluate_doppler_noise(sample(),1.0,ProductMode::Precise,invalid).status,DopplerNoiseStatus::InvalidInput);
 }

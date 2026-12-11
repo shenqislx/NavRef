@@ -5,7 +5,7 @@
 namespace navref::gnss {
 
 enum class DopplerNoiseStatus { Success, InvalidInput, BelowElevationMask, MissingTrackingNoise,
-    NumericalFailure };
+    NumericalFailure, AboveSigmaLimit };
 
 /** Initial illustrative coefficients in m/s; not calibrated F9K performance. */
 struct DopplerTrackingPolicy {
@@ -25,6 +25,8 @@ struct DopplerProductBudget {
 
 struct DopplerNoisePolicy {
     DopplerTrackingPolicy tracking;
+    double min_sigma_mps{0.02};
+    double max_sigma_mps{1.0};
     std::map<SignalId,DopplerTrackingPolicy> signal_tracking;
     double min_elevation_rad{0.08726646259971647};
     double multipath_zenith_sigma_mps{0.03};
@@ -42,20 +44,16 @@ struct DopplerNoisePolicy {
 
 /** Overrides replace the corresponding residual budgets, never add a second copy.
  * Slant atmospheric sigmas already include mapping; ionosphere is L1-referenced.
- * The caller attests residual errors are zero mean and independent of current raw
- * Doppler unless an explicit shared term is supplied. No endogenous rate propagation.
- * A shared loading is a receiver/exact-signal residual rate error, not a nominal
- * correction or a common receiver clock drift. All rows must refer to one receiver. */
+ * The caller attests residual errors are approximately independent of current raw Doppler. */
 struct DopplerCorrectionContext {
     std::optional<double> slant_tropo_rate_sigma_mps;
     std::optional<double> slant_iono_l1_rate_sigma_mps;
     std::optional<double> orbit_rate_sigma_mps;
     std::optional<double> clock_rate_sigma_mps;
     std::optional<double> other_independent_rate_sigma_mps;
-    double receiver_signal_rate_loading_mps{0.0};
 };
 
-/** Independent terms in m/s; the final loading is shared across exact-signal rows. */
+/** Independent residual standard deviations in m/s. */
 struct DopplerNoiseTerms {
     SatelliteId satellite;
     SignalId signal;
@@ -67,7 +65,6 @@ struct DopplerNoiseTerms {
     double iono_rate_sigma_mps{0.0};
     double other_independent_rate_sigma_mps{0.0};
     double external_independent_sigma_mps{0.0};
-    double receiver_signal_rate_loading_mps{0.0};
 };
 
 struct DopplerNoiseResult {
@@ -79,6 +76,8 @@ struct DopplerNoiseResult {
     std::optional<double> receiver_candidate_sigma_mps;
     std::optional<double> cn0_candidate_sigma_mps;
     std::optional<TrackingNoiseDominantSource> dominant_source;
+    std::optional<double> raw_sigma_mps;
+    std::optional<double> sigma_mps;
 };
 
 /** @brief Validate the entire configured noise policy. @param policy Policy.
@@ -87,7 +86,7 @@ struct DopplerNoiseResult {
 
 /** @brief Construct the GPS Doppler residual noise budget at a known elevation.
  * @param observation Raw signal and tracking quality. @param elevation_rad Elevation.
- * @param mode Locked product mode. @param context Residual overrides and shared loading.
+ * @param mode Locked product mode. @param context Residual overrides.
  * @param policy Empirical noise parameters. @return Components and diagnostics. */
 [[nodiscard]] DopplerNoiseResult evaluate_doppler_noise(const GnssObservation& observation,
     double elevation_rad, ProductMode mode, const DopplerCorrectionContext& context = {},
@@ -99,11 +98,10 @@ struct DopplerNoiseResult {
 [[nodiscard]] DopplerNoiseResult evaluate_link_doppler_noise(const EpochProductLink& link,
     const DopplerCorrectionContext& context = {}, const DopplerNoisePolicy& policy = {});
 
-/** @brief Assemble one row per satellite in supplied order, R = D + B B^T.
- * @param rows Accepted budgets for one receiver and epoch.
- * @return Finite covariance with positive independent variance, or absence.
- * @note No inferred cross-satellite/temporal correlation, jitter or native product RMS conversion. */
-[[nodiscard]] std::optional<Eigen::MatrixXd> assemble_doppler_covariance(
-    const std::vector<DopplerNoiseTerms>& rows);
+/** @brief Combine independent components and apply total sigma bounds.
+ * @param terms Independent residual sigmas. @param policy Noise policy.
+ * @return Raw/effective sigma or explicit rejection. */
+[[nodiscard]] DopplerNoiseResult bound_doppler_noise(const DopplerNoiseTerms& terms,
+    const DopplerNoisePolicy& policy = {});
 
 }

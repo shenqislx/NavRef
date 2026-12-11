@@ -2,7 +2,7 @@
 #include "navref/gnss/gim.hpp"
 
 #include <cmath>
-#include <set>
+#include <algorithm>
 #include <stdexcept>
 
 namespace navref::gnss {
@@ -55,18 +55,18 @@ double mapping(ElevationMapping m,double e,const DopplerNoisePolicy& p) {
     return 1.0/std::sqrt(1.0-x*x);
 }
 
-/** @brief Compute independent variance with finite-component checks.
- * @param a Error terms. @return Positive representable variance, or absence. */
-std::optional<double> independent_variance(const DopplerNoiseTerms& a) {
+/** @brief Compute independent sigma with finite-component checks.
+ * @param a Error terms. @return Positive representable sigma, or absence. */
+std::optional<double> independent_sigma(const DopplerNoiseTerms& a) {
     const double sigmas[]={a.tracking_sigma_mps,a.multipath_sigma_mps,a.orbit_rate_sigma_mps,
         a.clock_rate_sigma_mps,a.tropo_rate_sigma_mps,a.iono_rate_sigma_mps,
         a.other_independent_rate_sigma_mps,a.external_independent_sigma_mps};
     double v=0.0;
     for(double s:sigmas) {
         if(!nonnegative(s)) return std::nullopt;
-        v+=s*s;
+        v=std::hypot(v,s);
     }
-    if(!positive(v) || !nonnegative(a.receiver_signal_rate_loading_mps)) return std::nullopt;
+    if(!positive(v)) return std::nullopt;
     return v;
 }
 }
@@ -74,7 +74,8 @@ std::optional<double> independent_variance(const DopplerNoiseTerms& a) {
 /** @brief Validate all configured parameters, including unused overrides.
  * @param p Noise policy. @return Validity. */
 bool valid_doppler_noise_policy(const DopplerNoisePolicy& p) noexcept {
-    if(!valid_tracking(p.tracking) || !positive(p.min_elevation_rad) || p.min_elevation_rad>kHalfPi ||
+    if(!positive(p.min_sigma_mps) || !positive(p.max_sigma_mps) ||
+        p.min_sigma_mps>p.max_sigma_mps || !valid_tracking(p.tracking) || !positive(p.min_elevation_rad) || p.min_elevation_rad>kHalfPi ||
         !nonnegative(p.multipath_zenith_sigma_mps) || !valid_budget(p.broadcast) || !valid_budget(p.precise) ||
         !nonnegative(p.zenith_tropo_rate_sigma_mps) || !nonnegative(p.zenith_iono_l1_rate_sigma_mps) ||
         !nonnegative(p.other_independent_rate_sigma_mps) || !valid_mapping(p.multipath_mapping) ||
@@ -95,7 +96,7 @@ DopplerNoiseResult evaluate_doppler_noise(const GnssObservation& o,double e,Prod
        (mode!=ProductMode::Broadcast && mode!=ProductMode::Precise) ||
        !valid_override(c.slant_tropo_rate_sigma_mps) || !valid_override(c.slant_iono_l1_rate_sigma_mps) ||
        !valid_override(c.orbit_rate_sigma_mps) || !valid_override(c.clock_rate_sigma_mps) ||
-       !valid_override(c.other_independent_rate_sigma_mps) || !nonnegative(c.receiver_signal_rate_loading_mps))
+       !valid_override(c.other_independent_rate_sigma_mps))
         return out;
     out.elevation_rad=e;
     if(e<p.min_elevation_rad) {out.status=DopplerNoiseStatus::BelowElevationMask;return out;}
@@ -141,12 +142,10 @@ DopplerNoiseResult evaluate_doppler_noise(const GnssObservation& o,double e,Prod
     a.iono_rate_sigma_mps=gamma*(c.slant_iono_l1_rate_sigma_mps?*c.slant_iono_l1_rate_sigma_mps:
         p.zenith_iono_l1_rate_sigma_mps*mapping(p.iono_mapping,e,p));
     a.other_independent_rate_sigma_mps=c.other_independent_rate_sigma_mps.value_or(p.other_independent_rate_sigma_mps);
-    a.receiver_signal_rate_loading_mps=c.receiver_signal_rate_loading_mps;
-    const auto v=independent_variance(a);
-    if(!v || !positive(*v+a.receiver_signal_rate_loading_mps*a.receiver_signal_rate_loading_mps)) {
-        out.status=DopplerNoiseStatus::NumericalFailure;return out;
-    }
-    out.status=DopplerNoiseStatus::Success;out.terms=a;return out;
+    const auto bounded=bound_doppler_noise(a,p);
+    out.status=bounded.status;out.terms=bounded.terms;
+    out.raw_sigma_mps=bounded.raw_sigma_mps;out.sigma_mps=bounded.sigma_mps;
+    return out;
 }
 
 /** @brief Evaluate at the selected link's current antenna geometry.
@@ -168,26 +167,17 @@ DopplerNoiseResult evaluate_link_doppler_noise(const EpochProductLink& link,cons
       catch(const std::runtime_error&) {return {};}
 }
 
-/** @brief Assemble finite diagonal plus exact-signal shared covariance.
- * @param rows Ordered budgets, one per satellite. @return Covariance or absence. */
-std::optional<Eigen::MatrixXd> assemble_doppler_covariance(const std::vector<DopplerNoiseTerms>& rows) {
-    if(rows.empty()) return std::nullopt;
-    const auto n=static_cast<Eigen::Index>(rows.size());
-    Eigen::MatrixXd R=Eigen::MatrixXd::Zero(n,n);
-    std::set<SatelliteId> seen;
-    for(Eigen::Index i=0;i<n;++i) {
-        const auto& a=rows[static_cast<std::size_t>(i)];
-        const auto v=independent_variance(a);
-        if(!supported(a.satellite,a.signal) || !seen.insert(a.satellite).second || !v) return std::nullopt;
-        R(i,i)=*v;
-        for(Eigen::Index j=0;j<=i;++j) {
-            const auto& b=rows[static_cast<std::size_t>(j)];
-            if(a.signal==b.signal) R(i,j)+=a.receiver_signal_rate_loading_mps*b.receiver_signal_rate_loading_mps;
-            R(j,i)=R(i,j);
-        }
-    }
-    if(!R.allFinite()) return std::nullopt;
-    return R;
+/** @brief Combine independent terms and screen absolute sigma.
+ * @param a Error terms. @param p Noise policy. @return Sigma and diagnostics. */
+DopplerNoiseResult bound_doppler_noise(const DopplerNoiseTerms& a,const DopplerNoisePolicy& p) {
+    DopplerNoiseResult out;
+    if(!valid_doppler_noise_policy(p) || !supported(a.satellite,a.signal)) return out;
+    const auto s=independent_sigma(a);
+    if(!s) {out.status=DopplerNoiseStatus::NumericalFailure;return out;}
+    out.terms=a;out.raw_sigma_mps=*s;
+    if(*s>p.max_sigma_mps) {out.status=DopplerNoiseStatus::AboveSigmaLimit;return out;}
+    out.sigma_mps=std::max(*s,p.min_sigma_mps);
+    out.status=DopplerNoiseStatus::Success;return out;
 }
 
 }
