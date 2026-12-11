@@ -170,3 +170,5 @@ NavRef is licensed under the [BSD 3-Clause License](LICENSE).
 Third-party libraries and incorporated source code remain subject to their respective licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
 
 RMC/GGA NMEA records are supported by the mixed audit reader and separate NMEA semantic decoder. NAV-CLOCK is required in place of TIMEGPS for audit coverage. Schema 3 adds receiver_clock.csv, nmea_fix.csv and receiver_configuration.csv.
+
+For Issue #22 long logs, use `navref clock-assess --input recording.ubx --output-dir clock-full`. This bounded-state diagnostic does not require NAV-CLOCK, exports native counter segments, file-order window rates and frozen-training/held-out uptime fits, and never asserts absolute sensor synchronization. See [capture and clock assessment](docs/sensor-timing-assessment.md).

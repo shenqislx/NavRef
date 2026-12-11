@@ -4,6 +4,8 @@ foreach(path
     include/navref/io/nmea_protocol.hpp src/io/nmea_protocol.cpp
     include/navref/io/ubx_reader.hpp src/io/ubx_reader.cpp
     include/navref/experiment/sensor_audit.hpp src/experiment/sensor_audit.cpp
+    include/navref/experiment/clock_assessment.hpp src/experiment/clock_assessment.cpp
+    tests/experiment/clock_assessment_test.cpp
     tests/experiment/sensor_audit_test.cpp tests/io/ubx_reader_test.cpp
     tests/io/ubx_rawx_test.cpp tests/io/ubx_nav_pvt_test.cpp tests/io/ubx_esf_test.cpp)
     file(READ "${ROOT}/${path}" contents)

@@ -334,7 +334,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     std::optional<std::uint32_t> startup;
     while(const auto record=reader.next_record()) {
         const auto offset=std::visit([](const auto& x){return x.byte_offset;},*record);
-        if(offset!=end)a.cut(offset,"wire_gap");
+        if(offset!=end){a.cut(offset,"wire_gap");startup.reset();}
         if(const auto* n=std::get_if<NmeaSentence>(&*record)){end=offset+n->text.size();continue;}
         const auto& f=std::get<UbxFrame>(*record);end=offset+f.payload.size()+8;
         try {
@@ -372,7 +372,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                 }
             }
         } catch(const std::invalid_argument& e) {
-            ++a.result.decode_failures;a.event(offset,"decode_failure",e.what());a.cut(offset,"decode_failure");
+            ++a.result.decode_failures;a.event(offset,"decode_failure",e.what());a.cut(offset,"decode_failure");startup.reset();
         }
     }
     a.result.reader=reader.stats();
