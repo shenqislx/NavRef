@@ -1,6 +1,9 @@
 #include "navref/core/version.hpp"
 #include "navref/experiment/config.hpp"
 #include "navref/experiment/manifest.hpp"
+#include "navref/experiment/sensor_audit.hpp"
+#include <fstream>
+#include <stdexcept>
 
 #include <CLI/CLI.hpp>
 #include <fmt/format.h>
@@ -37,6 +40,12 @@ int main(int argc, char** argv) {
     auto* output_option = prepare->add_option("--output-dir", output_override);
     auto* log_option = prepare->add_option("--log-level", log_override);
 
+    std::string audit_input,audit_dir,audit_receiver="f9k";
+    auto* audit=app.add_subcommand("sensor-audit","Export native GNSS/IMU timing diagnostics");
+    audit->add_option("--input",audit_input)->required();
+    audit->add_option("--output-dir",audit_dir)->required();
+    audit->add_option("--receiver-id",audit_receiver);
+
     CLI11_PARSE(app, argc, argv);
     try {
         if (*validate) {
@@ -59,6 +68,25 @@ int main(int argc, char** argv) {
             const auto config = load_config(prepare_path, overrides);
             prepare_experiment(config);
             fmt::print("Prepared {} (no navigation solver executed)\n", config.output_directory.string());
+        } else if (*audit) {
+            std::ifstream input(audit_input,std::ios::binary);
+            if(!input) throw std::runtime_error("Cannot open UBX input");
+            const std::filesystem::path dir(audit_dir);
+            if(std::filesystem::exists(dir) && !std::filesystem::is_empty(dir))
+                throw std::runtime_error("Audit output directory must be new or empty");
+            std::filesystem::create_directories(dir);
+            std::ofstream sensors(dir/"sensor_samples.csv"),gnss(dir/"gnss_time.csv"),
+                frames(dir/"sensor_frames.csv"),summary(dir/"timing_summary.csv"),diagnostics(dir/"diagnostics.csv");
+            if(!sensors || !gnss || !frames || !summary || !diagnostics)
+                throw std::runtime_error("Cannot create audit outputs");
+            const auto result=audit_sensor_timing(input,audit_receiver,audit_input,sensors,gnss,frames,summary,diagnostics);
+            sensors.close();gnss.close();frames.close();summary.close();diagnostics.close();
+            if(!sensors || !gnss || !frames || !summary || !diagnostics)
+                throw std::runtime_error("Cannot flush audit outputs");
+            fmt::print("RAWX={} ESF-RAW={} ESF-MEAS={} TIMEGPS={} decode failures={} checksum failures={} truncated candidates={}\n",
+                result.rawx_frames,result.raw_frames,result.meas_frames,result.timegps_frames,
+                result.decode_failures,result.reader.checksum_failures,result.reader.truncated_candidates);
+            fmt::print("Native timing audit written to {}. Absolute sensor-to-GPST mapping unresolved.\n",dir.string());
         } else {
             fmt::print("{}", app.help());
         }
