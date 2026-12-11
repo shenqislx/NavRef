@@ -141,4 +141,7 @@ if(BUILD_TESTING)
     add_test(NAME cli_version COMMAND navref --version)
     add_test(NAME cli_prepare_help COMMAND navref prepare --help)
     add_test(NAME cli_sensor_audit_help COMMAND navref sensor-audit --help)
+    add_test(NAME cli_sensor_audit_empty COMMAND ${CMAKE_COMMAND}
+        -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/sensor-audit-cli-test
+        -P ${PROJECT_SOURCE_DIR}/tests/experiment/sensor_audit_cli.cmake)
 endif()
