@@ -1,4 +1,4 @@
-#include "navref/io/ubx_nav_pvt.hpp"
+#include "navref/io/ubx_protocol.hpp"
 
 #include <gtest/gtest.h>
 #include <cmath>

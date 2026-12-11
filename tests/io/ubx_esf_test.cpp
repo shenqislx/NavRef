@@ -1,7 +1,4 @@
-#include "navref/io/ubx_esf.hpp"
-#include "navref/io/ubx_nav_status.hpp"
-#include "navref/io/ubx_nav_pvt.hpp"
-#include "navref/io/ubx_rawx.hpp"
+#include "navref/io/ubx_protocol.hpp"
 #include <sstream>
 #include <limits>
 #include <gtest/gtest.h>

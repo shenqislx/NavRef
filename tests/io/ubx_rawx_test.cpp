@@ -1,4 +1,4 @@
-#include "navref/io/ubx_rawx.hpp"
+#include "navref/io/ubx_protocol.hpp"
 
 #include <gtest/gtest.h>
 
