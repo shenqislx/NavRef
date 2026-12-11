@@ -161,3 +161,5 @@ Phase 1.7b adds bounded independent Doppler weighting with one common receiver c
 Phase 1.7c introduces solve_position_velocity_epoch: one selector advancement, projected code/Doppler contexts, SPP then Doppler at converged position. Return separate four-state covariances without position-to-velocity uncertainty propagation. Partial results remain available. See mathematical reference v0.36.
 
 Phase 1.8a adds shared NAV-PVT/NAV2-PVT decoding to navref_io, reusing UbxReader, UbxPayloadView and Atlas. Primary and secondary stream identity, native-time range and UTC calendar checks, correction-age codes and receiver fix/accuracy metadata are retained. Explicit WGS84 ECEF conversion is available for usable 3D baseline results; no estimator coupling, week inference or dataset alignment yet.
+
+Phase 1.8a ESF and auxiliary NAV decoders also reside in navref_io. ESF uses typed variant payloads and source provenance; native sensor data, mounting alignment, compensated vehicle dynamics and fusion diagnostics remain distinct. No inference of synchronized body-frame IMU input from raw messages.
