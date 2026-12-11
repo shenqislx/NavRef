@@ -131,6 +131,9 @@ struct CodeNoiseResult {
     std::optional<TrackingNoiseDominantSource> dominant_source;
 };
 
+/** @brief Validate built-in code policy before consuming an epoch. @param policy Policy. @return Validity. */
+[[nodiscard]] bool valid_code_noise_policy(const CodeNoisePolicy& policy) noexcept;
+
 [[nodiscard]] CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,
     double elevation_rad, ProductMode mode, const CodeCorrectionContext& context,
     const CodeNoisePolicy& policy = {});

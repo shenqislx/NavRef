@@ -1,5 +1,6 @@
 #include "navref/gnss/stochastic_model.hpp"
 #include "navref/gnss/gim.hpp"
+#include "noise_weighting.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,9 +14,7 @@ namespace {
 
 constexpr double kHalfPi=1.57079632679489661923;
 
-/** @brief Check a finite nonnegative standard deviation. @param x Value in metres.
- * @return True when representable. */
-bool nonnegative(double x) {return std::isfinite(x) && x>=0.0;}
+using noise_detail::nonnegative;
 
 /** @brief Validate a receiver tracking policy. @param p Policy. @return Validity. */
 bool valid_tracking(const CodeTrackingPolicy& p) {
@@ -42,20 +41,7 @@ bool supported(SatelliteId sat,SignalId signal) {
  * @param kind Mapping law. @param elevation Positive elevation in radians.
  * @param p Shell parameters. @return Finite positive mapping or absence. */
 std::optional<double> mapping(ElevationMapping kind,double elevation,const CodeNoisePolicy& p) {
-    switch(kind) {
-    case ElevationMapping::Constant: return 1.0;
-    case ElevationMapping::Cosecant: return 1.0/std::sin(elevation);
-    case ElevationMapping::ThinShell: {
-        if(!std::isfinite(p.iono_earth_radius_m) || p.iono_earth_radius_m<=0 ||
-           !std::isfinite(p.iono_shell_height_m) || p.iono_shell_height_m<=0) return std::nullopt;
-        const double ratio=1.0/(1.0+p.iono_shell_height_m/p.iono_earth_radius_m);
-        const double x=ratio*std::cos(elevation);
-        const double denom=1.0-x*x;
-        if(!(denom>0)) return std::nullopt;
-        return 1.0/std::sqrt(denom);
-    }
-    }
-    return std::nullopt;
+    return noise_detail::elevation_mapping(kind,elevation,p.iono_earth_radius_m,p.iono_shell_height_m);
 }
 
 /** @brief Validate an optional residual sigma override. @param x Override. @return Validity. */
@@ -119,6 +105,21 @@ bool valid_code_correction(const CodeCorrectionContext& c) noexcept {
         valid_override(c.satellite_bias_sigma_m);
 }
 
+/** @brief Validate built-in code model configuration. @param p Policy. @return Validity. */
+bool valid_code_noise_policy(const CodeNoisePolicy& p) noexcept {
+    if(!valid_tracking(p.tracking) || !noise_detail::positive(p.min_elevation_rad) ||
+        p.min_elevation_rad>kHalfPi || !nonnegative(p.multipath_zenith_sigma_m) ||
+        !valid_budget(p.broadcast) || !valid_budget(p.precise) ||
+        !nonnegative(p.zenith_tropo_sigma_m) || !nonnegative(p.zenith_iono_l1_sigma_m) ||
+        !noise_detail::valid_mapping(p.multipath_mapping) || !noise_detail::valid_mapping(p.tropo_mapping) ||
+        !noise_detail::valid_mapping(p.iono_mapping) || !noise_detail::positive(p.iono_earth_radius_m) ||
+        !noise_detail::positive(p.iono_shell_height_m)) return false;
+    for(const auto& item:p.signal_tracking) {
+        if(!supported({Constellation::Gps,1},item.first) || !valid_tracking(item.second)) return false;
+    }
+    return true;
+}
+
 /** @brief Evaluate a GPS code error budget from raw quality and elevation.
  * @param observation Raw code, reported sigma and CN0 in dB-Hz.
  * @param elevation_rad Elevation above local horizon in radians.
@@ -170,8 +171,7 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
         }
     }
     if(out.used_cn0) {
-        out.cn0_candidate_sigma_m=p.cn0_reference_sigma_m*
-            std::pow(10.0,(p.cn0_reference_dbhz-*observation.cn0_dbhz.value)/20.0);
+        out.cn0_candidate_sigma_m=noise_detail::cn0_sigma(p.cn0_reference_sigma_m,p.cn0_reference_dbhz,*observation.cn0_dbhz.value);
         if(*out.cn0_candidate_sigma_m>tracking) {
             tracking=*out.cn0_candidate_sigma_m;
             out.dominant_source=TrackingNoiseDominantSource::Cn0Based;

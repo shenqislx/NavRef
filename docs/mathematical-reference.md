@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.34. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.35. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -1008,3 +1008,11 @@ $$
 H_i=\left[-(1+\dot{\delta t}_s)u_i^T/d_i,\quad 1\right].
 $$
 With a finite seed velocity and zero drift, solve the affine increment by existing whitened thin-SVD WLS. Add the velocity increment to the seed; the clock drift equals the fourth increment. Absolute independent range-rate sigma may be caller-supplied or converted from raw Doppler Hz (receiver tracking component only, not a calibrated total error budget) via $\sigma_{\dot\rho}=\lambda\sigma_D$. Postfit residual is $r-H\Delta x$ and covariance is the conditional WLS covariance, not scaled by residual variance. Position uncertainty, cross-satellite Doppler correlation, time-variable receiver inter-signal phase biases, and velocity-dependent path-rate derivatives are not modeled; calibrated external rate terms may be supplied. Default one accepted Doppler signal per satellite in caller preference order; failed rows do not block subsequent candidates. No SPP/velocity cross-covariance, joint epoch orchestration, or empirical calibration is claimed.
+
+### Phase 1.7b — independent Doppler stochastic model
+
+All sigmas are in m/s. Receiver-reported Hz sigma becomes $\lambda\sigma_D$; CN0 uses a rate-domain reference $\sigma_C=\sigma_{\rm ref}10^{(C_{\rm ref}-C)/20}$. Hybrid uses the maximum of available estimates and floor. Signal-specific tracking policies, elevation mask, projected orbit-rate and range-equivalent satellite clock-rate budgets, empirical multipath/troposphere/ionosphere rate mapping and other independent residual budgets are configurable. Defaults are illustrative, not calibrated F9K statistics. Slant overrides replace the corresponding budgets. Ionosphere sigma uses L1 reference and frequency factor $\gamma_i$; empirical elevation mapping is not the time derivative of delay mapping.
+
+Doppler consumes the ionosphere module's GF-filter rate $\widehat{\dot I}_1$ and marginal variance (covariance(1,1)), not a rate derived from current Doppler. Initial rate zero is not a measured estimate. The existing anchored GF KF also accepts code updates; a standalone CP-only rate estimator without a delay anchor is future work. CP and Doppler tracking errors are treated approximately independent. Explicit external rate and residual budget may also be supplied. There is one common receiver clock drift state for L1/L5; no receiver shared-rate covariance or inter-signal drift state.
+
+Independent total sigma is the Euclidean norm of component sigmas. Positive finite sigma below the configured minimum is floored; above the maximum it is rejected rather than artificially upweighted. Defaults 0.02 and 1 m/s also apply to external absolute sigma. The four-state solve directly divides rows by effective sigmas and uses thin SVD, without forming measurement R. State covariance remains conditional on fixed receiver position and the independent residual model; no residual scaling, position uncertainty propagation or P/V covariance yet. Generic correlated WLS and SPP GF covariance remain available.
