@@ -235,6 +235,7 @@ struct Audit {
             event(out.diagnostics,offset,"SENSOR_SEGMENT",t.clock_domain+":"+why);
             const auto prefix=t.clock_domain+":type:";
             for(auto& [name,ss]:series) if(name.compare(0,prefix.size(),prefix)==0)ss.cut(why);
+            if(why=="backward_tag" || why=="possible_counter_wrap") ++series[t.clock_domain+":type:"+std::to_string(s.data_type)].backwards;
         }
         const auto name=t.clock_domain+":type:"+std::to_string(s.data_type);
         const auto id=series[name].add(t.native_tick,offset);
@@ -253,4 +254,225 @@ struct Audit {
 const char* sensor_audit_status_name(SensorAuditStatus status) noexcept {
     switch(status){case SensorAuditStatus::Success:return "Success";
     case SensorAuditStatus::PartialData:return "PartialData";default:return "NoUsableData";}
+}
+
+namespace {
+using Entry=std::pair<const EpochKey*,const Epoch*>;
+using Index=std::map<Signature,std::vector<Entry>>;
+
+/** @brief Export exact-tag groups and conservative candidate RAW/MEAS correspondences.
+ * @param a Audit state. @note Unique full-log signatures are required within each source;
+ * a consistent order is required per provider and candidate segment pair. No scale or offset fit. */
+void export_epochs(Audit& a) {
+    Index raw;
+    std::map<std::string,Index> meas;
+    for(const auto& [k,e]:a.epochs) {
+        auto& o=a.out.epochs;
+        quote(o,k.domain);o<<','<<k.segment<<','<<k.tick<<','<<e.first_offset<<','<<e.last_offset;
+        for(auto n:e.counts)o<<','<<n;
+        o<<','<<e.complete()<<'\n';
+        if(!e.complete())continue;
+        if(k.domain.find(":esf_raw_sensor")!=std::string::npos) {
+            raw[e.signature].push_back({&k,&e});++a.result.raw_complete;
+        } else {
+            meas[k.domain][e.signature].push_back({&k,&e});++a.result.meas_complete;
+        }
+    }
+    for(const auto& [domain,index]:meas) {
+        // Candidate list is ordered by MEAS file offset, then checked against RAW order.
+        struct Pair {Entry r,m;};
+        std::vector<Pair> pairs;
+        auto emit=[&](const Entry& m,const Entry* r,const char* status) {
+            auto& o=a.out.association;quote(o,domain);
+            o<<','<<m.first->segment<<','<<m.first->tick<<','<<m.second->first_offset<<',';
+            if(r)o<<r->first->segment<<','<<r->first->tick<<','<<r->second->first_offset;
+            else o<<",,";
+            o<<','<<status<<'\n';
+        };
+        for(const auto& [sig,ms]:index) {
+            const auto it=raw.find(sig);
+            for(const auto& m:ms) {
+                if(ms.size()!=1)emit(m,nullptr,"ambiguous_meas_signature");
+                else if(it==raw.end())emit(m,nullptr,"no_raw_signature");
+                else if(it->second.size()!=1)emit(m,nullptr,"ambiguous_raw_signature");
+                else pairs.push_back({it->second.front(),m});
+            }
+        }
+        std::sort(pairs.begin(),pairs.end(),[](const Pair& x,const Pair& y){
+            return std::tie(x.m.second->first_offset,x.m.first->tick)<
+                std::tie(y.m.second->first_offset,y.m.first->tick);
+        });
+        bool ordered=true;
+        for(std::size_t i=1;i<pairs.size();++i) {
+            const auto& x=pairs[i-1];const auto& y=pairs[i];
+            if(std::tie(x.r.second->first_offset,x.r.first->tick)>=
+               std::tie(y.r.second->first_offset,y.r.first->tick))ordered=false;
+        }
+        for(const auto& p:pairs) {
+            emit(p.m,&p.r,ordered?"unique_ordered_candidate":"order_conflict");
+            if(ordered)++a.result.association_candidates;
+        }
+    }
+}
+
+/** @brief Export segment, aggregate, histogram and file-window statistics. @param a Audit state. */
+void export_statistics(Audit& a) {
+    for(const auto& [name,s]:a.series) {
+        std::vector<double> all;
+        std::uint64_t n=0,dup=0;
+        for(const auto& x:s.segments) {
+            auto& o=a.out.segments;quote(o,name);o<<','<<s.unit<<','<<x.id<<',';
+            quote(o,x.reason);o<<','<<x.first_offset<<','<<x.last_offset<<','<<x.first<<','<<x.last<<','
+                <<delta(x.last,x.first)<<','<<x.samples<<','<<x.duplicates<<','<<x.positive.size()<<',';
+            statistics(o,x.positive);o<<'\n';
+            n+=x.samples;dup+=x.duplicates;
+            all.insert(all.end(),x.positive.begin(),x.positive.end());
+            std::map<double,std::uint64_t> hist;
+            for(auto d:x.positive)++hist[d];
+            for(const auto& [d,count]:hist) {
+                quote(a.out.histogram,name);a.out.histogram<<','<<s.unit<<','<<x.id<<','<<d<<','<<count<<'\n';
+            }
+        }
+        auto& o=a.out.summary;quote(o,name);o<<','<<s.unit<<','<<n+s.invalid<<','<<s.invalid<<','<<dup
+          <<','<<s.backwards<<','<<s.breaks<<','<<s.segments.size()<<','<<all.size()<<',';
+        statistics(o,std::move(all));o<<'\n';
+    }
+    for(const auto& [key,w]:a.windows.rows) {
+        auto& o=a.out.windows;o<<key.seconds<<','<<key.epoch<<','<<key.index<<',';
+        quote(o,key.stream);o<<','<<a.series.at(key.stream).unit<<','<<key.segment<<','<<w.first_offset
+            <<','<<w.last_offset<<','<<w.first<<','<<w.last<<','<<delta(w.last,w.first)<<','<<w.samples
+            <<','<<w.duplicates<<','<<w.backwards<<','<<w.intervals.size()<<',';
+        statistics(o,w.intervals);o<<'\n';
+    }
+}
+}
+
+/** @brief Audit native timestamps and candidate associations without absolute synchronization. */
+SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& receiver_id,
+    const std::string& source_id,SensorAuditOutputs out) {
+    if(receiver_id.empty() || source_id.empty())throw std::invalid_argument("Empty audit identity");
+    const std::array<std::ostream*,14> streams{&out.sensors,&out.gnss,&out.frames,&out.summary,
+        &out.diagnostics,&out.segments,&out.windows,&out.histogram,&out.epochs,&out.association,
+        &out.pvt,&out.attitude,&out.dynamics,&out.alignment};
+    if(std::set<std::ostream*>(streams.begin(),streams.end()).size()!=streams.size())
+        throw std::invalid_argument("Audit output streams must be distinct");
+    for(auto* o:streams){o->imbue(std::locale::classic());*o<<std::setprecision(17);}
+    constexpr auto stats="min,p05,p50,p95,max,mean,population_stddev,mad,short_lt_half_p50,long_gt_1_5_p50";
+    out.sensors<<"byte_offset,record,clock_domain,native_tick,data_type,raw_word,compatibility,unit,value,calib_receiver_ms,domain_segment,axis_segment\n";
+    out.gnss<<"byte_offset,message,week,tow_s,itow_ms,ftow_ns,gpst_ns,time_quality,flags,receiver_clock_reset,time_accuracy_ns,num_observations\n";
+    out.frames<<"byte_offset,stream,present_axes,repeated_axes,complete_unique_axis_tag_span_ticks,gyro_span_ticks,accel_span_ticks,gyro_minus_accel_median_ticks\n";
+    out.summary<<"stream,interval_unit,samples,invalid,duplicates,backwards,boundary_events,segments,positive_intervals,"<<stats<<'\n';
+    out.segments<<"stream,interval_unit,segment_id,boundary_reason,first_offset,last_offset,first_tick,last_tick,span,samples,duplicates,positive_intervals,"<<stats<<'\n';
+    out.windows<<"nominal_rawx_window_s,window_epoch,window_index,stream,interval_unit,segment_id,first_offset,last_offset,first_tick,last_tick,span,samples,duplicates,backwards,positive_intervals,"<<stats<<'\n';
+    out.histogram<<"stream,interval_unit,segment_id,interval,count\n";
+    out.epochs<<"clock_domain,domain_segment,native_tick,first_offset,last_offset,gx_count,gy_count,gz_count,ax_count,ay_count,az_count,complete_unique\n";
+    out.association<<"meas_domain,meas_segment,meas_tick,meas_offset,raw_segment,raw_tick,raw_offset,status\n";
+    out.diagnostics<<"byte_offset,event,detail\n";
+    out.pvt<<"byte_offset,group,itow_ms,itow_in_range,fix_type,fix_ok,usable_3d,latitude_deg,longitude_deg,height_m,vn_mps,ve_mps,vd_mps,hacc_m,vacc_m,sacc_mps,carrier_solution\n";
+    out.attitude<<"byte_offset,group,itow_ms,itow_in_range,roll_rad,pitch_rad,heading_rad,roll_valid,pitch_valid,heading_valid,roll_accuracy_rad,pitch_accuracy_rad,heading_accuracy_rad\n";
+    out.dynamics<<"byte_offset,group,itow_ms,itow_in_range,gx_radps,gy_radps,gz_radps,ax_mps2,ay_mps2,az_mps2,gx_valid,gy_valid,gz_valid,ax_valid,ay_valid,az_valid\n";
+    out.alignment<<"byte_offset,group,itow_ms,itow_in_range,yaw_rad,pitch_rad,roll_rad,status,error,automatic,angles_in_range,usable_angles\n";
+    Audit a{out,{}, {}, {}, {}, {}};
+    UbxReader reader(input);std::optional<std::uint32_t> startup;
+    std::uint64_t previous_end=0;
+    while(const auto f=reader.next()) {
+        if(f->byte_offset!=previous_end) {
+            event(out.diagnostics,f->byte_offset,"WIRE_GAP","Discarded bytes or rejected candidate before this frame");
+            a.cut_all("wire_gap");
+        }
+        previous_end=f->byte_offset+f->payload.size()+8;
+        try {
+            if(is_rawx(*f)) {
+                const auto x=decode_rawx(*f,receiver_id,source_id);++a.result.rawx_frames;
+                const auto& e=x.epoch;const auto t=gpst(e.measurement_time);
+                const bool reset=e.receiver_clock_reset.value_or(false);
+                if(t)++a.result.rawx_timed;
+                a.windows.anchor(t,reset);
+                a.gnss_time("RAWX:gpst_ns",t,f->byte_offset,reset?"rawx_clock_reset":"");
+                out.gnss<<f->byte_offset<<",RAWX,";cell(out.gnss,e.native_gps_week);out.gnss<<',';cell(out.gnss,e.native_tow_s);
+                out.gnss<<",,,";cell(out.gnss,t);out.gnss<<','<<int(e.measurement_time.quality)<<','
+                    <<unsigned(x.receiver_status)<<','<<reset<<",,"<<e.observations.size()<<'\n';
+                if(reset)event(out.diagnostics,f->byte_offset,"RAWX_CLOCK_RESET","GNSS boundary; sensor reset not inferred");
+            } else if(is_nav_timegps(*f)) {
+                const auto x=decode_nav_timegps(*f,receiver_id,source_id);++a.result.timegps_frames;
+                const auto name=f->id.message_class==1?"NAV-TIMEGPS":"NAV2-TIMEGPS";
+                const auto t=gpst(x.measurement_time);if(t)++a.result.timegps_timed;
+                a.gnss_time(std::string(name)+":gpst_ns",t,f->byte_offset);
+                out.gnss<<f->byte_offset<<','<<name<<','<<x.week<<",,"<<x.itow_ms<<','<<x.ftow_ns<<',';
+                cell(out.gnss,t);out.gnss<<','<<int(x.measurement_time.quality)<<','<<unsigned(x.valid)<<",,"<<x.accuracy_ns<<",\n";
+            } else if(is_esf(*f)) {
+                const auto x=decode_esf(*f,receiver_id,source_id);
+                if(const auto* raw=std::get_if<EsfRaw>(&x.payload)) {
+                    ++a.result.raw_frames;Axes axes;
+                    for(std::size_t i=0;i<raw->measurements.size();++i) {
+                        const auto& m=raw->measurements[i];a.sensor(f->byte_offset,i,m.measurement,m.sensor_time,std::nullopt,axes,true);
+                    }
+                    frame_row(out.frames,f->byte_offset,receiver_id+":esf_raw_sensor",axes);
+                } else if(const auto* m=std::get_if<EsfMeas>(&x.payload)) {
+                    ++a.result.meas_frames;Axes axes;
+                    for(std::size_t i=0;i<m->measurements.size();++i)
+                        a.sensor(f->byte_offset,i,m->measurements[i],m->sensor_time,m->calibrated_time_tag_ms,axes,false);
+                    frame_row(out.frames,f->byte_offset,m->sensor_time.clock_domain,axes);
+                } else if(const auto* s=std::get_if<EsfStatus>(&x.payload)) {
+                    event(out.diagnostics,f->byte_offset,"ESF_STATUS","iTOW="+std::to_string(s->itow_ms)+";fusion_mode="+std::to_string(s->fusion_mode));
+                    for(const auto& q:s->sensors)event(out.diagnostics,f->byte_offset,"ESF_SENSOR_STATUS",
+                        "type="+std::to_string(q.data_type)+";frequency_hz="+std::to_string(q.frequency_hz)+
+                        ";status1="+std::to_string(q.status1)+";status2="+std::to_string(q.status2)+";faults="+std::to_string(q.faults));
+                } else if(const auto* s=std::get_if<EsfIns>(&x.payload)) {
+                    auto& o=out.dynamics;o<<f->byte_offset<<','<<int(s->navigation_group)<<','<<s->itow_ms<<','<<bool(s->measurement_time.native_tick);
+                    for(const auto& q:s->angular_rate_radps){o<<',';cell(o,q.value);}
+                    for(const auto& q:s->gravity_free_acceleration_mps2){o<<',';cell(o,q.value);}
+                    for(const auto& q:s->angular_rate_radps)o<<','<<q.usable();
+                    for(const auto& q:s->gravity_free_acceleration_mps2)o<<','<<q.usable();
+                    o<<'\n';
+                } else if(const auto* s=std::get_if<EsfAlg>(&x.payload)) {
+                    out.alignment<<f->byte_offset<<','<<int(s->navigation_group)<<','<<s->itow_ms<<','<<bool(s->measurement_time.native_tick)
+                        <<','<<s->yaw_rad<<','<<s->pitch_rad<<','<<s->roll_rad<<','<<unsigned(s->alignment_status)<<','<<unsigned(s->error)
+                        <<','<<s->automatic_alignment_running<<','<<s->angles_in_range()<<','<<s->usable_alignment_angles()<<'\n';
+                } else if(std::holds_alternative<EsfResetAlg>(x.payload))
+                    event(out.diagnostics,f->byte_offset,"ESF_RESETALG","Captured command; reset not confirmed");
+            } else if(is_nav_status(*f)) {
+                const auto x=decode_nav_status(*f,receiver_id,source_id);
+                if(startup && x.milliseconds_since_startup<*startup) {
+                    event(out.diagnostics,f->byte_offset,"STARTUP_COUNTER_BACKWARD","Possible reboot or counter wrap; not confirmed");
+                    a.cut_all("startup_counter_backward");
+                }
+                startup=x.milliseconds_since_startup;
+                event(out.diagnostics,f->byte_offset,"NAV_STATUS","iTOW="+std::to_string(x.itow_ms)+
+                    ";flags="+std::to_string(x.flags)+";startup_ms="+std::to_string(x.milliseconds_since_startup));
+            } else if(is_nav_pvt(*f)) {
+                const auto x=decode_nav_pvt(*f,receiver_id,source_id);
+                out.pvt<<f->byte_offset<<','<<int(x.navigation_group)<<','<<x.itow_ms<<','<<bool(x.measurement_time.native_tick)
+                    <<','<<unsigned(x.native_fix_type)<<','<<x.fix_ok<<','<<x.usable_3d_position()<<','<<x.latitude_deg<<','<<x.longitude_deg
+                    <<','<<x.ellipsoidal_height_m<<','<<x.velocity_ned_mps.x()<<','<<x.velocity_ned_mps.y()<<','<<x.velocity_ned_mps.z()
+                    <<','<<x.horizontal_accuracy_m<<','<<x.vertical_accuracy_m<<','<<x.speed_accuracy_mps<<','<<int(x.carrier_solution)<<'\n';
+            } else if(is_nav_att(*f)) {
+                const auto x=decode_nav_att(*f,receiver_id,source_id);
+                auto& o=out.attitude;o<<f->byte_offset<<','<<int(x.navigation_group)<<','<<x.itow_ms<<','<<bool(x.measurement_time.native_tick);
+                for(const auto& q:x.attitude_rad){o<<',';cell(o,q.value);}
+                for(const auto& q:x.attitude_rad)o<<','<<q.usable();
+                for(auto q:x.reported_accuracy_rad)o<<','<<q;
+                o<<'\n';
+            }
+        } catch(const std::invalid_argument& e) {
+            ++a.result.decode_failures;
+            ++a.result.failed_messages[std::to_string(f->id.message_class)+":"+std::to_string(f->id.message_id)];
+            event(out.diagnostics,f->byte_offset,"DECODE_FAILURE",e.what());a.cut_all("decode_failure");
+        }
+    }
+    a.result.reader=reader.stats();
+    if(a.result.reader.bytes_read>previous_end)event(out.diagnostics,previous_end,"WIRE_TAIL","Unparsed trailing bytes");
+    export_epochs(a);export_statistics(a);
+    const auto imu=std::accumulate(a.result.raw_axes.begin(),a.result.raw_axes.end(),std::uint64_t{0})+
+        std::accumulate(a.result.meas_axes.begin(),a.result.meas_axes.end(),std::uint64_t{0});
+    const bool integrity=a.result.decode_failures==0 && a.result.reader.discarded_bytes==0 &&
+        a.result.reader.checksum_failures==0 && a.result.reader.truncated_candidates==0 && a.result.reader.oversized_candidates==0;
+    const bool coverage=a.result.rawx_timed>=2 && a.result.timegps_timed>=2 &&
+        (a.result.raw_complete>=2 || a.result.meas_complete>=2);
+    a.result.status=coverage&&integrity?SensorAuditStatus::Success:
+        (imu||a.result.rawx_timed||a.result.timegps_timed?SensorAuditStatus::PartialData:SensorAuditStatus::NoUsableData);
+    out.diagnostics<<",\"SYNC_STATUS\",\"UNRESOLVED: no independently paired sensor-to-GPST anchors\"\n";
+    for(auto* o:streams)if(!*o)throw std::runtime_error("Sensor audit output failure");
+    return a.result;
+}
 }
