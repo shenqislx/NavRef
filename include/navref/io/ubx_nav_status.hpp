@@ -14,6 +14,8 @@ struct NavAttResult {
     std::uint8_t version{0};
     // Vehicle roll, pitch, heading, in radians. Accuracy zero means unavailable.
     std::array<ScalarMeasurement,3> attitude_rad;
+    // Receiver accuracy estimates, not assumed to be calibrated 1-sigma values.
+    std::array<double,3> reported_accuracy_rad{};
 };
 
 struct NavStatusResult {

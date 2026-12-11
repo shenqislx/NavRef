@@ -32,9 +32,9 @@ NavAttResult decode_nav_att(const UbxFrame& frame,const std::string& receiver_id
     r.itow_ms=p.u4(0);r.measurement_time=native_time(r.itow_ms,receiver_id);r.version=p.u1(4);
     for(std::size_t i=0;i<3;++i) {
         const auto acc=p.u4(20+4*i);
+        r.reported_accuracy_rad[i]=acc*kAngleScale;
         r.attitude_rad[i]={p.i4(8+4*i)*kAngleScale,
-            acc?MeasurementStatus::Valid:MeasurementStatus::Invalid,
-            acc?std::optional<double>(acc*kAngleScale):std::nullopt};
+            acc?MeasurementStatus::Valid:MeasurementStatus::Invalid,std::nullopt};
     }
     return r;
 }

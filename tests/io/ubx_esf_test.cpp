@@ -129,9 +129,11 @@ TEST(NavAux, Attitude) {
     const auto a=decode_nav_att(f,"r","s");EXPECT_TRUE(is_nav_att(f));EXPECT_EQ(a.source.byte_offset,42u);
     EXPECT_FALSE(a.measurement_time.resolved());EXPECT_EQ(a.measurement_time.native_tick,99);
     EXPECT_NEAR(*a.attitude_rad[0].value,-deg,1e-14);EXPECT_TRUE(a.attitude_rad[0].usable());
-    EXPECT_NEAR(*a.attitude_rad[0].standard_deviation,0.01*deg,1e-14);
+    EXPECT_NEAR(a.reported_accuracy_rad[0],0.01*deg,1e-14);
+    EXPECT_FALSE(a.attitude_rad[0].standard_deviation);
     EXPECT_NEAR(*a.attitude_rad[1].value,2*deg,1e-14);EXPECT_FALSE(a.attitude_rad[1].usable());
-    EXPECT_FALSE(a.attitude_rad[1].standard_deviation);EXPECT_NEAR(*a.attitude_rad[2].value,270*deg,1e-12);
+    EXPECT_FALSE(a.attitude_rad[1].standard_deviation);EXPECT_DOUBLE_EQ(a.reported_accuracy_rad[1],0);
+    EXPECT_NEAR(*a.attitude_rad[2].value,270*deg,1e-12);
     f.payload[4]=1;EXPECT_THROW(static_cast<void>(decode_nav_att(f,"r","s")),std::invalid_argument);
     f.payload.resize(31);EXPECT_THROW(static_cast<void>(decode_nav_att(f,"r","s")),std::invalid_argument);
 }
