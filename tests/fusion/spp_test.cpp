@@ -481,6 +481,45 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     EXPECT_TRUE(nz.solution->covariance.isApprox(info.ldlt().solve(Eigen::Matrix4d::Identity()),1e-6));
 }
 
+/** @brief The default pseudorange overload binds the same code noise policy as an explicit callback. */
+TEST(Spp, BuiltInNoiseOverload) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double clock=1234.0;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<32;++i) {
+        auto e=broadcast_record();e.satellite.number=static_cast<decltype(kSat.number)>(i+1);
+        e.m0_rad+=0.91*i;e.omega0_rad+=0.51*i;e.source_line=i+1;
+        const auto g=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code();r.observation.satellite=e.satellite;
+        const auto z=predict_gps_observation(*g.geometry,r.observation,{clock},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(z.pseudorange.value);
+        r.observation.pseudorange_m.value=z.pseudorange.value->predicted;
+        r.observation.pseudorange_m.standard_deviation=0.7;
+        r.observation.cn0_dbhz={40.0,MeasurementStatus::Valid,{}};
+        records.push_back(e);requests.push_back(r);
+    }
+    EpochProductSelector s(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    EpochProductSelector other(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    const auto path=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    fusion::SppPolicy policy;policy.noise.tracking.floor_m=0.9;
+    const auto a=fusion::solve_pseudorange_position_epoch(s,t,t,antenna_states(),clock,requests,path,policy);
+    const auto b=fusion::solve_pseudorange_position_epoch(other,t,t,antenna_states(),clock,requests,path,
+        [&](const EpochProductLink& l,const CodeCorrectionContext& c){return evaluate_link_code_noise(l,c,policy.noise);},policy);
+    ASSERT_EQ(a.status,fusion::SppStatus::Success);
+    ASSERT_EQ(b.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(a.solution && b.solution);
+    EXPECT_LT((a.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-5);
+    EXPECT_NEAR(a.solution->clock_bias_m,clock,1e-5);
+    EXPECT_TRUE(a.solution->covariance.isApprox(b.solution->covariance,1e-12));
+    EXPECT_TRUE(a.solution->measurement_covariance_m2.isApprox(b.solution->measurement_covariance_m2,1e-12));
+}
+
 }
 }
 

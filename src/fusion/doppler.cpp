@@ -198,7 +198,9 @@ bool apply_ionosphere_rate(DopplerPathTerms& path,const gnss::IonosphereEstimate
     },link.geometry);
     if(receiver_id.empty() || estimate.receiver_id!=receiver_id ||
         !(estimate.satellite==link.request.observation.satellite) || !(estimate.time==reception) ||
-        estimate.initialized_this_epoch || !std::isfinite(estimate.rate_l1_mps) ||
+        estimate.initialized_this_epoch ||
+        (estimate.l5_signal!=SignalId::GpsL5I && estimate.l5_signal!=SignalId::GpsL5Q) ||
+        !std::isfinite(estimate.rate_l1_mps) ||
         !std::isfinite(estimate.covariance(1,1)) || estimate.covariance(1,1)<=0) return false;
     path.corrections.ionosphere_l1_rate_mps=estimate.rate_l1_mps;
     path.noise_context.slant_iono_l1_rate_sigma_mps=std::sqrt(estimate.covariance(1,1));
