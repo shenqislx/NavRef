@@ -159,3 +159,11 @@ Phase 1.7a adds library-level fixed-position GPS Doppler velocity and receiver c
 Phase 1.7b adds bounded independent GPS Doppler rate-domain noise and a CP/GF rate adapter. Pseudorange and Doppler entry points use overloads, with EpochProductContext naming selected epoch products. SPP retains its existing GF covariance model. No F9K calibration or joint P/V orchestration yet.
 
 Phase 1.7c adds sequential single-epoch GPS position and velocity with one product selection. Existing four-state solvers return separate covariances; Doppler uses the converged SPP position and its covariance remains conditional on fixed position. No P/V covariance propagation or inter-epoch state estimation. Real-data evaluation remains pending.
+
+Phase 1.8a adds primary UBX-NAV-PVT and secondary UBX-NAV2-PVT decoding (F9 LAP 1.50 layout), distinct navigation-source identities, native time/quality retention with range and calendar checks, correction-age codes and explicit WGS84 LLH/NED-to-ECEF conversion for usable 3D receiver baseline samples. No inferred GPS week, reference-point alignment or ground-truth claim; actual F9K data validation and epoch association remain pending.
+
+Phase 1.8a additionally decodes all six F9 LAP 1.50 ESF IDs and primary NAV-ATT/NAV-STATUS. Raw sensor words and native timestamps are preserved; known sensor types are scaled, compensated INS dynamics remain distinct from raw IMU input, and captured RESETALG does not execute a reset. RAWX v1 remains supported. No time synchronization or mechanization yet.
+
+Phase 1.8a review: enforce unique nonzero MEAS types, expose named sensor types and RAW/MEAS compatibility, separate navigation priority group from the common unresolved iTOW domain, preserve native sensor/provider and receiver-local tick identities, and gate alignment angles by range/status/errors. Mixed wire-log and independent axis tests cover all decoded message families.
+
+UBX message payload decoding uses one public header (`navref/io/ubx_protocol.hpp`) and one implementation (`src/io/ubx_protocol.cpp`), shared by RAWX, NAV and ESF. Reader and payload byte access remain independent.
