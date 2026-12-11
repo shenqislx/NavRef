@@ -254,4 +254,31 @@ void write_sensor_audit_summary(const std::filesystem::path& destination,const I
     write_json(destination,value);
 }
 
+/**
+ * @brief Write long-duration diagnostic metadata without a calibration claim.
+ */
+void write_clock_assessment_summary(const std::filesystem::path& destination,const InputIdentity& input,
+    const std::string& receiver_id,const ClockAssessmentResult& r) {
+    const auto& s=r.reader;
+    const bool clean=!r.decode_failures&&!s.discarded_bytes&&!s.checksum_failures&&!s.truncated_candidates&&
+        !s.oversized_candidates&&!s.invalid_nmea_candidates;
+    const Json value{{"schema_version",1},{"input",input_json(input,true)},{"build",build_identity()},
+        {"receiver_id",receiver_id},{"sync_status","Unresolved"},{"basic_coverage",r.basic_coverage},{"reader_clean",clean},
+        {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"status_frames",r.status_frames},
+        {"status_valid",r.status_valid},{"nav_clock_frames",r.clock_frames},{"raw_frames",r.raw_frames},
+        {"meas_frames",r.meas_frames},{"decode_failures",r.decode_failures},{"global_boundaries",r.global_boundaries},
+        {"sensor_streams",r.sensor_streams},{"candidate_sensor_wraps",r.sensor_wraps},{"sensor_boundaries",r.sensor_boundaries},
+        {"file_order_rate_windows",r.rate_windows},{"uptime_fits",r.uptime_fits},
+        {"calibrated_tags",r.calibrated_tags},{"calibrated_equal",r.calibrated_equal},{"calibrated_different",r.calibrated_different},
+        {"reader",{{"bytes_read",s.bytes_read},{"discarded_bytes",s.discarded_bytes},{"valid_frames",s.valid_frames},
+            {"checksum_failures",s.checksum_failures},{"oversized_candidates",s.oversized_candidates},
+            {"truncated_candidates",s.truncated_candidates},{"valid_nmea_sentences",s.valid_nmea_sentences},
+            {"invalid_nmea_candidates",s.invalid_nmea_candidates}}},
+        {"policy",{{"window_seconds",Json::array({10,60,600})},{"training_seconds",600},
+            {"raw_wrap_max_step_ticks",1000000},{"meas_and_status_wrap_max_step_ticks",10000},
+            {"max_meas_providers",32},{"minimum_heldout_window_span_s",540}}},
+        {"notes","NAV-CLOCK optional. File-order endpoints provide rate evidence only, not simultaneous events or latency. No calibrated mapping."}};
+    write_json(destination,value);
+}
+
 }

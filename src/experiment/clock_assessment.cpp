@@ -179,7 +179,7 @@ struct Assessment {
         if(dt>0&&w.last->tick>w.first->tick) {
             const double rate=double(w.last->tick-w.first->tick)/dt;
             o<<dt<<','<<rate;++result.rate_windows;
-            if(seconds==600 && w.bucket>0 && s.training_rate)
+            if(seconds==600 && w.bucket>0 && dt>=540 && s.training_rate)
                 s.holdout_rate_error_ppm.add((rate / *s.training_rate-1)*1e6);
         } else o<<',';
         o<<'\n';w={};
@@ -264,6 +264,7 @@ struct Assessment {
      * @param offset RAWX byte offset.
      */
     void anchor(std::int64_t t,std::uint64_t offset) {
+        if(gpst&&t==*gpst)return; // duplicate RAWX time is not an independent endpoint
         for(auto& [name,s]:streams) {
             if(!s.count||(gpst&&s.last_offset<=last_rawx_offset))continue;
             const Endpoint p{t,s.last_tick,s.last_offset};
@@ -301,6 +302,7 @@ struct Assessment {
             close_fit("invalid_status_time");return;
         }
         ++result.status_valid;
+        if(fit.uptime.last&&fit.itow.last&&*fit.uptime.last==x.milliseconds_since_startup&&*fit.itow.last==x.itow_ms)return;
         const auto a=fit.uptime.update(x.milliseconds_since_startup,kCounterMod,10000);
         const auto b=fit.itow.update(x.itow_ms,kWeekMs,10000);
         if(a==2||b==2) {
