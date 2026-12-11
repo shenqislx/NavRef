@@ -18,11 +18,14 @@ namespace navref::io {
 /** Message association class when priority navigation is enabled; not a physical clock. */
 enum class NavigationGroup { Unknown, PrimaryPriority, PrimaryNonPriority, Secondary };
 
-/** @brief Preserve receiver navigation iTOW without inferring GPS week or synchronization.
- * @param itow Native milliseconds of week. @param receiver Receiver identity.
+/**
+ * @brief Preserve receiver navigation iTOW without inferring GPS week or synchronization.
+ * @param itow Native milliseconds of week.
+ * @param receiver Receiver identity.
  * @return Unresolved time in the receiver's navigation iTOW domain; invalid ticks omitted.
  * @note Same domain/tick is not evidence of the same solution, particularly across
- * navigation groups, resets, week rollovers or priority-mode changes. */
+ * navigation groups, resets, week rollovers or priority-mode changes.
+ */
 [[nodiscard]] inline MeasurementTime navigation_itow(std::uint32_t itow,const std::string& receiver) {
     MeasurementTime t;
     t.clock_domain=receiver+":navigation_itow_ms";
@@ -73,15 +76,19 @@ struct NavPvtUtc {
     std::uint32_t accuracy_ns{0};
     bool valid_date{false},valid_time{false},fully_resolved{false};
 
-    /** @brief Check Gregorian calendar fields and documented UTC time ranges.
+    /**
+     * @brief Check Gregorian calendar fields and documented UTC time ranges.
      * @return True for a structurally plausible calendar, without checking receiver flags.
      * @note Second 60 is permitted; actual leap-second occurrence is not verified.
-     * Signed nano may be in [-1e9,1e9], per F9 LAP 1.50. No GPST inference. */
+     * Signed nano may be in [-1e9,1e9], per F9 LAP 1.50. No GPST inference.
+     */
     [[nodiscard]] bool calendar_fields_valid() const noexcept;
 
-    /** @brief Check calendar fields and receiver UTC validity flags.
+    /**
+     * @brief Check calendar fields and receiver UTC validity flags.
      * @return True if fields are plausible and validDate, validTime and fullyResolved are set.
-     * @note This is a conservative calendar-use gate, not an absolute time or sync guarantee. */
+     * @note This is a conservative calendar-use gate, not an absolute time or sync guarantee.
+     */
     [[nodiscard]] bool usable_calendar() const noexcept;
 };
 
@@ -109,10 +116,12 @@ struct NavPvtResult {
         heading_accuracy_deg{0},pdop{0};
     double vehicle_heading_deg{0},magnetic_declination_deg{0},magnetic_accuracy_deg{0};
 
-    /** @brief Check receiver-reported fix and plausible 3D coordinates for comparison.
+    /**
+     * @brief Check receiver-reported fix and plausible 3D coordinates for comparison.
      * @return True for valid 3D GNSS, combined GNSS/DR or DR-only fix, with valid LLH.
      * @note A DR or combined fix is not an independent GNSS solution or ground truth.
-     * This is a conservative comparison gate, not a claim of integrity or time alignment. */
+     * This is a conservative comparison gate, not a claim of integrity or time alignment.
+     */
     [[nodiscard]] bool usable_3d_position() const noexcept;
 };
 
@@ -121,25 +130,34 @@ struct NavPvtEcef {
     Eigen::Vector3d velocity_ecef_mps=Eigen::Vector3d::Zero();
 };
 
-/** @brief Identify UBX-NAV-PVT (01/07) or UBX-NAV2-PVT (29/07).
- * @param frame UBX frame. @return Match for either navigation stream. */
+/**
+ * @brief Identify UBX-NAV-PVT (01/07) or UBX-NAV2-PVT (29/07).
+ * @param frame UBX frame.
+ * @return Match for either navigation stream.
+ */
 [[nodiscard]] bool is_nav_pvt(const UbxFrame& frame) noexcept;
 
-/** @brief Decode a checksum-validated 92-byte F9 LAP NAV-PVT or NAV2-PVT frame.
- * @param frame Frame supplied by UbxReader. @param receiver_id Nonempty receiver identity.
- * @param source_id Nonempty log identity. @return Scaled values, original flags and native time.
+/**
+ * @brief Decode a checksum-validated 92-byte F9 LAP NAV-PVT or NAV2-PVT frame.
+ * @param frame Frame supplied by UbxReader.
+ * @param receiver_id Nonempty receiver identity.
+ * @param source_id Nonempty log identity.
+ * @return Scaled values, original flags and native time.
  * @throws std::invalid_argument Invalid class/id, length or source identities.
  * @note Invalid fixes and timestamps remain decoded; native_tick is absent for out-of-range iTOW.
  * Navigation stream identity is retained. No UTC/GPST conversion, week inference, datum transform,
- * time alignment, covariance inference or reference-point adjustment is performed. */
+ * time alignment, covariance inference or reference-point adjustment is performed.
+ */
 [[nodiscard]] NavPvtResult decode_nav_pvt(const UbxFrame& frame,const std::string& receiver_id,
     const std::string& source_id);
 
-/** @brief Convert a usable 3D solution, explicitly assumed to use WGS84 ellipsoidal LLH.
+/**
+ * @brief Convert a usable 3D solution, explicitly assumed to use WGS84 ellipsoidal LLH.
  * @param pvt Decoded solution; caller verifies configured datum and output reference point.
  * @return ECEF position and velocity or absence for unusable 3D position.
  * @note NED velocity is rotated at its own LLH; down is positive. No lever arm, frame
- * realization/epoch alignment or time matching. Receiver accuracy fields are not covariance. */
+ * realization/epoch alignment or time matching. Receiver accuracy fields are not covariance.
+ */
 [[nodiscard]] std::optional<NavPvtEcef> nav_pvt_wgs84_ecef(const NavPvtResult& pvt);
 
 // NAV-ATT / NAV-STATUS
@@ -170,20 +188,38 @@ struct NavStatusResult {
     std::uint32_t time_to_first_fix_ms{0},milliseconds_since_startup{0};
 };
 
-/** @brief Identify primary NAV-ATT. @param frame UBX frame. @return ID match. */
+/**
+ * @brief Identify primary NAV-ATT.
+ * @param frame UBX frame.
+ * @return ID match.
+ */
 [[nodiscard]] bool is_nav_att(const UbxFrame& frame) noexcept;
-/** @brief Decode vehicle attitude, retaining unavailable angles. @param frame UBX frame.
- * @param receiver_id Receiver identity. @param source_id Log identity. @return Native attitude.
- * @throws std::invalid_argument Invalid message, version, length or identity. */
+/**
+ * @brief Decode vehicle attitude, retaining unavailable angles.
+ * @param frame UBX frame.
+ * @param receiver_id Receiver identity.
+ * @param source_id Log identity.
+ * @return Native attitude.
+ * @throws std::invalid_argument Invalid message, version, length or identity.
+ */
 [[nodiscard]] NavAttResult decode_nav_att(const UbxFrame& frame,const std::string& receiver_id,
     const std::string& source_id);
 
-/** @brief Identify primary NAV-STATUS. @param frame UBX frame. @return ID match. */
+/**
+ * @brief Identify primary NAV-STATUS.
+ * @param frame UBX frame.
+ * @return ID match.
+ */
 [[nodiscard]] bool is_nav_status(const UbxFrame& frame) noexcept;
-/** @brief Decode navigation status flags. @param frame UBX frame.
- * @param receiver_id Receiver identity. @param source_id Log identity. @return Native status.
+/**
+ * @brief Decode navigation status flags.
+ * @param frame UBX frame.
+ * @param receiver_id Receiver identity.
+ * @param source_id Log identity.
+ * @return Native status.
  * @throws std::invalid_argument Invalid message, length or identity.
- * @note week_set/tow_set alone do not provide the missing GPS week or absolute time. */
+ * @note week_set/tow_set alone do not provide the missing GPS week or absolute time.
+ */
 [[nodiscard]] NavStatusResult decode_nav_status(const UbxFrame& frame,const std::string& receiver_id,
     const std::string& source_id);
 
@@ -202,11 +238,19 @@ struct NavTimeGpsResult {
     MeasurementTime measurement_time;
 };
 
-/** @brief Identify NAV/NAV2 TIMEGPS. @param frame UBX frame. @return Match. */
+/**
+ * @brief Identify NAV/NAV2 TIMEGPS.
+ * @param frame UBX frame.
+ * @return Match.
+ */
 [[nodiscard]] bool is_nav_timegps(const UbxFrame& frame) noexcept;
-/** @brief Decode GPS navigation time; not a sensor sample anchor.
- * @param frame Validated UBX frame. @param receiver_id Receiver identity. @param source_id Log identity.
- * @return Native fields and GPST only when validity and range checks pass. */
+/**
+ * @brief Decode GPS navigation time; not a sensor sample anchor.
+ * @param frame Validated UBX frame.
+ * @param receiver_id Receiver identity.
+ * @param source_id Log identity.
+ * @return Native fields and GPST only when validity and range checks pass.
+ */
 [[nodiscard]] NavTimeGpsResult decode_nav_timegps(const UbxFrame& frame,const std::string& receiver_id,
     const std::string& source_id);
 
@@ -260,13 +304,17 @@ struct EsfAlg {
     // Installation-frame to IMU-frame angles; not a navigation attitude.
     double yaw_rad{0},pitch_rad{0},roll_rad{0};
 
-    /** @brief Check finite protocol angle ranges, independent of alignment state.
-     * @return True for yaw [0,2pi], pitch [-pi/2,pi/2], roll [-pi,pi]. */
+    /**
+     * @brief Check finite protocol angle ranges, independent of alignment state.
+     * @return True for yaw [0,2pi], pitch [-pi/2,pi/2], roll [-pi,pi].
+     */
     [[nodiscard]] bool angles_in_range() const noexcept;
 
-    /** @brief Conservative candidate gate for fixed/coarse/fine alignment angles.
+    /**
+     * @brief Conservative candidate gate for fixed/coarse/fine alignment angles.
      * @return True for in-range angles, supported usable status and no reported errors.
-     * @note Does not validate mounting calibration or infer a rotation convention. */
+     * @note Does not validate mounting calibration or infer a rotation convention.
+     */
     [[nodiscard]] bool usable_alignment_angles() const noexcept;
 };
 
@@ -307,16 +355,113 @@ struct EsfResult {
     EsfPayload payload;
 };
 
-/** @brief Identify one of the six F9 LAP 1.50 ESF message IDs.
- * @param frame UBX frame. @return True for a supported ESF ID, regardless of payload length. */
+/**
+ * @brief Identify one of the six F9 LAP 1.50 ESF message IDs.
+ * @param frame UBX frame.
+ * @return True for a supported ESF ID, regardless of payload length.
+ */
 [[nodiscard]] bool is_esf(const UbxFrame& frame) noexcept;
 
-/** @brief Decode ESF data or captured RESETALG command from a checksum-validated frame.
- * @param frame UBX frame. @param receiver_id Receiver identity. @param source_id Log identity.
+/**
+ * @brief Decode ESF data or captured RESETALG command from a checksum-validated frame.
+ * @param frame UBX frame.
+ * @param receiver_id Receiver identity.
+ * @param source_id Log identity.
  * @return Typed payload with raw flags, native ticks and provenance.
  * @throws std::invalid_argument Unsupported ID/version, malformed length/count or empty identity.
- * @note No clock mapping, grouping of IMU axes, mounting rotation, reset action or fusion. */
+ * @note No clock mapping, grouping of IMU axes, mounting rotation, reset action or fusion.
+ */
 [[nodiscard]] EsfResult decode_esf(const UbxFrame& frame,const std::string& receiver_id,
     const std::string& source_id);
+
+
+// Receiver clock and configuration diagnostics
+
+struct NavClockResult {
+    std::string receiver_id;
+    SourceLocation source;
+    MeasurementTime measurement_time;
+    NavigationGroup navigation_group{NavigationGroup::PrimaryNonPriority};
+    std::uint32_t itow_ms{0},time_accuracy_ns{0},frequency_accuracy_psps{0};
+    std::int32_t clock_bias_ns{0},clock_drift_nsps{0};
+};
+struct MonVerResult {
+    SourceLocation source;
+    bool poll{false};
+    std::string software,hardware;
+    std::vector<std::string> extensions;
+};
+struct AckResult {
+    SourceLocation source;
+    bool acknowledged{false};
+    UbxMessageId target{0,0};
+};
+struct CfgValue {
+    std::uint32_t key{0};
+    std::vector<std::uint8_t> bytes; // Empty for a query; response bytes are little endian.
+    std::optional<std::uint64_t> raw_bits;
+    std::string name; // Empty for keys not in the small verified catalog.
+};
+struct CfgValgetResult {
+    SourceLocation source;
+    std::uint8_t version{0},layer{0};
+    std::uint16_t position{0};
+    std::vector<CfgValue> items;
+};
+
+/**
+ * @brief Identify NAV-CLOCK.
+ * @param frame UBX frame.
+ * @return ID match.
+ */
+[[nodiscard]] bool is_nav_clock(const UbxFrame& frame) noexcept;
+/**
+ * @brief Decode receiver clock solution without inferring GPS week or sensor synchronization.
+ * @param frame Validated UBX frame.
+ * @param receiver_id Receiver identity.
+ * @param source_id Log identity.
+ * @return Clock estimates and unresolved native iTOW.
+ */
+[[nodiscard]] NavClockResult decode_nav_clock(const UbxFrame& frame,const std::string& receiver_id,const std::string& source_id);
+/**
+ * @brief Identify MON-VER.
+ * @param frame UBX frame.
+ * @return ID match.
+ */
+[[nodiscard]] bool is_mon_ver(const UbxFrame& frame) noexcept;
+/**
+ * @brief Decode a MON-VER poll or version response.
+ * @param frame Validated frame.
+ * @param source_id Log identity.
+ * @return Bounded version strings and extensions.
+ */
+[[nodiscard]] MonVerResult decode_mon_ver(const UbxFrame& frame,const std::string& source_id);
+/**
+ * @brief Identify ACK-ACK or ACK-NAK.
+ * @param frame UBX frame.
+ * @return ID match.
+ */
+[[nodiscard]] bool is_ack(const UbxFrame& frame) noexcept;
+/**
+ * @brief Decode acknowledgement and referenced message identity.
+ * @param frame Validated frame.
+ * @param source_id Log identity.
+ * @return ACK or NAK evidence, not a configuration transaction result.
+ */
+[[nodiscard]] AckResult decode_ack(const UbxFrame& frame,const std::string& source_id);
+/**
+ * @brief Identify CFG-VALGET.
+ * @param frame UBX frame.
+ * @return ID match.
+ */
+[[nodiscard]] bool is_cfg_valget(const UbxFrame& frame) noexcept;
+/**
+ * @brief Decode CFG-VALGET request keys or response values by encoded storage width.
+ * @param frame Validated frame.
+ * @param source_id Log identity.
+ * @return Version, layer, position and ordered entries, including unknown keys.
+ * @note Storage width does not determine signedness, floating point type or scale.
+ */
+[[nodiscard]] CfgValgetResult decode_cfg_valget(const UbxFrame& frame,const std::string& source_id);
 
 }

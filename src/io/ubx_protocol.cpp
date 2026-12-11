@@ -226,21 +226,31 @@ RawxResult decode_rawx(const UbxFrame& frame, const std::string& receiver_id,
 namespace {
 constexpr std::size_t kPayloadBytes=92;
 
-/** @brief Map documented fix types without losing unknown native values.
- * @param value Native code. @return Recognized type or Unknown. */
+/**
+ * @brief Map documented fix types without losing unknown native values.
+ * @param value Native code.
+ * @return Recognized type or Unknown.
+ */
 NavPvtFixType fix_type(std::uint8_t value) {
     return value<=5?static_cast<NavPvtFixType>(value):NavPvtFixType::Unknown;
 }
 
 }
 
-/** @brief Identify either documented PVT navigation stream. @param frame UBX frame. @return Match. */
+/**
+ * @brief Identify either documented PVT navigation stream.
+ * @param frame UBX frame.
+ * @return Match.
+ */
 bool is_nav_pvt(const UbxFrame& frame) noexcept {
     return (frame.id.message_class==0x01 || frame.id.message_class==0x29) &&
         frame.id.message_id==0x07;
 }
 
-/** @brief Check Gregorian date and protocol time ranges. @return Structural validity. */
+/**
+ * @brief Check Gregorian date and protocol time ranges.
+ * @return Structural validity.
+ */
 bool NavPvtUtc::calendar_fields_valid() const noexcept {
     if(year==0 || month<1 || month>12 || day<1 || hour>23 || minute>59 ||
         second>60 || nano < -1000000000 || nano>1000000000) return false;
@@ -249,12 +259,18 @@ bool NavPvtUtc::calendar_fields_valid() const noexcept {
     return day<=days_per_month[month-1]+(month==2 && leap?1u:0u);
 }
 
-/** @brief Check receiver flags and calendar structure. @return Calendar-use eligibility. */
+/**
+ * @brief Check receiver flags and calendar structure.
+ * @return Calendar-use eligibility.
+ */
 bool NavPvtUtc::usable_calendar() const noexcept {
     return valid_date && valid_time && fully_resolved && calendar_fields_valid();
 }
 
-/** @brief Gate only 3D position candidates. @return Receiver flag and plausible LLH. */
+/**
+ * @brief Gate only 3D position candidates.
+ * @return Receiver flag and plausible LLH.
+ */
 bool NavPvtResult::usable_3d_position() const noexcept {
     const bool three_d=fix_type==NavPvtFixType::Fix3D ||
         fix_type==NavPvtFixType::GnssDeadReckoning || fix_type==NavPvtFixType::DeadReckoning;
@@ -264,8 +280,13 @@ bool NavPvtResult::usable_3d_position() const noexcept {
         std::isfinite(ellipsoidal_height_m);
 }
 
-/** @brief Decode F9 LAP 1.50 sections 3.15.14 and 3.16.9. @param frame Validated UBX frame.
- * @param receiver_id Receiver identity. @param source_id Log identity. @return Decoded PVT. */
+/**
+ * @brief Decode F9 LAP 1.50 sections 3.15.14 and 3.16.9.
+ * @param frame Validated UBX frame.
+ * @param receiver_id Receiver identity.
+ * @param source_id Log identity.
+ * @return Decoded PVT.
+ */
 NavPvtResult decode_nav_pvt(const UbxFrame& frame,const std::string& receiver_id,
     const std::string& source_id) {
     if(!is_nav_pvt(frame) || frame.payload.size()!=kPayloadBytes ||
@@ -300,8 +321,11 @@ NavPvtResult decode_nav_pvt(const UbxFrame& frame,const std::string& receiver_id
     return out;
 }
 
-/** @brief Convert WGS84 LLH and NED velocity to ECEF. @param pvt Decoded PVT.
- * @return Physical coordinates if usable; no time or reference-point inference. */
+/**
+ * @brief Convert WGS84 LLH and NED velocity to ECEF.
+ * @param pvt Decoded PVT.
+ * @return Physical coordinates if usable; no time or reference-point inference.
+ */
 std::optional<NavPvtEcef> nav_pvt_wgs84_ecef(const NavPvtResult& pvt) {
     if(!pvt.usable_3d_position() || !pvt.velocity_ned_mps.allFinite()) return std::nullopt;
     const atlas::GeodeticPosition llh{pvt.latitude_deg*kDegToRad,pvt.longitude_deg*kDegToRad,
@@ -320,13 +344,22 @@ constexpr double kAngleScale=1e-5*0.017453292519943295769;
 
 }
 
-/** @brief Identify NAV-ATT. @param frame Frame. @return Match. */
+/**
+ * @brief Identify NAV-ATT.
+ * @param frame Frame.
+ * @return Match.
+ */
 bool is_nav_att(const UbxFrame& frame) noexcept {
     return frame.id.message_class==1 && frame.id.message_id==5;
 }
 
-/** @brief Decode NAV-ATT v0, with independent angle availability.
- * @param frame Validated frame. @param receiver_id Receiver. @param source_id Source. @return Attitude. */
+/**
+ * @brief Decode NAV-ATT v0, with independent angle availability.
+ * @param frame Validated frame.
+ * @param receiver_id Receiver.
+ * @param source_id Source.
+ * @return Attitude.
+ */
 NavAttResult decode_nav_att(const UbxFrame& frame,const std::string& receiver_id,const std::string& source_id) {
     if(!is_nav_att(frame) || frame.payload.size()!=32 || receiver_id.empty() || source_id.empty())
         throw std::invalid_argument("Invalid NAV-ATT input");
@@ -344,13 +377,22 @@ NavAttResult decode_nav_att(const UbxFrame& frame,const std::string& receiver_id
     return r;
 }
 
-/** @brief Identify NAV-STATUS. @param frame Frame. @return Match. */
+/**
+ * @brief Identify NAV-STATUS.
+ * @param frame Frame.
+ * @return Match.
+ */
 bool is_nav_status(const UbxFrame& frame) noexcept {
     return frame.id.message_class==1 && frame.id.message_id==3;
 }
 
-/** @brief Decode NAV-STATUS. @param frame Validated frame. @param receiver_id Receiver.
- * @param source_id Source. @return Native navigation status. */
+/**
+ * @brief Decode NAV-STATUS.
+ * @param frame Validated frame.
+ * @param receiver_id Receiver.
+ * @param source_id Source.
+ * @return Native navigation status.
+ */
 NavStatusResult decode_nav_status(const UbxFrame& frame,const std::string& receiver_id,const std::string& source_id) {
     if(!is_nav_status(frame) || frame.payload.size()!=16 || receiver_id.empty() || source_id.empty())
         throw std::invalid_argument("Invalid NAV-STATUS input");
@@ -370,13 +412,22 @@ NavStatusResult decode_nav_status(const UbxFrame& frame,const std::string& recei
 
 // NAV-TIMEGPS / NAV2-TIMEGPS
 
-/** @brief Identify either GPS navigation time message. @param frame UBX frame. @return Match. */
+/**
+ * @brief Identify either GPS navigation time message.
+ * @param frame UBX frame.
+ * @return Match.
+ */
 bool is_nav_timegps(const UbxFrame& frame) noexcept {
     return (frame.id.message_class==1 || frame.id.message_class==0x29) && frame.id.message_id==0x20;
 }
 
-/** @brief Decode GPS navigation time per LAP 1.50. @param frame UBX frame.
- * @param receiver_id Receiver. @param source_id Source. @return Native time and validity. */
+/**
+ * @brief Decode GPS navigation time per LAP 1.50.
+ * @param frame UBX frame.
+ * @param receiver_id Receiver.
+ * @param source_id Source.
+ * @return Native time and validity.
+ */
 NavTimeGpsResult decode_nav_timegps(const UbxFrame& frame,const std::string& receiver_id,const std::string& source_id) {
     if(!is_nav_timegps(frame) || frame.payload.size()!=16 || receiver_id.empty() || source_id.empty())
         throw std::invalid_argument("Invalid NAV-TIMEGPS input");
@@ -404,13 +455,21 @@ NavTimeGpsResult decode_nav_timegps(const UbxFrame& frame,const std::string& rec
 
 namespace {
 
-/** @brief Preserve a sensor-native tick and domain without scale or time alignment.
- * @param tick Original tick. @param domain Native source identity. @return Unresolved time. */
+/**
+ * @brief Preserve a sensor-native tick and domain without scale or time alignment.
+ * @param tick Original tick.
+ * @param domain Native source identity.
+ * @return Unresolved time.
+ */
 MeasurementTime sensor_time(std::uint32_t tick,std::string domain) {
     MeasurementTime t;t.native_tick=tick;t.clock_domain=std::move(domain);return t;
 }
 
-/** @brief Normalize known F9K sensor type codes. @param type Raw ID. @return Named type. */
+/**
+ * @brief Normalize known F9K sensor type codes.
+ * @param type Raw ID.
+ * @return Named type.
+ */
 EsfSensorType sensor_type(std::uint8_t type) {
     switch(static_cast<EsfSensorType>(type)) {
     case EsfSensorType::None:case EsfSensorType::GyroscopeZ:case EsfSensorType::WheelTickLeft:
@@ -422,16 +481,22 @@ EsfSensorType sensor_type(std::uint8_t type) {
     }
 }
 
-/** @brief Sign-extend 24 bits without implementation-defined signed conversion.
- * @param value Original 24-bit field. @return Signed integer. */
+/**
+ * @brief Sign-extend 24 bits without implementation-defined signed conversion.
+ * @param value Original 24-bit field.
+ * @return Signed integer.
+ */
 std::int32_t signed24(std::uint32_t value) {
     const auto v=static_cast<std::int32_t>(value&0xffffffu);
     return (v&0x800000)?v-0x1000000:v;
 }
 
-/** @brief Decode sensor words according to F9K integration manual sensor table.
- * @param word Original word. @param raw True for RAW 8-bit type; MEAS uses 6 bits.
- * @return Physical value when recognized and full raw field regardless. */
+/**
+ * @brief Decode sensor words according to F9K integration manual sensor table.
+ * @param word Original word.
+ * @param raw True for RAW 8-bit type; MEAS uses 6 bits.
+ * @return Physical value when recognized and full raw field regardless.
+ */
 EsfSensorWord sensor_word(std::uint32_t word,bool raw) {
     EsfSensorWord s;s.raw_word=word;s.data_field=word&0xffffffu;
     s.data_type=static_cast<std::uint8_t>((word>>24)&(raw?0xffu:0x3fu));
@@ -463,8 +528,12 @@ EsfSensorWord sensor_word(std::uint32_t word,bool raw) {
     return s;
 }
 
-/** @brief Decode variable MEAS layout including optional calibration tag.
- * @param p Checked payload. @param id Receiver. @return Sensor measurements with original provider/time metadata. */
+/**
+ * @brief Decode variable MEAS layout including optional calibration tag.
+ * @param p Checked payload.
+ * @param id Receiver.
+ * @return Sensor measurements with original provider/time metadata.
+ */
 EsfMeas meas(const UbxPayloadView& p,const std::string& id) {
     if(p.size()<8 || (p.size()-8)%4) throw std::invalid_argument("Invalid ESF-MEAS length");
     EsfMeas m;m.time_tag=p.u4(0);m.flags=p.u2(4);m.provider_id=p.u2(6);
@@ -495,7 +564,12 @@ EsfMeas meas(const UbxPayloadView& p,const std::string& id) {
     return m;
 }
 
-/** @brief Decode per-record native sensor tags. @param p Checked payload. @param id Receiver. @return Raw samples. */
+/**
+ * @brief Decode per-record native sensor tags.
+ * @param p Checked payload.
+ * @param id Receiver.
+ * @return Raw samples.
+ */
 EsfRaw raw(const UbxPayloadView& p,const std::string& id) {
     if(p.size()<4 || (p.size()-4)%8) throw std::invalid_argument("Invalid ESF-RAW length");
     EsfRaw r;
@@ -506,7 +580,12 @@ EsfRaw raw(const UbxPayloadView& p,const std::string& id) {
     return r;
 }
 
-/** @brief Decode mounting alignment version 1. @param p Payload. @param id Receiver. @return Alignment. */
+/**
+ * @brief Decode mounting alignment version 1.
+ * @param p Payload.
+ * @param id Receiver.
+ * @return Alignment.
+ */
 EsfAlg alg(const UbxPayloadView& p,const std::string& id) {
     if(p.size()!=16 || p.u1(4)!=1) throw std::invalid_argument("Invalid ESF-ALG length/version");
     EsfAlg a;a.itow_ms=p.u4(0);a.measurement_time=navigation_itow(a.itow_ms,id);
@@ -519,8 +598,12 @@ EsfAlg alg(const UbxPayloadView& p,const std::string& id) {
     return a;
 }
 
-/** @brief Decode compensated vehicle dynamics v1. @param p Payload. @param id Receiver.
- * @return Six independently flagged rate/acceleration values. */
+/**
+ * @brief Decode compensated vehicle dynamics v1.
+ * @param p Payload.
+ * @param id Receiver.
+ * @return Six independently flagged rate/acceleration values.
+ */
 EsfIns ins(const UbxPayloadView& p,const std::string& id) {
     if(p.size()!=36 || p.u1(0)!=1) throw std::invalid_argument("Invalid ESF-INS length/version");
     EsfIns s;s.bitfield=p.u4(0);s.version=p.u1(0);s.itow_ms=p.u4(8);
@@ -535,8 +618,12 @@ EsfIns ins(const UbxPayloadView& p,const std::string& id) {
     return s;
 }
 
-/** @brief Decode fusion status v2 and all sensor records. @param p Payload. @param id Receiver.
- * @return Native mode, initialization, calibration, timing and fault status. */
+/**
+ * @brief Decode fusion status v2 and all sensor records.
+ * @param p Payload.
+ * @param id Receiver.
+ * @return Native mode, initialization, calibration, timing and fault status.
+ */
 EsfStatus status(const UbxPayloadView& p,const std::string& id) {
     if(p.size()<16 || p.u1(4)!=2 || p.size()!=16u+4u*p.u1(15))
         throw std::invalid_argument("Invalid ESF-STATUS length/version/count");
@@ -559,20 +646,30 @@ EsfStatus status(const UbxPayloadView& p,const std::string& id) {
 
 }
 
-/** @brief Validate finite installation angles in protocol ranges. @return Range validity. */
+/**
+ * @brief Validate finite installation angles in protocol ranges.
+ * @return Range validity.
+ */
 bool EsfAlg::angles_in_range() const noexcept {
     return std::isfinite(yaw_rad) && std::isfinite(pitch_rad) && std::isfinite(roll_rad) &&
         yaw_rad>=0 && yaw_rad<=360*kDegToRad && std::abs(pitch_rad)<=90*kDegToRad &&
         std::abs(roll_rad)<=180*kDegToRad;
 }
 
-/** @brief Gate alignment status and reported errors, not calibration integrity. @return Candidate validity. */
+/**
+ * @brief Gate alignment status and reported errors, not calibration integrity.
+ * @return Candidate validity.
+ */
 bool EsfAlg::usable_alignment_angles() const noexcept {
     return version==1 && angles_in_range() && !tilt_error && !yaw_error && !angle_error &&
         (alignment_status==0 || alignment_status==3 || alignment_status==4);
 }
 
-/** @brief Match supported ESF message IDs. @param frame Frame. @return Match. */
+/**
+ * @brief Match supported ESF message IDs.
+ * @param frame Frame.
+ * @return Match.
+ */
 bool is_esf(const UbxFrame& frame) noexcept {
     if(frame.id.message_class!=0x10) return false;
     switch(frame.id.message_id) {
@@ -581,8 +678,13 @@ bool is_esf(const UbxFrame& frame) noexcept {
     }
 }
 
-/** @brief Decode a supported ESF message. @param frame Validated frame.
- * @param receiver_id Receiver identity. @param source_id Log identity. @return Typed record. */
+/**
+ * @brief Decode a supported ESF message.
+ * @param frame Validated frame.
+ * @param receiver_id Receiver identity.
+ * @param source_id Log identity.
+ * @return Typed record.
+ */
 EsfResult decode_esf(const UbxFrame& frame,const std::string& receiver_id,const std::string& source_id) {
     if(!is_esf(frame) || receiver_id.empty() || source_id.empty())
         throw std::invalid_argument("Unsupported ESF message or empty source identity");
@@ -599,6 +701,120 @@ EsfResult decode_esf(const UbxFrame& frame,const std::string& receiver_id,const 
     case 0x14:r.payload=alg(p,receiver_id);break;
     case 0x15:r.payload=ins(p,receiver_id);break;
     default:throw std::invalid_argument("Unknown ESF ID");
+    }
+    return r;
+}
+
+
+// Receiver clock and configuration diagnostics
+
+/**
+ * \n *
+ * @brief Identify the message by class and ID.\n *
+ * @param f UBX frame.\n *
+ * @return ID match.\n
+ */\nbool is_nav_clock(const UbxFrame& f) noexcept {return f.id.message_class==1 && f.id.message_id==0x22;}
+
+/**
+ * @brief Decode NAV-CLOCK's 20-byte solution.
+ * @param f Validated frame.
+ * @param receiver_id Receiver identity.
+ * @param source_id Log identity.
+ * @return Native clock estimates.
+ */
+NavClockResult decode_nav_clock(const UbxFrame& f,const std::string& receiver_id,const std::string& source_id) {
+    if(!is_nav_clock(f)||f.payload.size()!=20||receiver_id.empty()||source_id.empty())
+        throw std::invalid_argument("Invalid NAV-CLOCK");
+    const UbxPayloadView p(f.payload);NavClockResult r;
+    r.receiver_id=receiver_id;r.source={source_id,f.byte_offset,std::nullopt};
+    r.itow_ms=p.u4(0);r.measurement_time=navigation_itow(r.itow_ms,receiver_id);
+    r.clock_bias_ns=p.i4(4);r.clock_drift_nsps=p.i4(8);r.time_accuracy_ns=p.u4(12);r.frequency_accuracy_psps=p.u4(16);
+    return r;
+}
+/**
+ * \n *
+ * @brief Identify the message by class and ID.\n *
+ * @param f UBX frame.\n *
+ * @return ID match.\n
+ */\nbool is_mon_ver(const UbxFrame& f) noexcept {return f.id.message_class==0x0a && f.id.message_id==4;}
+/**
+ * @brief Decode bounded MON-VER strings or a zero-payload poll.
+ * @param f Validated frame.
+ * @param source_id Log identity.
+ * @return Version metadata.
+ */
+MonVerResult decode_mon_ver(const UbxFrame& f,const std::string& source_id) {
+    if(!is_mon_ver(f)||source_id.empty()||(!f.payload.empty()&&(f.payload.size()<40||(f.payload.size()-40)%30)))
+        throw std::invalid_argument("Invalid MON-VER");
+    MonVerResult r;r.source={source_id,f.byte_offset,std::nullopt};r.poll=f.payload.empty();
+    if(r.poll)return r;
+    auto str=[&](std::size_t o,std::size_t n) {
+        std::string v;
+        for(std::size_t i=0;i<n && f.payload[o+i];++i) {
+            const auto x=f.payload[o+i];
+            if(x<32||x>126)throw std::invalid_argument("Invalid MON-VER string");
+            v.push_back(static_cast<char>(x));
+        }
+        return v;
+    };
+    r.software=str(0,30);r.hardware=str(30,10);
+    for(std::size_t i=40;i<f.payload.size();i+=30)r.extensions.push_back(str(i,30));
+    return r;
+}
+/**
+ * \n *
+ * @brief Identify the message by class and ID.\n *
+ * @param f UBX frame.\n *
+ * @return ID match.\n
+ */\nbool is_ack(const UbxFrame& f) noexcept {return f.id.message_class==5 && f.id.message_id<=1;}
+/**
+ * @brief Decode ACK-ACK/NAK.
+ * @param f Validated frame.
+ * @param source_id Log identity.
+ * @return Acknowledgement evidence.
+ */
+AckResult decode_ack(const UbxFrame& f,const std::string& source_id) {
+    if(!is_ack(f)||f.payload.size()!=2||source_id.empty())throw std::invalid_argument("Invalid ACK");
+    return {{source_id,f.byte_offset,std::nullopt},f.id.message_id==1,{f.payload[0],f.payload[1]}};
+}
+/**
+ * \n *
+ * @brief Identify the message by class and ID.\n *
+ * @param f UBX frame.\n *
+ * @return ID match.\n
+ */\nbool is_cfg_valget(const UbxFrame& f) noexcept {return f.id.message_class==6&&f.id.message_id==0x8b;}
+/**
+ * @brief Parse VALGET records using key storage size, preserving raw bytes.
+ * @param f Validated frame.
+ * @param source_id Log identity.
+ * @return Configuration query or response.
+ */
+CfgValgetResult decode_cfg_valget(const UbxFrame& f,const std::string& source_id) {
+    if(!is_cfg_valget(f)||f.payload.size()<4||source_id.empty())throw std::invalid_argument("Invalid CFG-VALGET");
+    const UbxPayloadView p(f.payload);CfgValgetResult r;
+    r.source={source_id,f.byte_offset,std::nullopt};r.version=p.u1(0);r.layer=p.u1(1);r.position=p.u2(2);
+    if(r.version>1)throw std::invalid_argument("Unsupported CFG-VALGET version");
+    // Retain requested layer even if invalid: a captured request may be NAKed.
+    for(std::size_t i=4;i<p.size();) {
+        if(p.size()-i<4||r.items.size()>=64)throw std::invalid_argument("Invalid CFG-VALGET key count or length");
+        CfgValue v;v.key=p.u4(i);i+=4;
+        switch(v.key) {
+        case 0x30210001:v.name="CFG-RATE-MEAS";break;
+        case 0x30210002:v.name="CFG-RATE-NAV";break;
+        case 0x20210003:v.name="CFG-RATE-TIMEREF";break;
+        case 0x20210004:v.name="CFG-RATE-NAV_PRIO";break;
+        case 0x40520001:v.name="CFG-UART1-BAUDRATE";break;
+        default:break;
+        }
+        if(r.version==1) {
+            const unsigned size_id=(v.key>>28)&7u;
+            const std::size_t width=size_id==1||size_id==2?1:size_id==3?2:size_id==4?4:size_id==5?8:0;
+            if(!width||p.size()-i<width)throw std::invalid_argument("Invalid CFG-VALGET value width");
+            std::uint64_t bits=0;
+            for(std::size_t j=0;j<width;++j){const auto b=p.u1(i+j);v.bytes.push_back(b);bits|=std::uint64_t(b)<<(8*j);}
+            v.raw_bits=bits;i+=width;
+        }
+        r.items.push_back(std::move(v));
     }
     return r;
 }
