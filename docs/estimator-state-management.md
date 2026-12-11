@@ -64,7 +64,7 @@ For a first implementation, support RTS over segments with a consistent state se
 
 ## 9. Deferred
 
-Final identifiers, concrete C++ signatures, backend factorization details, initialization strategies, noise parameters, ambiguity acceptance tests, storage format and full dynamic/manifold smoothing are implementation or later design decisions. The architecture does not imply any algorithms have been implemented or tested.
+KF and RTS backends, ambiguity acceptance tests, initialization strategies, storage format, and full dynamic/manifold smoothing remain later design and implementation work. The generic whitened WLS kernel and the GPS SPP, Doppler, and sequential position/velocity adapters are implemented and tested. See Phase 1.6 below. This sequential-filter design is not an EKF or a smoother.
 
 ## Phase 1.6 initial WLS adapter
 

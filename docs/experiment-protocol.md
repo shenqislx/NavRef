@@ -1,6 +1,6 @@
 # Configuration and Experiment Protocol
 
-Status: accepted design v0.2. All interface names and example keys are provisional until coding conventions are finalized.
+Status: accepted design v0.2. Coding conventions are accepted. Schema v1 and the commands in Phase 0.5 and Phase 1.8b1 are the operational experiment interface. Other keys in this document remain design until a later schema accepts them.
 
 ## Purpose
 
@@ -45,11 +45,15 @@ output:
 
 ## 2. CLI and experiment workflow
 
-Initial commands are conceptual:
-- navref validate --config FILE: validate config and input availability without estimation.
-- navref inspect --config FILE: inspect decoded observation coverage, time alignment, signal counts and data-quality issues.
+Implemented commands:
+- navref validate --config FILE: validate config and input availability. File format is not decoded.
+- navref inspect --config FILE: report role, size, and SHA-256. Measurement contents are not decoded.
+- navref prepare --config FILE: write experiment metadata. No solver runs.
+- navref sensor-audit --input FILE --output-dir DIR: export native GNSS/IMU timing diagnostics. See [sensor timing assessment](sensor-timing-assessment.md).
+
+Design commands:
 - navref solve --config FILE: execute one configured estimation pipeline.
-- navref evaluate --run RUN_DIR --reference REF: evaluate an existing run without altering its estimator outputs.
+- navref evaluate --run RUN_DIR --reference REF: evaluate an existing run without altering its estimator outputs. Decoded inspection of coverage, time alignment, and signal counts belongs with this later integration, not with the current inspect command.
 
 Python analysis scripts consume versioned output files. Start with a single CLI and individual commands rather than building a workflow engine. Separate input inspection from solution evaluation. A solve may include smoothing when explicitly configured. Default output directories are unique or explicitly specified; refuse accidental overwrite. Use an in-progress directory or run status and mark complete only after required output files are finalized. Failed runs retain diagnostic logs and a failed manifest, not a misleading successful trajectory.
 
@@ -113,11 +117,11 @@ Use configurable levels (error, warning, info, debug, trace), structured context
 
 ## Deferred implementation decisions
 
-Exact YAML keys/defaults, CLI names, output field dictionaries, manifest canonicalization, hash library, logging library, binary history format and metric thresholds will be finalized when the corresponding modules are implemented. The implemented subset is described below; full experiment execution and navigation output schemas remain deferred.
+Schema v1 keys, the implemented CLI commands, PicoSHA2 input hashing, manifest canonicalization, and the JSON-line logger are fixed in Phase 0.5 below. Trajectory and quality field dictionaries, binary filter history, and metric thresholds remain open with the solve and evaluate commands.
 
 ## Phase 0.5 implementation
 
-- Schema v1 accepts only the initial GPS L1 C/A pseudorange + Doppler, SPP/WLS setup. The solver is not implemented. Required fields: schema_version, input.rover, input.navigation and output.directory. Optional fields: gnss selections/elevation mask, estimator selections, output.reference_point and output.log_level. Unknown or duplicate keys and unsupported selections fail. Other sections of the planned schema remain unsupported. Elevation mask defaults to 10 degrees, in [0,90). YAML scalar conversion is used; scalar spelling 1 is required for schema_version. The example in configs/spp.example.yaml is the implemented schema; the conceptual example above includes future diagnostic fields not yet accepted.
+- Schema v1 accepts only the initial GPS L1 C/A pseudorange + Doppler, SPP/WLS setup. validate, inspect, and prepare do not call the library SPP or Doppler solvers. Required fields: schema_version, input.rover, input.navigation and output.directory. Optional fields: gnss selections/elevation mask, estimator selections, output.reference_point and output.log_level. Unknown or duplicate keys and unsupported selections fail. Other sections of the planned schema remain unsupported. Elevation mask defaults to 10 degrees, in [0,90). YAML scalar conversion is used; scalar spelling 1 is required for schema_version. The example in configs/spp.example.yaml is the implemented schema; the conceptual example above includes future diagnostic fields not yet accepted.
 - validate checks configuration and nonempty readable regular files, not data format. inspect hashes inputs, not measurement contents. prepare creates the specified new directory and records metadata only. The CLI accepts --output-dir and --log-level for prepare; YAML paths are relative to the config file, CLI paths relative to the current working directory.
 - Input hashing uses PicoSHA2 with bounded 32 KiB chunks. The byte count and file size must agree; same-size concurrent modification is not reliably detected. Inputs must be immutable. The input format is the configured expectation, not a decoded fact.
 - The effective configuration is serialized as JSON syntax (valid YAML 1.2) into config.yaml. The ordered input identity records and canonical JSON configuration, excluding path locators and log verbosity, form the fingerprint together with recorded build metadata. The fingerprint schema is versioned. It is not an exact executable or source fingerprint. Git revision/dirty status are captured at configure time and may become stale after source edits; compiler, platform, build type and declared dependency versions are recorded, but full flags, exact source snapshot, resolved dependency commits and executable hash are not yet captured. Source reproducibility is explicitly not_verified.
@@ -126,13 +130,13 @@ Exact YAML keys/defaults, CLI names, output field dictionaries, manifest canonic
 
 Phase 1.1 adds reusable UBX framing independently of experiment inspection. The inspect CLI continues to identify files by hash until decoded inspection is integrated. No format or navigation validity is implied by preparation.
 
-## Planned offline product provenance and comparisons
+## Offline product provenance and comparisons
 
-When auxiliary atmosphere or precise products are implemented, extend the strict schema and manifest together. Record input file hashes, product family/analysis center, product epoch coverage, final/rapid classification, time/frame/bias reference, effective interpolation and mapping settings, selected provider, gap/fallback policy, and whether future products/observations were used. Offline products are allowed even if published after recording; causal replay is a distinct experiment mode. Compare broadcast-only, final GIM, dual-frequency forward, and hybrid offline-smoothed paths on common epochs with correction availability/uncertainty, residuals and independent trajectory metrics. Report coverage differences and failure/degradation counts. No new config keys are accepted by the existing schema until their implementation lands.
+The GIM, dual-frequency ionosphere, SP3/CLK, and Bias-SINEX libraries exist. Extend the strict schema and manifest together before an experiment run can select them. Record input file hashes, product family/analysis center, product epoch coverage, final/rapid classification, time/frame/bias reference, effective interpolation and mapping settings, selected provider, gap/fallback policy, and whether future products/observations were used. Offline products are allowed even if published after recording; causal replay is a distinct experiment mode. Compare broadcast-only, final GIM, dual-frequency forward, and hybrid offline-smoothed paths on common epochs with correction availability/uncertainty, residuals and independent trajectory metrics. Report coverage differences and failure/degradation counts. No new config keys are accepted by schema v1.
 
-## Planned session product mode and coverage policy (Phase 1.5.3)
+## Session product mode and coverage policy (Phase 1.5.3)
 
-Extend the strict schema with two orbit/clock product modes only: Broadcast and Precise Orbit & Clock. Choose the mode and compatible datum before estimator initialization and keep them immutable for the run. No cross-mode substitution; use a separate run to compare modes. Exact keys and defaults are deferred until implementation. Validate inputs and compatible clock/bias references; record product identities/hashes, coverage gaps, rejected epochs, numerical failures and same-mode continuity events. Missing coverage excludes affected rows; the estimator decides whether the surviving rows support an update. Label prediction-only output separately. Test missing SP3/CLK/bias data, incompatible datums, interpolation gaps, Broadcast and Precise independently, and same-mode resumption. Compare separate runs over common epochs against independent reference data. These configuration fields are not accepted by the current schema.
+EpochProductSelector implements two library modes, Broadcast and Precise Orbit & Clock. Extend schema v1 before a configured run can select one. Choose the mode and compatible datum before estimator initialization and keep them immutable for the run. No cross-mode substitution; use a separate run to compare modes. Exact YAML keys and defaults are not in schema v1. Validate inputs and compatible clock/bias references; record product identities/hashes, coverage gaps, rejected epochs, numerical failures and same-mode continuity events. Missing coverage excludes affected rows; the estimator decides whether the surviving rows support an update. Label prediction-only output separately. Test missing SP3/CLK/bias data, incompatible datums, interpolation gaps, Broadcast and Precise independently, and same-mode resumption. Compare separate runs over common epochs against independent reference data. These configuration fields are not accepted by the current schema.
 
 ## Epoch product selection status
 
