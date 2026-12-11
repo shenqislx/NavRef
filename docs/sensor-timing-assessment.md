@@ -8,14 +8,14 @@ Optionally pass `--capture-config capture.json` (JSON object containing user-att
 
     {"firmware_version":"record exact MON-VER output","capture_mode":"static","baud_rate":460800}
 
-Use a new/empty output directory, one immutable receiver log per file. Capture RXM-RAWX, ESF-RAW, ESF-MEAS, ESF-STATUS, NAV-STATUS and NAV-TIMEGPS; optionally NAV2-TIMEGPS, NAV-PVT/NAV2-PVT, NAV-ATT, ESF-INS and ESF-ALG for dynamics and alignment. Record firmware, interface, output rates, priority mode, power cycles and sensor time-tag configuration (including CFG-SFCORE-SEN_TTAG_FACT and CFG-SFCORE-SEN_TTAG_MAX when available). Record 15–30 minutes static outdoors after time acquisition plus a separate cold-start recording. For dynamic capture, rigidly mount the module, repeat straight acceleration/braking and turns under open sky. Avoid interface saturation. Host monotonic arrival timestamps or external hardware timing evidence are useful but are not present in raw UBX byte order.
+Use a new/empty output directory, one immutable receiver log per file. Capture RXM-RAWX, ESF-RAW, ESF-MEAS, ESF-STATUS, NAV-STATUS and NAV-CLOCK; optionally NAV-PVT/NAV2-PVT, NAV-ATT, ESF-INS and ESF-ALG for dynamics and alignment. Record firmware, interface, output rates, priority mode, power cycles and sensor time-tag configuration (including CFG-SFCORE-SEN_TTAG_FACT and CFG-SFCORE-SEN_TTAG_MAX when available). Record 15–30 minutes static outdoors after time acquisition plus a separate cold-start recording. For dynamic capture, rigidly mount the module, repeat straight acceleration/braking and turns under open sky. Avoid interface saturation. Host monotonic arrival timestamps or external hardware timing evidence are useful but are not present in raw UBX byte order.
 
-## Outputs (schema 2)
+## Outputs (schema 3)
 
 | File | Meaning |
 | --- | --- |
 | sensor_samples.csv | Per RAW/MEAS word, original type/bits, units/compatibility, raw tick, optional local calibrated tag, candidate domain and axis segment IDs. |
-| gnss_time.csv | RAWX approximate GPST, TIMEGPS week/iTOW/fTOW and validity, reported GPST, tAcc, candidate stream segment ID. |
+| gnss_time.csv | RAWX approximate GPST and optional legacy TIMEGPS fields, candidate stream segment ID. |
 | sensor_frames.csv | Per-frame distinct/repeated axes, complete tag span, gyro and accel three-axis span and median difference when available. |
 | sensor_epochs.csv | Exact native-tag groups across UBX frames within one domain candidate segment, six axis counts and first/last offsets. Not a fused IMU sample. |
 | raw_meas_association.csv | Complete six-axis signature candidates per MEAS provider, both segment IDs/ticks/offsets, categorical evidence or rejection reason. |
@@ -27,10 +27,13 @@ Use a new/empty output directory, one immutable receiver log per file. Capture R
 | navigation_attitude.csv | NAV-ATT iTOW/group, angles, independent validity and reported accuracy. |
 | ins_dynamics.csv | ESF-INS iTOW/group, compensated vehicle rates and gravity-free accelerations, validity. Not raw specific force. |
 | sensor_alignment.csv | ESF-ALG iTOW/group, installation angles, status and error flags. |
+| receiver_clock.csv | NAV-CLOCK native iTOW, candidate segment, signed clock bias (ns), signed drift (ns/s), time accuracy (ns), frequency accuracy (ps/s). |
+| nmea_fix.csv | RMC/GGA native UTC, raw two-digit date, position/quality/status, speed in m/s, course, heights and original sentence. |
+| receiver_configuration.csv | MON-VER poll/strings/extensions, ACK-ACK/NAK referenced IDs, CFG-VALGET query/response layer, position, keys, widths and raw value bits. |
 | diagnostics.csv | Decode and wire-gap events, reset/startup evidence, ESF fusion/sensor status, NAV status, explicit unresolved sync state. |
 | audit_summary.json | Input SHA256/size/path, configure-time build provenance, capture metadata and hash, coverage and reader/decode counts, audit/sync status. |
 
-The exit code is 0 for Success (basic coverage and clean reader/decode integrity), 3 for PartialData, 2 for NoUsableData, 1 for execution/input/output failure. All coverage outcomes retain diagnostic files; no code asserts synchronization. Success requires a positive interval within one RAWX segment and one TIMEGPS stream segment and at least two complete unique native-tag groups in one sensor domain segment, with no reader/decode defects. RAWX time coverage is not proof of valid satellite measurements. Neither coverage nor a clean file proves usable IMU time mapping.
+The exit code is 0 for Success (basic coverage and clean reader/decode integrity), 3 for PartialData, 2 for NoUsableData, 1 for execution/input/output failure. All coverage outcomes retain diagnostic files; no code asserts synchronization. Success requires a positive interval within one RAWX segment and one NAV-CLOCK native iTOW segment and at least two complete unique native-tag groups in one sensor domain segment, with no reader/decode defects. RAWX time coverage is not proof of valid satellite measurements. Neither coverage nor a clean file proves usable IMU time mapping.
 
 ## Candidate boundaries and association
 
@@ -40,10 +43,14 @@ RAW/MEAS associations compare the six original 24-bit measurement fields in XYZ 
 
 Window labels use RAWX messages as file-order boundaries, not synchronized sensor events. Do not interpret native span ratios as calibrated drift or latency. Samples before a valid RAWX label or after an invalidation and before the next valid label remain in the native exports but are omitted from window statistics. Interval summaries use nearest-rank quantiles, population standard deviation, median absolute deviation about the interval median, and short/long counts relative to half/1.5 times that median. Tick quantization is not physical sampling jitter. The implementation retains native intervals and exact-tag/signature indices in memory (memory scales with recording length); start with the recommended short logs.
 
-RAW sTtag unit is not specified in LAP 1.50; do not transfer the documented default 1 ms/tick for internal MEAS to RAW. Numeric time quality, navigation group, sensor compatibility and unit fields follow the enum order in the public headers. No absolute time is assigned to navigation messages other than TIMEGPS; no PVT matching across groups. ESF-INS and primary fused PVT are receiver baselines, not independent synchronization truth.
+RAW sTtag unit is not specified in LAP 1.50; do not transfer the documented default 1 ms/tick for internal MEAS to RAW. Numeric time quality, navigation group, sensor compatibility and unit fields follow the enum order in the public headers. NAV-CLOCK does not carry GPS week; no absolute time is assigned to it. Optional legacy TIMEGPS retains its decoded time; no PVT matching across groups. ESF-INS and primary fused PVT are receiver baselines, not independent synchronization truth.
 
 ## Next step
 
-Use justified independent event pairs (unwrapped sensor tick, GPST of corresponding physical event) to estimate scale, offset and residual uncertainty per validated clock segment. A clean native audit and RAW/MEAS candidates can inform this process; NAV-TIMEGPS alone is not an IMU time anchor. Static logs constrain cadence/continuity; dynamic logs can constrain relative lag with independent GNSS motion evidence and explicit mounting, lever arm and filter delay. ChronosClockMapper applies an already calibrated affine mapping. No absolute sync pass/fail before evidence exists.
+Use justified independent event pairs (unwrapped sensor tick, GPST of corresponding physical event) to estimate scale, offset and residual uncertainty per validated clock segment. A clean native audit and RAW/MEAS candidates can inform this process; NAV-CLOCK alone is not an IMU time anchor. Static logs constrain cadence/continuity; dynamic logs can constrain relative lag with independent GNSS motion evidence and explicit mounting, lever arm and filter delay. ChronosClockMapper applies an already calibrated affine mapping. No absolute sync pass/fail before evidence exists.
 
 References: F9 LAP 1.50 Interface Description sections 3.11.3–4, 3.15.23, 3.16.17; ZED-F9K Integration Manual sections 3.2.5.2 and 3.2.7.6.
+
+## Mixed log handling
+
+The audit consumes UBX and checksum-valid NMEA in wire order. Valid unhandled NMEA sentences do not constitute missing bytes or clock resets. Invalid NMEA candidates are counted and resynchronization retains following UBX frames; malformed RMC/GGA semantic fields are reported. RMC/GGA fields retain absent values, native UTC and reported fix validity without inferring GPS week, date century, datum or association with UBX navigation solutions. GGA ellipsoidal height is MSL height plus geoid separation when both are present. NAV-CLOCK replaces TIMEGPS as required timing evidence; its clock estimates are receiver diagnostics, not sensor-to-GPST calibration. A valid iTOW is only an in-range native tag, not proof of valid absolute time. Legacy NAV/NAV2-TIMEGPS remains decodable, but is optional and not required for coverage. MON-VER, ACK and CFG-VALGET evidence remains in file order; no acknowledgement is paired with a command automatically. VALGET width is derived from the key storage size; unknown keys retain raw bits without guessing signedness, float representation or scale. A limited named catalog covers selected rate/UART settings; other configuration keys are retained by ID. Capture JSON remains user-attested and is not silently overwritten by the received configuration evidence. RTCM framing is not supported by this mixed reader.

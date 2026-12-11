@@ -67,7 +67,9 @@ UbxFrame make_rawx(std::uint8_t count = 1) {
     return frame;
 }
 
-/** @brief Verify header, native time, observation values, flags, scale and provenance. */
+/**
+ * @brief Verify header, native time, observation values, flags, scale and provenance.
+ */
 TEST(Rawx, DecodeEpochAndMeasurement) {
     const auto frame = make_rawx();
     ASSERT_TRUE(is_rawx(frame));
@@ -117,7 +119,9 @@ TEST(Rawx, DecodeEpochAndMeasurement) {
     EXPECT_EQ(result.records[0].pseudorange_std_code, 0xa3);
 }
 
-/** @brief Verify all catalog signals against documented UBX identifier pairs. */
+/**
+ * @brief Verify all catalog signals against documented UBX identifier pairs.
+ */
 TEST(Rawx, SignalMapping) {
     struct Case { std::uint8_t system; std::uint8_t signal; SignalId expected; };
     const Case cases[] = {
@@ -148,7 +152,9 @@ TEST(Rawx, SignalMapping) {
     }
 }
 
-/** @brief Verify unsupported codes and unknown satellite identities remain traceable. */
+/**
+ * @brief Verify unsupported codes and unknown satellite identities remain traceable.
+ */
 TEST(Rawx, UnsupportedIdentitiesAndGlonassChannel) {
     auto frame = make_rawx(5);
     const std::array<std::array<std::uint8_t,4>,5> ids{{
@@ -176,7 +182,9 @@ TEST(Rawx, UnsupportedIdentitiesAndGlonassChannel) {
     EXPECT_EQ(result.records[4].signal_id, 22);
 }
 
-/** @brief Verify the UBX Table 2 satellite ranges, independent of NMEA and single-svid numbering. */
+/**
+ * @brief Verify the UBX Table 2 satellite ranges, independent of NMEA and single-svid numbering.
+ */
 TEST(Rawx, UbxSatelliteNumberBoundaries) {
     struct Case {
         std::uint8_t gnss_id;
@@ -219,7 +227,9 @@ TEST(Rawx, UbxSatelliteNumberBoundaries) {
     }
 }
 
-/** @brief Verify all deliberately unsupported Table 4 signals retain their native identity. */
+/**
+ * @brief Verify all deliberately unsupported Table 4 signals retain their native identity.
+ */
 TEST(Rawx, UnsupportedTable4Signals) {
     struct Case {
         std::uint8_t gnss_id;
@@ -256,7 +266,9 @@ TEST(Rawx, UnsupportedTable4Signals) {
     }
 }
 
-/** @brief Verify receiver-applied corrections are not repeated when decoding GLONASS RAWX. */
+/**
+ * @brief Verify receiver-applied corrections are not repeated when decoding GLONASS RAWX.
+ */
 TEST(Rawx, PreserveReceiverCorrectedMeasurements) {
     auto frame = make_rawx();
     frame.payload[36] = 6;
@@ -274,7 +286,9 @@ TEST(Rawx, PreserveReceiverCorrectedMeasurements) {
     EXPECT_EQ(observation.carrier_phase_cycles.value, 117432100.5);
 }
 
-/** @brief Verify flags do not erase raw measurements or conflate phase and Doppler validity. */
+/**
+ * @brief Verify flags do not erase raw measurements or conflate phase and Doppler validity.
+ */
 TEST(Rawx, InvalidMeasurementsAndHalfCycle) {
     auto frame = make_rawx(2);
     frame.payload[46] = 0;
@@ -299,7 +313,9 @@ TEST(Rawx, InvalidMeasurementsAndHalfCycle) {
     EXPECT_FALSE(b.carrier_phase_cycles.has_valid_stddev());
 }
 
-/** @brief Verify receiver time uncertainty and malformed native timestamps remain explicit. */
+/**
+ * @brief Verify receiver time uncertainty and malformed native timestamps remain explicit.
+ */
 TEST(Rawx, TimePolicy) {
     auto frame = make_rawx(0);
     frame.payload[12] = 0;
@@ -327,7 +343,9 @@ TEST(Rawx, TimePolicy) {
     EXPECT_EQ(*result.epoch.measurement_time.gpst, GnssTime::from_week_tow(2401, 0));
 }
 
-/** @brief Verify malformed headers, lengths and unsupported versions fail explicitly. */
+/**
+ * @brief Verify malformed headers, lengths and unsupported versions fail explicitly.
+ */
 TEST(Rawx, RejectMalformedMessages) {
     auto frame = make_rawx();
     frame.id.message_id = 0x14;
@@ -347,7 +365,9 @@ TEST(Rawx, RejectMalformedMessages) {
     EXPECT_THROW(static_cast<void>(decode_rawx(make_rawx(), "", "s")), std::invalid_argument);
 }
 
-/** @brief Verify empty epochs and maximum measurement count are representable. */
+/**
+ * @brief Verify empty epochs and maximum measurement count are representable.
+ */
 TEST(Rawx, EmptyAndMaximumEpoch) {
     const auto empty = decode_rawx(make_rawx(0), "r", "s");
     EXPECT_TRUE(empty.epoch.observations.empty());

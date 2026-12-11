@@ -51,7 +51,9 @@ std::istringstream make_stream(const Bytes& bytes) {
     return std::istringstream(std::string(bytes.begin(), bytes.end()), std::ios::binary);
 }
 
-/** @brief Verify independently specified ACK-ACK bytes and exact offsets. */
+/**
+ * @brief Verify independently specified ACK-ACK bytes and exact offsets.
+ */
 TEST(UbxReader, KnownFrameAndOffset) {
     auto stream = make_stream({0x00, 0xb5, 0xb5, 0x62, 0x05, 0x01, 0x02, 0x00,
                                0x06, 0x01, 0x0f, 0x38});
@@ -68,7 +70,9 @@ TEST(UbxReader, KnownFrameAndOffset) {
     EXPECT_EQ(reader.stats().bytes_read, 12u);
 }
 
-/** @brief Verify valid frames keep embedded sync bytes, empty payloads and unknown IDs. */
+/**
+ * @brief Verify valid frames keep embedded sync bytes, empty payloads and unknown IDs.
+ */
 TEST(UbxReader, BackToBackAndEmbeddedPreamble) {
     auto bytes = make_frame(0xff, 0xfe, {0xb5, 0x62, 0x00});
     const auto second_offset = bytes.size();
@@ -88,7 +92,9 @@ TEST(UbxReader, BackToBackAndEmbeddedPreamble) {
     EXPECT_EQ(reader.stats().discarded_bytes, 0u);
 }
 
-/** @brief Verify checksum failure does not discard a subsequent valid frame. */
+/**
+ * @brief Verify checksum failure does not discard a subsequent valid frame.
+ */
 TEST(UbxReader, ChecksumFailureRecovery) {
     auto bytes = make_frame(1, 2, {3, 4});
     bytes.back() ^= 1;
@@ -106,7 +112,9 @@ TEST(UbxReader, ChecksumFailureRecovery) {
     EXPECT_EQ(reader.stats().discarded_bytes, offset);
 }
 
-/** @brief Verify recovery from a corrupted length that reaches end of stream. */
+/**
+ * @brief Verify recovery from a corrupted length that reaches end of stream.
+ */
 TEST(UbxReader, CorruptLengthRecoversBufferedFrame) {
     Bytes bytes{0xb5, 0x62, 0x01, 0x02, 0xff, 0xff};
     const auto good = make_frame(2, 0x15, {9});
@@ -121,7 +129,9 @@ TEST(UbxReader, CorruptLengthRecoversBufferedFrame) {
     EXPECT_FALSE(reader.next());
 }
 
-/** @brief Verify a configurable payload cap rejects oversized candidates. */
+/**
+ * @brief Verify a configurable payload cap rejects oversized candidates.
+ */
 TEST(UbxReader, OversizedCandidate) {
     Bytes bytes{0xb5, 0x62, 1, 2, 0x10, 0};
     const auto good = make_frame(1, 7, {});
@@ -135,7 +145,9 @@ TEST(UbxReader, OversizedCandidate) {
     EXPECT_FALSE(reader.next());
 }
 
-/** @brief Verify empty, incomplete header and incomplete payload inputs terminate cleanly. */
+/**
+ * @brief Verify empty, incomplete header and incomplete payload inputs terminate cleanly.
+ */
 TEST(UbxReader, TruncationAndRepeatedEof) {
     for (const auto& bytes : {Bytes{}, Bytes{0xb5}, Bytes{0xb5, 0x62, 0x01},
                              Bytes{0xb5, 0x62, 1, 2, 3, 0, 1}}) {
@@ -149,7 +161,9 @@ TEST(UbxReader, TruncationAndRepeatedEof) {
     }
 }
 
-/** @brief Verify the maximum legal UBX payload length is decoded without narrowing. */
+/**
+ * @brief Verify the maximum legal UBX payload length is decoded without narrowing.
+ */
 TEST(UbxReader, MaximumPayload) {
     const Bytes payload(65535, 0x42);
     auto stream = make_stream(make_frame(0x02, 0x15, payload));
@@ -161,7 +175,9 @@ TEST(UbxReader, MaximumPayload) {
     EXPECT_EQ(reader.stats().bytes_read, 65543u);
 }
 
-/** @brief Verify non-EOF read errors and invalid limits are explicit failures. */
+/**
+ * @brief Verify non-EOF read errors and invalid limits are explicit failures.
+ */
 TEST(UbxReader, InvalidStreamAndLimit) {
     std::istringstream stream;
     EXPECT_THROW(UbxReader(stream, 65536), std::invalid_argument);
@@ -170,7 +186,9 @@ TEST(UbxReader, InvalidStreamAndLimit) {
     EXPECT_THROW(static_cast<void>(reader.next()), std::runtime_error);
 }
 
-/** @brief Verify unaligned little-endian unsigned and signed integer decoding. */
+/**
+ * @brief Verify unaligned little-endian unsigned and signed integer decoding.
+ */
 TEST(UbxPayload, IntegerFields) {
     const Bytes bytes{0xff, 0x34, 0x12, 0x00, 0x80, 0x78, 0x56, 0x34, 0x12,
                       0x00, 0x00, 0x00, 0x80,
@@ -187,7 +205,9 @@ TEST(UbxPayload, IntegerFields) {
     EXPECT_EQ(view.i8(13), std::numeric_limits<std::int64_t>::min());
 }
 
-/** @brief Verify IEEE-754 fields and nonfinite bit patterns remain representable. */
+/**
+ * @brief Verify IEEE-754 fields and nonfinite bit patterns remain representable.
+ */
 TEST(UbxPayload, RealFields) {
     const Bytes bytes{0x00, 0x00, 0xc0, 0x3f, 0x00, 0x00, 0x00, 0x00,
                       0x00, 0x00, 0x04, 0xc0, 0x00, 0x00, 0x80, 0x7f,
@@ -199,7 +219,9 @@ TEST(UbxPayload, RealFields) {
     EXPECT_TRUE(std::isnan(view.r4(16)));
 }
 
-/** @brief Verify truncated fields and extreme offsets fail without overflow. */
+/**
+ * @brief Verify truncated fields and extreme offsets fail without overflow.
+ */
 TEST(UbxPayload, BoundsCheck) {
     const Bytes bytes{1, 2, 3};
     const UbxPayloadView view(bytes);

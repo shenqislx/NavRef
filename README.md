@@ -49,7 +49,7 @@ Static libraries:
 
 `validate` checks the schema and that configured inputs exist and are readable. `inspect` reports role, size, and SHA-256. `prepare` creates a new output directory with `config.yaml`, `manifest.json`, and `run.log`. Status `prepared` means metadata only. These three commands leave the file bytes undecoded and do not call the solvers.
 
-`sensor-audit` decodes one UBX recording into native GNSS and IMU timing diagnostics. See [sensor timing assessment](docs/sensor-timing-assessment.md). Exit status reports whether native timestamps cover the audit checks. Clock calibration and a position solution are later steps.
+`sensor-audit` decodes one mixed UBX/NMEA recording into native GNSS and IMU timing diagnostics. See [sensor timing assessment](docs/sensor-timing-assessment.md). Exit status reports whether native timestamps cover the audit checks. Clock calibration and a position solution are later steps.
 
 Library entry points `solve_pseudorange_position_epoch`, `solve_doppler_velocity_epoch`, and `solve_position_velocity_epoch` are covered by unit tests. The experiment schema does not invoke them.
 
@@ -64,7 +64,7 @@ Library entry points `solve_pseudorange_position_epoch`, `solve_doppler_velocity
 
 - UBX binary framing, checksum validation, source offsets, and safe little-endian payload access.
 - RXM-RAWX v1 epochs, including multi-GNSS signal identities, receiver-local time, and tracking metadata.
-- Primary NAV-PVT, secondary NAV2-PVT, NAV-ATT, NAV-STATUS, NAV/NAV2-TIMEGPS, and all six F9 LAP 1.50 ESF message IDs. Payload types live in `include/navref/io/ubx_protocol.hpp`.
+- Primary NAV-PVT, secondary NAV2-PVT, NAV-ATT, NAV-STATUS, NAV-CLOCK, optional legacy NAV/NAV2-TIMEGPS, MON-VER, ACK-ACK/NAK, CFG-VALGET, and all six F9 LAP 1.50 ESF message IDs. Payload types live in `include/navref/io/ubx_protocol.hpp`.
 - RINEX 3.04/3.05 and 4.00–4.02 GPS LNAV, plus RINEX 4 GPS CNAV/CNV2 with optional TGD/ISC. Mixed non-GPS records are skipped. RINEX ION/STO/EOP records are not decoded.
 
 - Oracle GPS LNAV/CNAV/CNV2 broadcast position, analytic ECEF velocity, common clock and drift, LNAV-first selection, optional CNAV orbit fallback, and independent L5 signal bias and health.
@@ -168,3 +168,5 @@ Design documents distinguish accepted conventions from later phases. The mathema
 NavRef is licensed under the [BSD 3-Clause License](LICENSE).
 
 Third-party libraries and incorporated source code remain subject to their respective licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
+
+RMC/GGA NMEA records are supported by the mixed audit reader and separate NMEA semantic decoder. NAV-CLOCK is required in place of TIMEGPS for audit coverage. Schema 3 adds receiver_clock.csv, nmea_fix.csv and receiver_configuration.csv.

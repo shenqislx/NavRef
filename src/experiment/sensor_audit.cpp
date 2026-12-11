@@ -546,7 +546,11 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                 out.gnss<<",,,";cell(out.gnss,t);out.gnss<<','<<int(e.measurement_time.quality)<<','
                     <<unsigned(x.receiver_status)<<','<<reset<<",,"<<e.observations.size()<<',';
                 cell(out.gnss,id);out.gnss<<'\n';
-                if(reset)event(out.diagnostics,f->byte_offset,"RAWX_CLOCK_RESET","GNSS boundary; sensor reset not inferred");
+                if(reset) {
+                    a.series["NAV-CLOCK:itow_ms"].cut("rawx_clock_reset");
+                    a.series["NAV-CLOCK:itow_ms"].unit="ms";
+                    event(out.diagnostics,f->byte_offset,"RAWX_CLOCK_RESET","GNSS boundary; sensor reset not inferred");
+                }
             } else if(is_nav_clock(*f)) {
                 const auto x=decode_nav_clock(*f,receiver_id,source_id);++a.result.clock_frames;
                 const auto tick=x.measurement_time.native_tick;

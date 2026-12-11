@@ -8,22 +8,41 @@ namespace navref::io {
 namespace {
 constexpr double deg=0.017453292519943295769;
 
-/** @brief Write a little-endian integer. @param f Frame. @param o Offset. @param v Bits. @param n Width. */
+/**
+ * @brief Write a little-endian integer.
+ * @param f Frame.
+ * @param o Offset.
+ * @param v Bits.
+ * @param n Width.
+ */
 void put(UbxFrame& f,std::size_t o,std::uint32_t v,std::size_t n=4) {
     for(std::size_t i=0;i<n;++i) f.payload.at(o+i)=static_cast<std::uint8_t>(v>>(8*i));
 }
 
-/** @brief Construct an empty synthetic message. @param cls Class. @param id ID. @param n Length. @return Frame. */
+/**
+ * @brief Construct an empty synthetic message.
+ * @param cls Class.
+ * @param id ID.
+ * @param n Length.
+ * @return Frame.
+ */
 UbxFrame frame(std::uint8_t cls,std::uint8_t id,std::size_t n) {
     return {{cls,id},42,std::vector<std::uint8_t>(n)};
 }
 
-/** @brief Encode a sensor word. @param type Sensor type. @param bits Data. @return Packed word. */
+/**
+ * @brief Encode a sensor word.
+ * @param type Sensor type.
+ * @param bits Data.
+ * @return Packed word.
+ */
 std::uint32_t word(std::uint8_t type,std::uint32_t bits) {
     return (static_cast<std::uint32_t>(type)<<24)|(bits&0xffffffu);
 }
 
-/** @brief Verify RAW 8-bit types, signed fields, independent timestamps and unknown types. */
+/**
+ * @brief Verify RAW 8-bit types, signed fields, independent timestamps and unknown types.
+ */
 TEST(Esf, RawSensorWords) {
     auto f=frame(0x10,3,4+6*8);
     const std::uint32_t words[]={word(5,-4096),word(13,0x800000),word(14,0x7fffff),
@@ -44,7 +63,9 @@ TEST(Esf, RawSensorWords) {
     f.payload.pop_back();EXPECT_THROW(static_cast<void>(decode_esf(f,"r","s")),std::invalid_argument);
 }
 
-/** @brief Verify optional MEAS count/tag, 6-bit type, wheel direction and malformed lengths. */
+/**
+ * @brief Verify optional MEAS count/tag, 6-bit type, wheel direction and malformed lengths.
+ */
 TEST(Esf, MeasSensorWords) {
     auto f=frame(0x10,2,24);put(f,0,123);
     put(f,4,(3u<<11)|8|4|2,2);put(f,6,321,2);
@@ -63,7 +84,9 @@ TEST(Esf, MeasSensorWords) {
     put(f,4,0,2);EXPECT_TRUE(std::get<EsfMeas>(decode_esf(f,"r","s").payload).measurements.empty());
 }
 
-/** @brief Verify ALG orientation fields and alignment flags, not navigation attitude. */
+/**
+ * @brief Verify ALG orientation fields and alignment flags, not navigation attitude.
+ */
 TEST(Esf, Alignment) {
     auto f=frame(0x10,0x14,16);put(f,0,1234);f.payload[4]=1;f.payload[5]=9;f.payload[6]=7;
     put(f,8,12345);put(f,12,-1234,2);put(f,14,-2345,2);
@@ -78,7 +101,9 @@ TEST(Esf, Alignment) {
     f.payload[4]=2;EXPECT_THROW(static_cast<void>(decode_esf(f,"r","s")),std::invalid_argument);
 }
 
-/** @brief Verify six independently valid compensated INS channels. */
+/**
+ * @brief Verify six independently valid compensated INS channels.
+ */
 TEST(Esf, VehicleDynamics) {
     auto f=frame(0x10,0x15,36);put(f,0,1|(1u<<8)|(1u<<10)|(1u<<12));put(f,8,456);
     const std::int32_t rates[]={-1000,2000,-3000},accels[]={123,-234,345};
@@ -95,7 +120,9 @@ TEST(Esf, VehicleDynamics) {
     f.payload[0]=0;EXPECT_THROW(static_cast<void>(decode_esf(f,"r","s")),std::invalid_argument);
 }
 
-/** @brief Verify fusion initialization and sensor faults with exact count validation. */
+/**
+ * @brief Verify fusion initialization and sensor faults with exact count validation.
+ */
 TEST(Esf, Status) {
     auto f=frame(0x10,0x10,24);put(f,0,604800000);f.payload[4]=2;
     f.payload[5]=2|(3<<2)|(2<<5);f.payload[6]=1;f.payload[12]=1;f.payload[15]=2;
@@ -114,7 +141,9 @@ TEST(Esf, Status) {
     f.payload[15]=2;f.payload[4]=1;EXPECT_THROW(static_cast<void>(decode_esf(f,"r","s")),std::invalid_argument);
 }
 
-/** @brief Verify command recognition and rejection of unknown IDs and poll-shaped payloads. */
+/**
+ * @brief Verify command recognition and rejection of unknown IDs and poll-shaped payloads.
+ */
 TEST(Esf, CommandAndMalformed) {
     auto f=frame(0x10,0x13,0);EXPECT_TRUE(is_esf(f));
     EXPECT_TRUE(std::holds_alternative<EsfResetAlg>(decode_esf(f,"r","s").payload));
@@ -128,7 +157,9 @@ TEST(Esf, CommandAndMalformed) {
     f=frame(0x10,0x13,0);EXPECT_THROW(static_cast<void>(decode_esf(f,"","s")),std::invalid_argument);
 }
 
-/** @brief Verify NAV-ATT angles, independent unavailable accuracy and native time. */
+/**
+ * @brief Verify NAV-ATT angles, independent unavailable accuracy and native time.
+ */
 TEST(NavAux, Attitude) {
     auto f=frame(1,5,32);put(f,0,99);put(f,8,-100000);put(f,12,200000);put(f,16,27000000);
     put(f,20,1000);put(f,24,0);put(f,28,500);
@@ -145,7 +176,9 @@ TEST(NavAux, Attitude) {
     f.payload.resize(31);EXPECT_THROW(static_cast<void>(decode_nav_att(f,"r","s")),std::invalid_argument);
 }
 
-/** @brief Verify NAV-STATUS bit positions and no inferred GPST. */
+/**
+ * @brief Verify NAV-STATUS bit positions and no inferred GPST.
+ */
 TEST(NavAux, Status) {
     auto f=frame(1,3,16);put(f,0,100);f.payload[4]=4;f.payload[5]=15;
     f.payload[6]=0xc3;f.payload[7]=0x93;put(f,8,4567);put(f,12,7654321);
@@ -159,7 +192,9 @@ TEST(NavAux, Status) {
     EXPECT_EQ(s.milliseconds_since_startup,7654321u);EXPECT_FALSE(s.measurement_time.resolved());
     f.payload.resize(17);EXPECT_THROW(static_cast<void>(decode_nav_status(f,"r","s")),std::invalid_argument);
 }
-/** @brief Check duplicate nonzero types including unknown IDs; zero placeholders remain legal. */
+/**
+ * @brief Check duplicate nonzero types including unknown IDs; zero placeholders remain legal.
+ */
 TEST(Esf, DuplicateMeasTypes) {
     auto f=frame(0x10,2,16);
     for(const auto type:{5,63,0}) {
@@ -176,7 +211,9 @@ TEST(Esf, DuplicateMeasTypes) {
     EXPECT_EQ(std::get<EsfRaw>(decode_esf(f,"r","s").payload).measurements.size(),2u);
 }
 
-/** @brief Distinguish supported, unknown, placeholder and unsupported message/type pairs. */
+/**
+ * @brief Distinguish supported, unknown, placeholder and unsupported message/type pairs.
+ */
 TEST(Esf, TypeCompatibility) {
     for(const auto type:{0,5,8,9,10,11,12,13,14,16,17,18,63}) {
         auto f=frame(0x10,2,12);put(f,8,word(static_cast<std::uint8_t>(type),1024));
@@ -205,7 +242,9 @@ TEST(Esf, TypeCompatibility) {
     EXPECT_EQ(static_cast<unsigned>(EsfSensorType::GyroscopeZ),5u);
 }
 
-/** @brief Keep receiver-local calibrated and provider-native sensor clocks separate. */
+/**
+ * @brief Keep receiver-local calibrated and provider-native sensor clocks separate.
+ */
 TEST(Esf, NativeClockIdentity) {
     auto f=frame(0x10,2,16);put(f,0,0xffffffffu);put(f,4,8|(1u<<11),2);
     put(f,6,7,2);put(f,8,word(5,1));put(f,12,123);
@@ -232,7 +271,9 @@ TEST(Esf, NativeClockIdentity) {
     EXPECT_FALSE(raw.measurements[0].sensor_time.resolved());
 }
 
-/** @brief Check fixed-angle usability, status/errors, protocol range endpoints and default safety. */
+/**
+ * @brief Check fixed-angle usability, status/errors, protocol range endpoints and default safety.
+ */
 TEST(Esf, AlignmentRangeAndStatus) {
     auto f=frame(0x10,0x14,16);f.payload[4]=1;
     put(f,8,36000);put(f,12,-9000,2);put(f,14,18000,2);
@@ -253,7 +294,9 @@ TEST(Esf, AlignmentRangeAndStatus) {
     empty.yaw_rad=std::numeric_limits<double>::quiet_NaN();EXPECT_FALSE(empty.angles_in_range());
 }
 
-/** @brief Verify structural empty RAW and zero/max ESF-STATUS sensor counts. */
+/**
+ * @brief Verify structural empty RAW and zero/max ESF-STATUS sensor counts.
+ */
 TEST(Esf, VariableLengthBoundaries) {
     auto f=frame(0x10,3,4);
     EXPECT_TRUE(std::get<EsfRaw>(decode_esf(f,"r","s").payload).measurements.empty());
@@ -264,8 +307,11 @@ TEST(Esf, VariableLengthBoundaries) {
     }
 }
 
-/** @brief Serialize one synthetic UBX wire frame with independent checksum.
- * @param f Frame. @return Complete binary message. */
+/**
+ * @brief Serialize one synthetic UBX wire frame with independent checksum.
+ * @param f Frame.
+ * @return Complete binary message.
+ */
 std::string wire(const UbxFrame& f) {
     std::string out;
     out.push_back(static_cast<char>(0xb5));out.push_back(static_cast<char>(0x62));
@@ -277,7 +323,9 @@ std::string wire(const UbxFrame& f) {
     out.push_back(static_cast<char>(a));out.push_back(static_cast<char>(b));return out;
 }
 
-/** @brief Integrate the reader and all message decoders on a mixed binary log. */
+/**
+ * @brief Integrate the reader and all message decoders on a mixed binary log.
+ */
 TEST(Esf, MixedWireLog) {
     std::vector<UbxFrame> frames;
     auto f=frame(2,0x15,16);f.payload[13]=1;put(f,8,2400,2);frames.push_back(f);
