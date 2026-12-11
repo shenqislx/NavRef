@@ -481,6 +481,7 @@ SppResult solve_pseudorange_position_epoch(EpochProductSelector& selector,GnssTi
 SppResult solve_pseudorange_position_epoch(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
     const EpochAntennaKinematics& seed,double clock_seed_m,
     const std::vector<EpochLinkRequest>& requests,const SppPathEvaluator& path,const SppPolicy& policy) {
+    if(!valid_code_noise_policy(policy.noise)) return {};
     const SppStochasticEvaluator noise=[&](const EpochProductLink& link,const CodeCorrectionContext& context) {
         return evaluate_link_code_noise(link,context,policy.noise);
     };

@@ -1,5 +1,7 @@
 #include "navref/gnss/doppler_noise.hpp"
 #include "navref/gnss/gim.hpp"
+#include "noise_weighting.hpp"
+#include <limits>
 
 #include <cmath>
 #include <algorithm>
@@ -9,11 +11,9 @@ namespace navref::gnss {
 namespace {
 constexpr double kHalfPi=1.57079632679489661923;
 
-/** @brief Check a finite nonnegative sigma. @param x Sigma. @return Validity. */
-bool nonnegative(double x) {return std::isfinite(x) && x>=0.0;}
-
-/** @brief Check a finite positive scalar. @param x Value. @return Validity. */
-bool positive(double x) {return std::isfinite(x) && x>0.0;}
+using noise_detail::nonnegative;
+using noise_detail::positive;
+using noise_detail::valid_mapping;
 
 /** @brief Check supported exact GPS signal. @param signal Signal. @return Validity. */
 bool supported_signal(SignalId signal) {
@@ -37,22 +37,14 @@ bool valid_budget(const DopplerProductBudget& p) {
     return nonnegative(p.orbit_rate_sigma_mps) && nonnegative(p.clock_rate_sigma_mps);
 }
 
-/** @brief Check mapping selection. @param m Mapping. @return Validity. */
-bool valid_mapping(ElevationMapping m) {
-    return m==ElevationMapping::Constant || m==ElevationMapping::Cosecant || m==ElevationMapping::ThinShell;
-}
-
 /** @brief Check an optional replacement sigma. @param x Sigma. @return Validity. */
 bool valid_override(const std::optional<double>& x) {return !x || nonnegative(*x);}
 
 /** @brief Compute an empirical slant rate mapping. @param m Mapping law.
  * @param e Positive elevation in radians. @param p Shell geometry. @return Mapping. */
 double mapping(ElevationMapping m,double e,const DopplerNoisePolicy& p) {
-    if(m==ElevationMapping::Constant) return 1.0;
-    if(m==ElevationMapping::Cosecant) return 1.0/std::sin(e);
-    const double ratio=1.0/(1.0+p.iono_shell_height_m/p.iono_earth_radius_m);
-    const double x=ratio*std::cos(e);
-    return 1.0/std::sqrt(1.0-x*x);
+    return noise_detail::elevation_mapping(m,e,p.iono_earth_radius_m,p.iono_shell_height_m)
+        .value_or(std::numeric_limits<double>::quiet_NaN());
 }
 
 /** @brief Compute independent sigma with finite-component checks.
@@ -125,7 +117,7 @@ DopplerNoiseResult evaluate_doppler_noise(const GnssObservation& o,double e,Prod
         }
     }
     if(out.used_cn0) {
-        out.cn0_candidate_sigma_mps=t.cn0_reference_sigma_mps*std::pow(10.0,(t.cn0_reference_dbhz-*o.cn0_dbhz.value)/20.0);
+        out.cn0_candidate_sigma_mps=noise_detail::cn0_sigma(t.cn0_reference_sigma_mps,t.cn0_reference_dbhz,*o.cn0_dbhz.value);
         if(!positive(*out.cn0_candidate_sigma_mps)) {out.status=DopplerNoiseStatus::NumericalFailure;return out;}
         if(*out.cn0_candidate_sigma_mps>tracking) {
             tracking=*out.cn0_candidate_sigma_mps;out.dominant_source=TrackingNoiseDominantSource::Cn0Based;
