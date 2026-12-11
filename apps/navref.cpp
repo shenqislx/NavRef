@@ -82,22 +82,22 @@ int main(int argc, char** argv) {
                 segments(dir/"clock_segments.csv"),windows(dir/"timing_windows.csv"),histogram(dir/"interval_histogram.csv"),
                 epochs(dir/"sensor_epochs.csv"),association(dir/"raw_meas_association.csv"),
                 pvt(dir/"navigation_pvt.csv"),attitude(dir/"navigation_attitude.csv"),
-                dynamics(dir/"ins_dynamics.csv"),alignment(dir/"sensor_alignment.csv");
+                dynamics(dir/"ins_dynamics.csv"),alignment(dir/"sensor_alignment.csv"),clock(dir/"receiver_clock.csv"),nmea(dir/"nmea_fix.csv"),configuration(dir/"receiver_configuration.csv"),clock_consistency(dir/"receiver_clock_consistency.csv");
             for(auto* stream:{&sensors,&gnss,&frames,&summary,&diagnostics,&segments,&windows,&histogram,
-                &epochs,&association,&pvt,&attitude,&dynamics,&alignment})
+                &epochs,&association,&pvt,&attitude,&dynamics,&alignment,&clock,&nmea,&configuration,&clock_consistency})
                 if(!*stream)throw std::runtime_error("Cannot create audit outputs");
             const auto result=audit_sensor_timing(input,audit_receiver,audit_input,
-                {sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment});
+                {sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration,clock_consistency});
             for(auto* stream:{&sensors,&gnss,&frames,&summary,&diagnostics,&segments,&windows,&histogram,
-                &epochs,&association,&pvt,&attitude,&dynamics,&alignment}) {
+                &epochs,&association,&pvt,&attitude,&dynamics,&alignment,&clock,&nmea,&configuration,&clock_consistency}) {
                 stream->close();if(!*stream)throw std::runtime_error("Cannot flush audit outputs");
             }
             if(result.reader.bytes_read!=identity.size_bytes ||
                identify_input("sensor_log","UBX",audit_input).sha256!=identity.sha256)
                 throw std::runtime_error("UBX input changed during audit; outputs are incomplete");
             write_sensor_audit_summary(dir/"audit_summary.json",identity,audit_receiver,result,audit_capture);
-            fmt::print("Audit status={} RAWX={} ESF-RAW={} ESF-MEAS={} TIMEGPS={} decode failures={} checksum failures={} truncated candidates={}\n",
-                sensor_audit_status_name(result.status),result.rawx_frames,result.raw_frames,result.meas_frames,result.timegps_frames,
+            fmt::print("Audit status={} RAWX={} ESF-RAW={} ESF-MEAS={} NAV-CLOCK={} decode failures={} checksum failures={} truncated candidates={}\n",
+                sensor_audit_status_name(result.status),result.rawx_frames,result.raw_frames,result.meas_frames,result.clock_frames,
                 result.decode_failures,result.reader.checksum_failures,result.reader.truncated_candidates);
             fmt::print("Native timing audit written to {}. Absolute sensor-to-GPST mapping unresolved.\n",dir.string());
             if(result.status==SensorAuditStatus::NoUsableData)return 2;

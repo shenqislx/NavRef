@@ -103,3 +103,17 @@ Phase 0 of this sequence is implemented: CMake presets, pinned dependencies, CI 
 From Phase 1 onward, all changes to main (including code, documentation, tests, configuration and CI) must be introduced through a pull request. Never push directly to main or use an API to update the main ref. Start from the current main in a dedicated branch: feat/, fix/, refactor/, docs/, test/ or chore/ followed by a concise description.
 
 Open a PR targeting main with the scope, implementation decisions, theoretical changes if applicable, tests, CI status, and known limitations. All required CI jobs must pass. Obtain explicit repository-owner approval before merging; CI success alone does not authorize an agent to merge. Prefer squash merge and delete the completed branch after merge. Do not bypass repository protection rules. Record experiments and development discussions in issues or experiment artifacts rather than source comments.
+
+### Doxygen commands
+
+Use multiline `/** ... */` documentation blocks for functions. Each Doxygen command (`@brief`, `@param`, `@return`, `@throws`, `@note`, etc.) starts on its own ` * @...` line. Never combine commands on one line, even for short functions. Continuation prose may occupy following ` * ` lines. Example:
+
+```cpp
+/**
+ * @brief Identify a UBX message.
+ * @param frame Validated frame.
+ * @return True if the class and ID match.
+ */
+```
+
+The `doxygen_io_style` CTest checks migrated UBX/NMEA/audit sources and tests for multiple Doxygen commands on one line and literal `\\n` after documentation blocks. Other modules can be migrated separately.

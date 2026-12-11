@@ -88,7 +88,66 @@ void UbxReader::consume(std::size_t count) {
  * @note This offline reader may read ahead by one maximum-length frame.
  */
 std::optional<UbxFrame> UbxReader::next() {
+    auto record=next_impl(false);
+    return record?std::optional<UbxFrame>(std::get<UbxFrame>(std::move(*record))):std::nullopt;
+}
+
+/**
+ * @brief Read mixed receiver records without treating valid NMEA as discarded bytes.
+ * @return Next wire record.
+ */
+std::optional<ReceiverRecord> UbxReader::next_record() {
+    return next_impl(true);
+}
+
+/**
+ * @brief Inspect a bounded NMEA candidate without consuming bytes on failure.
+ * @return Valid sentence with original offset and wire bytes, or absence.
+ */
+std::optional<NmeaSentence> UbxReader::read_nmea() {
+    constexpr std::size_t limit=512;
+    for(std::size_t i=1;i<limit;++i) {
+        if(!fill(i+1))return std::nullopt;
+        const auto ch=buffer_[i];
+        if(ch=='\n') {
+            const auto end=i>0 && buffer_[i-1]=='\r'?i-1:i;
+            if(end<5 || buffer_[end-3]!='*')return std::nullopt;
+            auto hex=[](unsigned x)->int {
+                if(x>='0'&&x<='9')return x-'0';
+                if(x>='A'&&x<='F')return x-'A'+10;
+                if(x>='a'&&x<='f')return x-'a'+10;
+                return -1;
+            };
+            const int a=hex(buffer_[end-2]),b=hex(buffer_[end-1]);
+            if(a<0||b<0)return std::nullopt;
+            unsigned checksum=0;
+            for(std::size_t j=1;j<end-3;++j) {
+                if(buffer_[j]=='*')return std::nullopt;
+                checksum^=buffer_[j];
+            }
+            if(checksum!=static_cast<unsigned>(a*16+b))return std::nullopt;
+            NmeaSentence s;s.byte_offset=offset_;
+            for(std::size_t j=0;j<=i;++j)s.text.push_back(static_cast<char>(buffer_[j]));
+            consume(i+1);++stats_.valid_nmea_sentences;return s;
+        }
+        if(ch=='\r') {
+            if(!fill(i+2)||buffer_[i+1]!='\n')return std::nullopt;
+        } else if(ch<32||ch>126||ch==0x24)return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/**
+ * @brief Scan the wire stream in legacy UBX-only or mixed mode.
+ * @param mixed Enable NMEA recognition.
+ * @return Next valid record.
+ */
+std::optional<ReceiverRecord> UbxReader::next_impl(bool mixed) {
     while (fill(1)) {
+        if(mixed && buffer_[0]==0x24) {
+            if(auto n=read_nmea())return ReceiverRecord{std::move(*n)};
+            ++stats_.invalid_nmea_candidates;
+        }
         if (buffer_[0] != kSync1) {
             consume(1);
             ++stats_.discarded_bytes;
@@ -117,7 +176,7 @@ std::optional<UbxFrame> UbxReader::next() {
                     }
                     consume(frame_size);
                     ++stats_.valid_frames;
-                    return frame;
+                    return ReceiverRecord{std::move(frame)};
                 }
             }
         }

@@ -8,14 +8,21 @@
 namespace navref::io {
 namespace {
 
-/** @brief Write a little-endian bit pattern. @param f Frame. @param o Offset.
- * @param v Bits. @param n Width. */
+/**
+ * @brief Write a little-endian bit pattern.
+ * @param f Frame.
+ * @param o Offset.
+ * @param v Bits.
+ * @param n Width.
+ */
 void put(UbxFrame& f,std::size_t o,std::uint32_t v,std::size_t n) {
     for(std::size_t i=0;i<n;++i) f.payload.at(o+i)=static_cast<std::uint8_t>(v>>(8*i));
 }
 
-/** @brief Synthetic F9 NAV-PVT payload with signed fields and nonzero flags.
- * @return Frame. */
+/**
+ * @brief Synthetic F9 NAV-PVT payload with signed fields and nonzero flags.
+ * @return Frame.
+ */
 UbxFrame sample() {
     UbxFrame f{{1,7},987,std::vector<std::uint8_t>(92)};
     put(f,0,345600123,4);put(f,4,2026,2);
@@ -33,7 +40,9 @@ UbxFrame sample() {
     return f;
 }
 
-/** @brief Validate all decoded fields, signs, scaling, flags and source. */
+/**
+ * @brief Validate all decoded fields, signs, scaling, flags and source.
+ */
 TEST(NavPvt, DecodeFields) {
     const auto f=sample();ASSERT_TRUE(is_nav_pvt(f));
     const auto p=decode_nav_pvt(f,"f9k","recording");
@@ -65,7 +74,9 @@ TEST(NavPvt, DecodeFields) {
     EXPECT_TRUE(p.usable_3d_position());
 }
 
-/** @brief Retain invalid payload values without promoting them to comparison positions. */
+/**
+ * @brief Retain invalid payload values without promoting them to comparison positions.
+ */
 TEST(NavPvt, FixAndTimeValidity) {
     auto f=sample();
     for(unsigned type=0;type<=6;++type) {
@@ -90,7 +101,9 @@ TEST(NavPvt, FixAndTimeValidity) {
     EXPECT_FALSE(p.measurement_time.resolved());EXPECT_FALSE(p.measurement_time.native_tick);
 }
 
-/** @brief Independently check WGS84 equatorial geometry and signed NED rotation. */
+/**
+ * @brief Independently check WGS84 equatorial geometry and signed NED rotation.
+ */
 TEST(NavPvt, EcefAtEquator) {
     auto f=sample();put(f,24,0,4);put(f,28,0,4);put(f,32,1000,4);
     const auto p=decode_nav_pvt(f,"r","s");
@@ -103,7 +116,9 @@ TEST(NavPvt, EcefAtEquator) {
     EXPECT_TRUE(east->velocity_ecef_mps.isApprox(Eigen::Vector3d(7,3,12),1e-12));
 }
 
-/** @brief Reject structurally invalid inputs for both recognized message classes. */
+/**
+ * @brief Reject structurally invalid inputs for both recognized message classes.
+ */
 TEST(NavPvt, RejectMalformed) {
     auto f=sample();f.id.message_class=0x02;
     EXPECT_FALSE(is_nav_pvt(f));EXPECT_THROW(static_cast<void>(decode_nav_pvt(f,"r","s")),std::invalid_argument);
@@ -119,7 +134,9 @@ TEST(NavPvt, RejectMalformed) {
     EXPECT_THROW(static_cast<void>(decode_nav_pvt(sample(),"r","")),std::invalid_argument);
 }
 
-/** @brief Keep both PVT streams distinct even at identical native epochs. */
+/**
+ * @brief Keep both PVT streams distinct even at identical native epochs.
+ */
 TEST(NavPvt, SecondaryStreamIdentity) {
     auto f=sample();
     const auto primary=decode_nav_pvt(f,"r","s");
@@ -144,7 +161,9 @@ TEST(NavPvt, SecondaryStreamIdentity) {
     EXPECT_TRUE(secondary.velocity_ned_mps.isApprox(primary.velocity_ned_mps));
 }
 
-/** @brief Reject out-of-range native ticks without discarding the raw iTOW or position. */
+/**
+ * @brief Reject out-of-range native ticks without discarding the raw iTOW or position.
+ */
 TEST(NavPvt, NativeTimeBoundaries) {
     for(const auto cls:{0x01,0x29}) {
         auto f=sample();f.id.message_class=static_cast<std::uint8_t>(cls);
@@ -162,7 +181,9 @@ TEST(NavPvt, NativeTimeBoundaries) {
     }
 }
 
-/** @brief Separate structural UTC validation from receiver-reported validity. */
+/**
+ * @brief Separate structural UTC validation from receiver-reported validity.
+ */
 TEST(NavPvt, UtcCalendarValidity) {
     auto f=sample();
     const auto calendar=[&]() {return decode_nav_pvt(f,"r","s").utc;};
@@ -200,7 +221,9 @@ TEST(NavPvt, UtcCalendarValidity) {
     }
 }
 
-/** @brief Default-constructed public records are deterministic and unusable as fixes. */
+/**
+ * @brief Default-constructed public records are deterministic and unusable as fixes.
+ */
 TEST(NavPvt, SafeDefaults) {
     NavPvtResult p;
     EXPECT_EQ(p.navigation_source,NavPvtSource::Unknown);
@@ -215,7 +238,9 @@ TEST(NavPvt, SafeDefaults) {
     NavPvtEcef e;EXPECT_TRUE(e.position_ecef_m.isZero());EXPECT_TRUE(e.velocity_ecef_mps.isZero());
 }
 
-/** @brief Decode every correction-age code independently of other flags. */
+/**
+ * @brief Decode every correction-age code independently of other flags.
+ */
 TEST(NavPvt, CorrectionAgeBits) {
     auto f=sample();
     for(unsigned code=0;code<16;++code) {
@@ -227,7 +252,9 @@ TEST(NavPvt, CorrectionAgeBits) {
     }
 }
 
-/** @brief Check general LLH geometry and local NED basis independently of Atlas. */
+/**
+ * @brief Check general LLH geometry and local NED basis independently of Atlas.
+ */
 TEST(NavPvt, EcefAtGeneralPosition) {
     auto f=sample();
     put(f,24,1210000000u,4);put(f,28,310000000u,4);put(f,32,30000u,4);

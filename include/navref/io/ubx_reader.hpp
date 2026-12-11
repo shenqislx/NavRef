@@ -6,6 +6,8 @@
 #include <istream>
 #include <optional>
 #include <vector>
+#include <string>
+#include <variant>
 
 namespace navref::io {
 
@@ -20,6 +22,12 @@ struct UbxFrame {
     std::vector<std::uint8_t> payload;
 };
 
+struct NmeaSentence {
+    std::uint64_t byte_offset{0};
+    std::string text; // Original sentence, checksum and line ending.
+};
+using ReceiverRecord=std::variant<UbxFrame,NmeaSentence>;
+
 struct UbxReaderStats {
     std::uint64_t bytes_read{0};
     std::uint64_t discarded_bytes{0};
@@ -27,6 +35,7 @@ struct UbxReaderStats {
     std::uint64_t checksum_failures{0};
     std::uint64_t oversized_candidates{0};
     std::uint64_t truncated_candidates{0};
+    std::uint64_t valid_nmea_sentences{0},invalid_nmea_candidates{0};
 };
 
 class UbxReader {
@@ -40,10 +49,18 @@ public:
     UbxReader& operator=(UbxReader&&) = delete;
 
     [[nodiscard]] std::optional<UbxFrame> next();
+    /**
+     * @brief Read the next checksum-valid UBX or NMEA record in wire order.
+     * @return Record or absence at EOF.
+     * @note Unknown checksum-valid NMEA sentences are retained as records.
+     */
+    [[nodiscard]] std::optional<ReceiverRecord> next_record();
     [[nodiscard]] const UbxReaderStats& stats() const noexcept;
 
 private:
     bool fill(std::size_t count);
+    [[nodiscard]] std::optional<ReceiverRecord> next_impl(bool mixed);
+    [[nodiscard]] std::optional<NmeaSentence> read_nmea();
     void consume(std::size_t count);
 
     std::istream& stream_;

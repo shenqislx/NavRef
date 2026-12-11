@@ -8,7 +8,7 @@ execute_process(COMMAND "${NAVREF}" sensor-audit --input "${WORK_DIR}/empty.ubx"
 if(NOT result EQUAL 2)
     message(FATAL_ERROR "Expected no-data exit 2, got ${result}: ${output} ${error}")
 endif()
-foreach(name sensor_samples gnss_time sensor_frames timing_summary diagnostics clock_segments timing_windows interval_histogram sensor_epochs raw_meas_association navigation_pvt navigation_attitude ins_dynamics sensor_alignment)
+foreach(name sensor_samples gnss_time sensor_frames timing_summary diagnostics clock_segments timing_windows interval_histogram sensor_epochs raw_meas_association navigation_pvt navigation_attitude ins_dynamics sensor_alignment receiver_clock nmea_fix receiver_configuration receiver_clock_consistency)
     if(NOT EXISTS "${WORK_DIR}/audit/${name}.csv")
         message(FATAL_ERROR "Missing ${name}.csv")
     endif()
