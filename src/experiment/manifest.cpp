@@ -218,4 +218,38 @@ void prepare_experiment(const ExperimentConfig& config) {
     }
 }
 
+/** @brief Write audit metadata using the existing manifest identity/serialization helpers. */
+void write_sensor_audit_summary(const std::filesystem::path& destination,const InputIdentity& input,
+    const std::string& receiver_id,const SensorAuditResult& r,const std::filesystem::path& capture_config) {
+    Json capture=Json::object();
+    for(const auto* key:{"firmware_version","gnss_measurement_rate_hz","sensor_time_tag_configuration",
+        "priority_navigation_mode","baud_rate","port","capture_mode","raw_tick_scale","meas_tick_scale"})
+        capture[key]=nullptr;
+    Json capture_identity=nullptr;
+    if(!capture_config.empty()) {
+        const auto id=identify_input("capture_configuration","JSON",capture_config);
+        std::ifstream stream(capture_config);
+        Json provided;stream>>provided;
+        if(!provided.is_object())throw std::invalid_argument("Capture configuration must be a JSON object");
+        capture.update(provided);
+        capture_identity=input_json(id,true);
+    }
+    const auto& s=r.reader;
+    const Json value{{"schema_version",2},{"audit_status",sensor_audit_status_name(r.status)},
+        {"sync_status","Unresolved"},{"input",input_json(input,true)},{"build",build_identity()},
+        {"receiver_id",receiver_id},{"capture_configuration",capture},{"capture_configuration_input",capture_identity},
+        {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"timegps_frames",r.timegps_frames},
+        {"timegps_timed",r.timegps_timed},{"raw_frames",r.raw_frames},{"meas_frames",r.meas_frames},
+        {"axis_order",Json::array({"gx","gy","gz","ax","ay","az"})},{"raw_axis_counts",r.raw_axes},
+        {"meas_axis_counts",r.meas_axes},{"raw_complete_unique_tag_groups",r.raw_complete},
+        {"meas_complete_unique_tag_groups",r.meas_complete},{"association_candidates",r.association_candidates},
+        {"decode_failures",r.decode_failures},{"failed_messages_class_id_decimal",r.failed_messages},
+        {"reader",{{"bytes_read",s.bytes_read},{"discarded_bytes",s.discarded_bytes},{"valid_frames",s.valid_frames},
+            {"checksum_failures",s.checksum_failures},{"oversized_candidates",s.oversized_candidates},
+            {"truncated_candidates",s.truncated_candidates}}},
+        {"coverage_rule","at least two timed RAWX, two timed TIMEGPS, two complete unique tag groups in RAW or MEAS, no reader/decode defects"},
+        {"notes","Coverage only; not absolute synchronization. Consult segment/window CSVs for native time spans. Capture settings are user-attested."}};
+    write_json(destination,value);
+}
+
 }
