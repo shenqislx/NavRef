@@ -55,7 +55,7 @@ std::optional<double> utc(const std::string& s) {
     if(s.size()<6||(s.size()>6&&s[6]!='.'))throw std::invalid_argument("Invalid NMEA UTC");
     for(std::size_t i=0;i<6;++i)if(s[i]<'0'||s[i]>'9')throw std::invalid_argument("Invalid NMEA UTC");
     const auto h=*integer(s.substr(0,2)),m=*integer(s.substr(2,2));const auto sec=*number(s.substr(4));
-    if(h>23||m>59||sec<0||sec>=61)throw std::invalid_argument("Invalid NMEA UTC range");
+    if(h>23||m>59||sec<0||sec>=61||(sec>=60&&(h!=23||m!=59)))throw std::invalid_argument("Invalid NMEA UTC range");
     return h*3600+m*60+sec;
 }
 
@@ -133,7 +133,11 @@ NmeaFixResult decode_nmea_fix(const NmeaSentence& s,const std::string& source_id
         }
         if(f.size()>12)r.position_mode=f[12];
         if(f.size()>13)r.navigation_status=f[13];
-        r.position_reported_valid=r.rmc_status=="A"&&r.position_mode!="N"&&r.latitude_deg&&r.longitude_deg;
+        if(r.rmc_status=="V"||r.position_mode=="N")r.position_validity=NmeaPositionValidity::Invalid;
+        else if(r.rmc_status=="A"&&r.latitude_deg&&r.longitude_deg)
+            r.position_validity=NmeaPositionValidity::ReportedValid;
+        else if(r.rmc_status!="A"&&!r.rmc_status.empty())r.invalid_auxiliary_fields.push_back("rmc_status");
+        r.position_reported_valid=r.position_validity==NmeaPositionValidity::ReportedValid;
     } else {
         if(f.size()!=15)throw std::invalid_argument("Invalid GGA field count");
         r.utc_seconds_of_day=utc(f[1]);r.latitude_deg=coordinate(f[2],f[3],true);r.longitude_deg=coordinate(f[4],f[5],false);
@@ -142,8 +146,16 @@ NmeaFixResult decode_nmea_fix(const NmeaSentence& s,const std::string& source_id
         if((r.msl_height_m&&f[10]!="M")||(r.geoid_separation_m&&f[12]!="M"))
             throw std::invalid_argument("Unsupported GGA height unit");
         if(r.msl_height_m&&r.geoid_separation_m)r.ellipsoidal_height_m=*r.msl_height_m+*r.geoid_separation_m;
-        r.position_reported_valid=r.fix_quality&&*r.fix_quality>0&&*r.fix_quality<=8&&r.latitude_deg&&r.longitude_deg;
+        // GGA quality alone cannot establish fix validity (notably DR quality 6).
+        if(r.fix_quality&&*r.fix_quality==0)r.position_validity=NmeaPositionValidity::Invalid;
+        if(r.fix_quality&&*r.fix_quality>8)r.invalid_auxiliary_fields.push_back("fix_quality");
     }
+    r.utc_leap_second_candidate=r.utc_seconds_of_day&&*r.utc_seconds_of_day>=86400;
+    // Preserve reported numbers, but annotate physically invalid auxiliary values.
+    if(r.speed_mps&&*r.speed_mps<0)r.invalid_auxiliary_fields.push_back("speed_mps");
+    if(r.course_deg&&(*r.course_deg<0||*r.course_deg>360))r.invalid_auxiliary_fields.push_back("course_deg");
+    if(r.hdop&&*r.hdop<0)r.invalid_auxiliary_fields.push_back("hdop");
+    if(r.differential_age_s&&*r.differential_age_s<0)r.invalid_auxiliary_fields.push_back("differential_age_s");
     return r;
 }
 

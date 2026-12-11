@@ -396,17 +396,30 @@ struct AckResult {
     bool acknowledged{false};
     UbxMessageId target{0,0};
 };
+enum class CfgDataType { Unknown, L, U1, U2, U4, I2, E1 };
+struct CfgKeyDescriptor {
+    std::uint32_t key;
+    const char* name;
+    CfgDataType type;
+    double scale;
+    const char* unit;
+};
 struct CfgValue {
     std::uint32_t key{0};
     std::vector<std::uint8_t> bytes; // Empty for a query; response bytes are little endian.
     std::optional<std::uint64_t> raw_bits;
     std::string name; // Empty for keys not in the small verified catalog.
+    CfgDataType type{CfgDataType::Unknown};
+    std::string unit,enum_label;
+    std::optional<double> physical_value;
+    std::optional<bool> semantic_valid;
 };
 struct CfgValgetResult {
     SourceLocation source;
     std::uint8_t version{0},layer{0};
     std::uint16_t position{0};
     std::vector<CfgValue> items;
+    bool protocol_constraints_valid{false};
 };
 
 /**
@@ -415,6 +428,12 @@ struct CfgValgetResult {
  * @return ID match.
  */
 [[nodiscard]] bool is_nav_clock(const UbxFrame& frame) noexcept;
+/**
+ * @brief Identify supported documented empty navigation poll requests.
+ * @param frame UBX frame.
+ * @return True for a supported poll, never an empty sensor telemetry frame.
+ */
+[[nodiscard]] bool is_navigation_poll(const UbxFrame& frame) noexcept;
 /**
  * @brief Decode receiver clock solution without inferring GPS week or sensor synchronization.
  * @param frame Validated UBX frame.

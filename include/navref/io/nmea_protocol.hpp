@@ -4,8 +4,11 @@
 #include "navref/io/ubx_reader.hpp"
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace navref::io {
+
+enum class NmeaPositionValidity { Unknown, Invalid, ReportedValid };
 
 struct NmeaFixResult {
     SourceLocation source;
@@ -17,7 +20,10 @@ struct NmeaFixResult {
     std::optional<unsigned> fix_quality,num_sv;
     std::optional<double> hdop,msl_height_m,geoid_separation_m,ellipsoidal_height_m,differential_age_s;
     std::string differential_station;
-    bool position_reported_valid{false};
+    NmeaPositionValidity position_validity{NmeaPositionValidity::Unknown};
+    bool position_reported_valid{false}; // True only for explicit RMC validity evidence.
+    bool utc_leap_second_candidate{false};
+    std::vector<std::string> invalid_auxiliary_fields;
 };
 
 /**

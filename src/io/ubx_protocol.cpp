@@ -709,11 +709,22 @@ EsfResult decode_esf(const UbxFrame& frame,const std::string& receiver_id,const 
 // Receiver clock and configuration diagnostics
 
 /**
- * \n *
- * @brief Identify the message by class and ID.\n *
- * @param f UBX frame.\n *
- * @return ID match.\n
- */\nbool is_nav_clock(const UbxFrame& f) noexcept {return f.id.message_class==1 && f.id.message_id==0x22;}
+ * @brief Identify documented NAV poll messages.
+ * @param f UBX frame.
+ * @return True for a supported empty poll.
+ */
+bool is_navigation_poll(const UbxFrame& f) noexcept {
+    if(!f.payload.empty())return false;
+    // Primary NAV and legacy TIMEGPS/NAV2-PVT poll layouts.
+    return is_nav_clock(f)||is_nav_status(f)||is_nav_att(f)||is_nav_pvt(f)||is_nav_timegps(f);
+}
+
+/**
+ * @brief Identify the message by class and ID.
+ * @param f UBX frame.
+ * @return ID match.
+ */
+bool is_nav_clock(const UbxFrame& f) noexcept {return f.id.message_class==1 && f.id.message_id==0x22;}
 
 /**
  * @brief Decode NAV-CLOCK's 20-byte solution.
@@ -732,11 +743,11 @@ NavClockResult decode_nav_clock(const UbxFrame& f,const std::string& receiver_id
     return r;
 }
 /**
- * \n *
- * @brief Identify the message by class and ID.\n *
- * @param f UBX frame.\n *
- * @return ID match.\n
- */\nbool is_mon_ver(const UbxFrame& f) noexcept {return f.id.message_class==0x0a && f.id.message_id==4;}
+ * @brief Identify the message by class and ID.
+ * @param f UBX frame.
+ * @return ID match.
+ */
+bool is_mon_ver(const UbxFrame& f) noexcept {return f.id.message_class==0x0a && f.id.message_id==4;}
 /**
  * @brief Decode bounded MON-VER strings or a zero-payload poll.
  * @param f Validated frame.
@@ -762,11 +773,11 @@ MonVerResult decode_mon_ver(const UbxFrame& f,const std::string& source_id) {
     return r;
 }
 /**
- * \n *
- * @brief Identify the message by class and ID.\n *
- * @param f UBX frame.\n *
- * @return ID match.\n
- */\nbool is_ack(const UbxFrame& f) noexcept {return f.id.message_class==5 && f.id.message_id<=1;}
+ * @brief Identify the message by class and ID.
+ * @param f UBX frame.
+ * @return ID match.
+ */
+bool is_ack(const UbxFrame& f) noexcept {return f.id.message_class==5 && f.id.message_id<=1;}
 /**
  * @brief Decode ACK-ACK/NAK.
  * @param f Validated frame.
@@ -778,11 +789,11 @@ AckResult decode_ack(const UbxFrame& f,const std::string& source_id) {
     return {{source_id,f.byte_offset,std::nullopt},f.id.message_id==1,{f.payload[0],f.payload[1]}};
 }
 /**
- * \n *
- * @brief Identify the message by class and ID.\n *
- * @param f UBX frame.\n *
- * @return ID match.\n
- */\nbool is_cfg_valget(const UbxFrame& f) noexcept {return f.id.message_class==6&&f.id.message_id==0x8b;}
+ * @brief Identify the message by class and ID.
+ * @param f UBX frame.
+ * @return ID match.
+ */
+bool is_cfg_valget(const UbxFrame& f) noexcept {return f.id.message_class==6&&f.id.message_id==0x8b;}
 /**
  * @brief Parse VALGET records using key storage size, preserving raw bytes.
  * @param f Validated frame.
@@ -794,18 +805,32 @@ CfgValgetResult decode_cfg_valget(const UbxFrame& f,const std::string& source_id
     const UbxPayloadView p(f.payload);CfgValgetResult r;
     r.source={source_id,f.byte_offset,std::nullopt};r.version=p.u1(0);r.layer=p.u1(1);r.position=p.u2(2);
     if(r.version>1)throw std::invalid_argument("Unsupported CFG-VALGET version");
-    // Retain requested layer even if invalid: a captured request may be NAKed.
+    // LAP 1.50 sections 6.9.13, 6.9.17-18, 6.9.27. Values in documented units.
+    constexpr CfgKeyDescriptor catalog[]={
+        {0x30210001,"CFG-RATE-MEAS",CfgDataType::U2,0.001,"s"},
+        {0x30210002,"CFG-RATE-NAV",CfgDataType::U2,1,"ratio"},
+        {0x20210003,"CFG-RATE-TIMEREF",CfgDataType::E1,1,""},
+        {0x20210004,"CFG-RATE-NAV_PRIO",CfgDataType::U1,1,"Hz"},
+        {0x10080001,"CFG-SFCORE-USE_SF",CfgDataType::L,1,""},
+        {0x20060009,"CFG-SFIMU-GYRO_FREQUENCY",CfgDataType::U1,1,"Hz"},
+        {0x3006000a,"CFG-SFIMU-GYRO_LATENCY",CfgDataType::U2,1,"ms"},
+        {0x20060016,"CFG-SFIMU-ACCEL_FREQUENCY",CfgDataType::U1,1,"Hz"},
+        {0x30060017,"CFG-SFIMU-ACCEL_LATENCY",CfgDataType::U2,1,"ms"},
+        {0x30060020,"CFG-SFIMU-IMU2ANT_LA_X",CfgDataType::I2,1,"cm"},
+        {0x30060021,"CFG-SFIMU-IMU2ANT_LA_Y",CfgDataType::I2,1,"cm"},
+        {0x30060022,"CFG-SFIMU-IMU2ANT_LA_Z",CfgDataType::I2,1,"cm"},
+        {0x10060027,"CFG-SFIMU-AUTO_MNTALG_ENA",CfgDataType::L,1,""},
+        {0x3006002e,"CFG-SFIMU-IMU_MNTALG_PITCH",CfgDataType::I2,0.01,"deg"},
+        {0x3006002f,"CFG-SFIMU-IMU_MNTALG_ROLL",CfgDataType::I2,0.01,"deg"},
+        {0x40520001,"CFG-UART1-BAUDRATE",CfgDataType::U4,1,"bit/s"}
+    };
+    r.protocol_constraints_valid=r.layer==0||r.layer==1||r.layer==2||r.layer==7;
     for(std::size_t i=4;i<p.size();) {
-        if(p.size()-i<4||r.items.size()>=64)throw std::invalid_argument("Invalid CFG-VALGET key count or length");
+        if(p.size()-i<4)throw std::invalid_argument("Invalid CFG-VALGET key length");
         CfgValue v;v.key=p.u4(i);i+=4;
-        switch(v.key) {
-        case 0x30210001:v.name="CFG-RATE-MEAS";break;
-        case 0x30210002:v.name="CFG-RATE-NAV";break;
-        case 0x20210003:v.name="CFG-RATE-TIMEREF";break;
-        case 0x20210004:v.name="CFG-RATE-NAV_PRIO";break;
-        case 0x40520001:v.name="CFG-UART1-BAUDRATE";break;
-        default:break;
-        }
+        const CfgKeyDescriptor* desc=nullptr;
+        for(const auto& d:catalog)if(d.key==v.key){desc=&d;break;}
+        if(desc){v.name=desc->name;v.type=desc->type;v.unit=desc->unit;}
         if(r.version==1) {
             const unsigned size_id=(v.key>>28)&7u;
             const std::size_t width=size_id==1||size_id==2?1:size_id==3?2:size_id==4?4:size_id==5?8:0;
@@ -813,9 +838,25 @@ CfgValgetResult decode_cfg_valget(const UbxFrame& f,const std::string& source_id
             std::uint64_t bits=0;
             for(std::size_t j=0;j<width;++j){const auto b=p.u1(i+j);v.bytes.push_back(b);bits|=std::uint64_t(b)<<(8*j);}
             v.raw_bits=bits;i+=width;
+            if(desc) {
+                bool valid=true;
+                double numeric=static_cast<double>(bits);
+                if(desc->type==CfgDataType::I2 && (bits&0x8000u))numeric-=65536;
+                if(desc->type==CfgDataType::L)valid=bits<=1;
+                if(desc->type==CfgDataType::E1) {
+                    constexpr const char* labels[]={"UTC","GPS","GLONASS","BEIDOU","GALILEO"};
+                    valid=bits<5;if(valid)v.enum_label=labels[bits];
+                }
+                if(v.key==0x30210001)valid=bits>0;
+                if(v.key==0x30210002)valid=bits>=1&&bits<=127;
+                v.semantic_valid=valid;
+                if(valid)v.physical_value=numeric*desc->scale;
+            }
         }
         r.items.push_back(std::move(v));
     }
+    r.protocol_constraints_valid=r.protocol_constraints_valid&&r.items.size()<=64&&
+        (r.version==1||!r.items.empty());
     return r;
 }
 
