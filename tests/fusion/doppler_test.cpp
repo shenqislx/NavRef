@@ -192,12 +192,14 @@ TEST(Doppler, PreciseIndependentReference) {
             const auto& o=link.request.observation;
             DopplerNoiseTerms terms{o.satellite,o.signal};
             terms.external_independent_sigma_mps=*fusion::raw_doppler_sigma(link);
-            terms.receiver_signal_rate_loading_mps=0.1;
+            terms.receiver_signal_rate_loading_mps=0.04+0.01*o.satellite.number;
             report.terms=terms;report.status=DopplerNoiseStatus::Success;return report;
         });
     ASSERT_EQ(correlated.status,fusion::DopplerStatus::Success);
     ASSERT_TRUE(correlated.solution);
-    Eigen::MatrixXd R=Eigen::MatrixXd::Constant(6,6,0.01);
+    Eigen::VectorXd loading(6);
+    for(Eigen::Index i=0;i<6;++i) loading(i)=0.04+0.01*(i+1);
+    Eigen::MatrixXd R=loading*loading.transpose();
     R.diagonal()+=sigmas.array().square().matrix();
     const auto rf=R.ldlt();
     const Eigen::Matrix4d cov=(H.transpose()*rf.solve(H)).ldlt().solve(Eigen::Matrix4d::Identity());
@@ -312,6 +314,54 @@ TEST(Doppler, ModeledPolicyAndDiagnostics) {
     ASSERT_EQ(masked.exclusions.size(),1u);
     EXPECT_EQ(masked.exclusions.front().reason,fusion::DopplerExclusionReason::BelowElevationMask);
     EXPECT_TRUE(masked.accepted_noise.empty());
+}
+
+
+/** @brief Exercise the built-in elevation/quality model on diverse broadcast links. */
+TEST(Doppler, ModeledBroadcastVelocity) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double drift=5.25;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<32;++i) {
+        auto e=broadcast_record();e.satellite.number=static_cast<decltype(kSat.number)>(i+1);
+        e.m0_rad+=0.91*i;e.omega0_rad+=0.51*i;e.source_line=i+1;
+        const auto g=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(g.geometry);
+        const auto sig=i%2==0?SignalId::GpsL1Ca:SignalId::GpsL5Q;
+        auto r=code(sig);r.required={false,false,true};r.observation.satellite=e.satellite;
+        const double f=sig==SignalId::GpsL1Ca?1575420000.0:1176450000.0;
+        const double gamma=std::pow(1575420000.0/f,2);
+        const auto p=corrections();
+        const auto& x=*g.geometry;
+        const double rate=x.range_rate_mps+drift-kSpeedOfLightMps*x.satellite.clock_drift_sps*
+            x.transmission_time_rate+*p.troposphere_rate_mps-gamma* *p.ionosphere_l1_rate_mps+p.other_phase_rate_mps;
+        r.observation.doppler_hz.value=-rate*f/kSpeedOfLightMps;
+        r.observation.doppler_hz.standard_deviation=0.15;
+        r.observation.cn0_dbhz={35.0+static_cast<double>(i%12),MeasurementStatus::Valid,{}};
+        records.push_back(e);requests.push_back(r);
+    }
+    EpochProductSelector s(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    auto seed=antenna_states();seed.broadcast->velocity_ecef_mps.setZero();
+    const auto out=fusion::solve_doppler_epoch_modeled(s,t,t,seed,requests,
+        [](const EpochProductLink&){return std::optional<PathCorrections>(corrections());});
+    ASSERT_EQ(out.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(out.solution);
+    EXPECT_LT((out.solution->velocity_ecef_mps-truth.velocity_ecef_mps).norm(),1e-7);
+    EXPECT_NEAR(out.solution->clock_drift_mps,drift,1e-7);
+    EXPECT_TRUE(std::any_of(out.exclusions.begin(),out.exclusions.end(),[](const auto& e){
+        return e.reason==fusion::DopplerExclusionReason::BelowElevationMask;}));
+    ASSERT_EQ(out.accepted_noise.size(),out.solution->rows.size());
+    EXPECT_EQ(out.solution->correlation_condition_number,1.0);
+    for(std::size_t i=0;i<out.accepted_noise.size();++i) {
+        const auto& a=out.accepted_noise[i];
+        const double v=a.tracking_sigma_mps*a.tracking_sigma_mps+a.multipath_sigma_mps*a.multipath_sigma_mps+
+            a.orbit_rate_sigma_mps*a.orbit_rate_sigma_mps+a.clock_rate_sigma_mps*a.clock_rate_sigma_mps+
+            a.tropo_rate_sigma_mps*a.tropo_rate_sigma_mps+a.iono_rate_sigma_mps*a.iono_rate_sigma_mps+
+            a.other_independent_rate_sigma_mps*a.other_independent_rate_sigma_mps;
+        EXPECT_NEAR(out.solution->rows[i].sigma_mps* out.solution->rows[i].sigma_mps,v,1e-12);
+    }
 }
 
 }

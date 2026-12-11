@@ -84,7 +84,7 @@ struct DopplerResult {
 
 /** @brief Solve velocity and common receiver clock drift at the fixed antenna
  * position in an immutable Doppler-enabled plan. First usable signal per satellite
- * wins in plan order. Path rates and independent weights are frozen; position
+ * wins in plan order. Legacy absolute independent weights are frozen with path rates; position
  * uncertainty and cross-observation correlations are not propagated.
  * @param plan Product plan containing eligible Doppler observations.
  * @param path Explicit deterministic path rate corrections.

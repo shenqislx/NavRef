@@ -44,8 +44,8 @@ std::optional<double> raw_doppler_sigma(const gnss::EpochProductLink& link) {
 
 /** @brief Solve the fixed-position affine velocity model without selector mutation.
  * @param plan Immutable selected links. @param path Frozen path-rate terms.
- * @param noise Absolute independent total range-rate sigma. @param policy WLS policy.
- * @return Conditional velocity, drift, and diagnostics. */
+ * @param noise Component budget evaluator. @param policy WLS policy.
+ * @param correlated Use full covariance whitening. @return Conditional velocity, drift, and diagnostics. */
 static DopplerResult solve_doppler_impl(const gnss::EpochProductPlan& plan,
     const DopplerPathEvaluator& path,const DopplerStochasticEvaluator& noise,
     const estimation::WlsPolicy& policy,bool correlated) {
@@ -162,8 +162,8 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductPlan& plan,
 /** @brief Validate configuration, consume one epoch, and estimate velocity.
  * @param selector Owning stream. @param reception Reception GPST. @param available_at Cutoff.
  * @param antenna Fixed antenna position and velocity seed. @param requests Raw links.
- * @param path Path-rate evaluator. @param noise Absolute sigma. @param policy WLS policy.
- * @return Product selection and conditional velocity result. */
+ * @param path Path-rate evaluator. @param noise Budget evaluator. @param policy WLS policy.
+ * @param correlated Use full covariance whitening. @return Product selection and conditional velocity result. */
 static DopplerResult solve_epoch_impl(gnss::EpochProductSelector& selector,GnssTime reception,
     GnssTime available_at,const gnss::EpochAntennaKinematics& antenna,
     const std::vector<gnss::EpochLinkRequest>& requests,const DopplerPathEvaluator& path,
@@ -188,7 +188,7 @@ static DopplerResult solve_epoch_impl(gnss::EpochProductSelector& selector,GnssT
  * @param noise Legacy evaluator. @return Equivalent component evaluator. */
 static DopplerStochasticEvaluator independent_adapter(const DopplerNoiseEvaluator& noise) {
     if(!noise) return {};
-    return [noise](const gnss::EpochProductLink& link,const gnss::PathCorrections&) {
+    return [&noise](const gnss::EpochProductLink& link,const gnss::PathCorrections&) {
         gnss::DopplerNoiseResult out;
         const auto s=noise(link);
         if(!s || !std::isfinite(*s) || *s<=0.0) return out;

@@ -7,7 +7,7 @@ namespace navref::gnss {
 enum class DopplerNoiseStatus { Success, InvalidInput, BelowElevationMask, MissingTrackingNoise,
     NumericalFailure };
 
- /** Initial illustrative coefficients in m/s; not calibrated F9K performance. */
+/** Initial illustrative coefficients in m/s; not calibrated F9K performance. */
 struct DopplerTrackingPolicy {
     TrackingNoiseMode mode{TrackingNoiseMode::Hybrid};
     double floor_mps{0.02};
