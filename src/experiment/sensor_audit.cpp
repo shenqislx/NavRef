@@ -476,9 +476,9 @@ void export_statistics(Audit& a) {
 SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& receiver_id,
     const std::string& source_id,SensorAuditOutputs out) {
     if(receiver_id.empty() || source_id.empty())throw std::invalid_argument("Empty audit identity");
-    const std::array<std::ostream*,17> streams{&out.sensors,&out.gnss,&out.frames,&out.summary,
+    const std::array<std::ostream*,18> streams{&out.sensors,&out.gnss,&out.frames,&out.summary,
         &out.diagnostics,&out.segments,&out.windows,&out.histogram,&out.epochs,&out.association,
-        &out.pvt,&out.attitude,&out.dynamics,&out.alignment,&out.clock,&out.nmea,&out.configuration};
+        &out.pvt,&out.attitude,&out.dynamics,&out.alignment,&out.clock,&out.nmea,&out.configuration,&out.clock_consistency};
     if(std::set<std::ostream*>(streams.begin(),streams.end()).size()!=streams.size())
         throw std::invalid_argument("Audit output streams must be distinct");
     for(auto* o:streams){o->imbue(std::locale::classic());*o<<std::setprecision(17);}
@@ -493,21 +493,44 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
     out.epochs<<"clock_domain,domain_segment,native_tick,first_offset,last_offset,gx_count,gy_count,gz_count,ax_count,ay_count,az_count,complete_unique\n";
     out.association<<"meas_domain,meas_segment,meas_tick,meas_offset,raw_segment,raw_tick,raw_offset,status\n";
     out.diagnostics<<"byte_offset,event,detail\n";
-    out.clock<<"byte_offset,itow_ms,itow_in_range,segment_id,clock_bias_ns,clock_drift_nsps,time_accuracy_ns,frequency_accuracy_psps\n";
-    out.nmea<<"byte_offset,talker,kind,utc_seconds_of_day,date_ddmmyy,latitude_deg,longitude_deg,position_reported_valid,rmc_status,position_mode,navigation_status,speed_mps,course_deg,magnetic_variation_deg,fix_quality,num_sv,hdop,msl_height_m,geoid_separation_m,ellipsoidal_height_m,differential_age_s,differential_station,raw_sentence\n";
-    out.configuration<<"byte_offset,message,record,layer,position,key_decimal,key_name,value_width,raw_bits,detail\n";
+    out.clock<<"byte_offset,itow_ms,itow_in_range,segment_id,clock_bias_ns,clock_drift_nsps,time_accuracy_ns,frequency_accuracy_psps,gnss_time_evidence,nav_status_offset,week_set,tow_set\n";
+    out.clock_consistency<<"segment_id,previous_offset,current_offset,delta_time_s,delta_bias_ns,integrated_drift_ns,residual_ns\n";
+    out.nmea<<"byte_offset,talker,kind,utc_seconds_of_day,date_ddmmyy,latitude_deg,longitude_deg,position_reported_valid,rmc_status,position_mode,navigation_status,speed_mps,course_deg,magnetic_variation_deg,fix_quality,num_sv,hdop,msl_height_m,geoid_separation_m,ellipsoidal_height_m,differential_age_s,differential_station,raw_sentence,position_validity,utc_leap_second_candidate,invalid_auxiliary_fields\n";
+    out.configuration<<"byte_offset,message,record,layer,position,key_decimal,key_name,value_width,raw_bits,detail,protocol_constraints_valid,data_type,unit,physical_value,enum_label,semantic_valid\n";
     out.pvt<<"byte_offset,group,itow_ms,itow_in_range,fix_type,fix_ok,usable_3d,latitude_deg,longitude_deg,height_m,vn_mps,ve_mps,vd_mps,hacc_m,vacc_m,sacc_mps,carrier_solution\n";
     out.attitude<<"byte_offset,group,itow_ms,itow_in_range,roll_rad,pitch_rad,heading_rad,roll_valid,pitch_valid,heading_valid,roll_accuracy_rad,pitch_accuracy_rad,heading_accuracy_rad\n";
     out.dynamics<<"byte_offset,group,itow_ms,itow_in_range,gx_radps,gy_radps,gz_radps,ax_mps2,ay_mps2,az_mps2,gx_valid,gy_valid,gz_valid,ax_valid,ay_valid,az_valid\n";
     out.alignment<<"byte_offset,group,itow_ms,itow_in_range,yaw_rad,pitch_rad,roll_rad,status,error,automatic,angles_in_range,usable_angles\n";
     Audit a{out,{}, {}, {}, {}, {}};
     UbxReader reader(input);std::optional<std::uint32_t> startup;
+    // Keep native clock records until same-iTOW status evidence is available in either wire order.
+    // A separate evidence generation cuts on receiver integrity boundaries and native iTOW rollback.
+    struct ClockRow {
+        NavClockResult clock;
+        std::optional<std::uint64_t> segment;
+        std::uint64_t generation,cycle;
+    };
+    struct StatusRow {
+        std::uint64_t offset;
+        bool week,tow;
+    };
+    using StatusKey=std::tuple<std::uint64_t,std::uint64_t,std::uint32_t>;
+    std::vector<ClockRow> clocks;
+    std::map<StatusKey,std::vector<StatusRow>> statuses;
+    std::uint64_t generation=0;
+    std::optional<std::uint32_t> last_clock_tick,last_status_tick;
+    // Separate rollovers per stream so different output ordering cannot cut twice.
+    std::uint64_t clock_cycle=0,status_cycle=0;
+    auto evidence_cut=[&]() {
+        ++generation;clock_cycle=0;status_cycle=0;last_clock_tick.reset();last_status_tick.reset();
+    };
+    // Use a tuple rather than infer GPS week from native iTOW.
     std::uint64_t previous_end=0;
     while(const auto record=reader.next_record()) {
         const auto offset=std::visit([](const auto& x){return x.byte_offset;},*record);
         if(offset!=previous_end) {
             event(out.diagnostics,offset,"WIRE_GAP","Discarded bytes or rejected candidate before this frame");
-            a.cut_all("wire_gap");
+            a.cut_all("wire_gap");evidence_cut();
         }
         if(const auto* n=std::get_if<NmeaSentence>(&*record)) {
             previous_end=offset+n->text.size();
@@ -523,7 +546,13 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                     cell(o,x.msl_height_m);o<<',';cell(o,x.geoid_separation_m);o<<',';cell(o,x.ellipsoidal_height_m);o<<',';
                     cell(o,x.differential_age_s);o<<',';quote(o,x.differential_station);o<<',';
                     // Trim line endings in the CSV field, retaining complete sentence and checksum.
-                    quote(o,x.raw_sentence.substr(0,x.raw_sentence.find_last_not_of("\r\n")+1));o<<'\n';
+                    quote(o,x.raw_sentence.substr(0,x.raw_sentence.find_last_not_of("\r\n")+1));
+                    o<<','<<(x.position_validity==NmeaPositionValidity::ReportedValid?"ReportedValid":
+                        x.position_validity==NmeaPositionValidity::Invalid?"Invalid":"Unknown")<<','<<x.utc_leap_second_candidate<<',';
+                    std::string invalid;
+                    for(const auto& field:x.invalid_auxiliary_fields){if(!invalid.empty())invalid+=';';invalid+=field;}
+                    quote(o,invalid);o<<'\n';
+                    if(!invalid.empty())++a.result.nmea_auxiliary_invalid;
                 } catch(const std::invalid_argument& e) {
                     ++a.result.decode_failures;++a.result.failed_messages["NMEA"];
                     event(out.diagnostics,offset,"NMEA_DECODE_FAILURE",e.what());
@@ -535,6 +564,11 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
         const auto* f=std::get_if<UbxFrame>(&*record);
         previous_end=f->byte_offset+f->payload.size()+8;
         try {
+            if(is_navigation_poll(*f)) {
+                ++a.result.navigation_polls;
+                event(out.diagnostics,offset,"NAV_POLL",std::to_string(f->id.message_class)+":"+std::to_string(f->id.message_id));
+                continue;
+            }
             if(is_rawx(*f)) {
                 const auto x=decode_rawx(*f,receiver_id,source_id);++a.result.rawx_frames;
                 const auto& e=x.epoch;const auto t=gpst(e.measurement_time);
@@ -547,7 +581,7 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                     <<unsigned(x.receiver_status)<<','<<reset<<",,"<<e.observations.size()<<',';
                 cell(out.gnss,id);out.gnss<<'\n';
                 if(reset) {
-                    a.series["NAV-CLOCK:itow_ms"].cut("rawx_clock_reset");
+                    a.series["NAV-CLOCK:itow_ms"].cut("rawx_clock_reset");evidence_cut();
                     a.series["NAV-CLOCK:itow_ms"].unit="ms";
                     event(out.diagnostics,f->byte_offset,"RAWX_CLOCK_RESET","GNSS boundary; sensor reset not inferred");
                 }
@@ -558,8 +592,11 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                 auto& s=a.series["NAV-CLOCK:itow_ms"];s.unit="ms";
                 const auto id=s.add(tick,offset);
                 if(id&&tick)a.windows.add("NAV-CLOCK:itow_ms",*id,*tick,offset);
-                out.clock<<offset<<','<<x.itow_ms<<','<<bool(tick)<<',';cell(out.clock,id);
-                out.clock<<','<<x.clock_bias_ns<<','<<x.clock_drift_nsps<<','<<x.time_accuracy_ns<<','<<x.frequency_accuracy_psps<<'\n';
+                if(tick) {
+                    if(last_clock_tick&&x.itow_ms<*last_clock_tick)++clock_cycle;
+                    last_clock_tick=x.itow_ms;
+                } else evidence_cut();
+                clocks.push_back({x,id,generation,clock_cycle});
             } else if(is_nav_timegps(*f)) {
                 // Historical recordings remain decodable but TIMEGPS is not required for audit coverage.
                 const auto x=decode_nav_timegps(*f,receiver_id,source_id);++a.result.legacy_timegps_frames;
@@ -573,7 +610,7 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                 const auto x=decode_mon_ver(*f,source_id);++a.result.mon_ver_frames;
                 auto row=[&](const std::string& type,const std::string& value) {
                     out.configuration<<offset<<",MON-VER,";quote(out.configuration,type);
-                    out.configuration<<",,,,,,,";quote(out.configuration,value);out.configuration<<'\n';
+                    out.configuration<<",,,,,,,";quote(out.configuration,value);out.configuration<<",,,,,,\n";
                 };
                 if(x.poll)row("poll","");
                 else {row("software",x.software);row("hardware",x.hardware);for(const auto& ext:x.extensions)row("extension",ext);}
@@ -581,16 +618,20 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                 const auto x=decode_ack(*f,source_id);++a.result.ack_frames;
                 out.configuration<<offset<<','<<(x.acknowledged?"ACK-ACK":"ACK-NAK")<<",target,,,,,,,";
                 quote(out.configuration,std::to_string(x.target.message_class)+":"+std::to_string(x.target.message_id));
-                out.configuration<<'\n';
+                out.configuration<<",,,,,,\n";
             } else if(is_cfg_valget(*f)) {
                 const auto x=decode_cfg_valget(*f,source_id);++a.result.valget_frames;
                 auto row=[&](const CfgValue* v) {
                     auto& o=out.configuration;o<<offset<<",CFG-VALGET,"<<(x.version?"response":"query")<<','<<unsigned(x.layer)<<','<<x.position<<',';
                     if(v){o<<v->key<<',';quote(o,v->name);o<<','<<v->bytes.size()<<',';cell(o,v->raw_bits);}
                     else o<<",,,";
-                    o<<",\n";
+                    o<<",,"<<x.protocol_constraints_valid<<',';
+                    if(v){o<<int(v->type)<<',';quote(o,v->unit);o<<',';cell(o,v->physical_value);o<<',';quote(o,v->enum_label);o<<',';cell(o,v->semantic_valid);}
+                    else o<<",,,,";
+                    o<<'\n';
                 };
                 if(x.items.empty())row(nullptr);else for(const auto& v:x.items)row(&v);
+                if(!x.protocol_constraints_valid)event(out.diagnostics,offset,"CFG_CONSTRAINTS","Parsed VALGET outside protocol constraints");
             } else if(is_esf(*f)) {
                 const auto x=decode_esf(*f,receiver_id,source_id);
                 if(const auto* raw=std::get_if<EsfRaw>(&x.payload)) {
@@ -626,9 +667,14 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                 const auto x=decode_nav_status(*f,receiver_id,source_id);
                 if(startup && x.milliseconds_since_startup<*startup) {
                     event(out.diagnostics,f->byte_offset,"STARTUP_COUNTER_BACKWARD","Possible reboot or counter wrap; not confirmed");
-                    a.cut_all("startup_counter_backward");
+                    a.cut_all("startup_counter_backward");evidence_cut();
                 }
                 startup=x.milliseconds_since_startup;
+                if(x.measurement_time.native_tick) {
+                    if(last_status_tick&&x.itow_ms<*last_status_tick)++status_cycle;
+                    last_status_tick=x.itow_ms;
+                    statuses[{generation,status_cycle,x.itow_ms}].push_back({offset,x.week_set,x.tow_set});
+                }
                 event(out.diagnostics,f->byte_offset,"NAV_STATUS","iTOW="+std::to_string(x.itow_ms)+
                     ";flags="+std::to_string(x.flags)+";startup_ms="+std::to_string(x.milliseconds_since_startup));
             } else if(is_nav_pvt(*f)) {
@@ -648,8 +694,43 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
         } catch(const std::invalid_argument& e) {
             ++a.result.decode_failures;
             ++a.result.failed_messages[std::to_string(f->id.message_class)+":"+std::to_string(f->id.message_id)];
-            event(out.diagnostics,f->byte_offset,"DECODE_FAILURE",e.what());a.cut_all("decode_failure");
+            event(out.diagnostics,f->byte_offset,"DECODE_FAILURE",e.what());
+            if(is_mon_ver(*f)||is_ack(*f)||is_cfg_valget(*f))++a.result.configuration_failures;
+            else if(is_esf(*f)||is_rawx(*f)||is_nav_clock(*f)||is_nav_status(*f)||is_nav_timegps(*f)) {
+                a.cut_all("decode_failure");evidence_cut();
+            }
         }
+    }
+    // Match exact iTOW in the same receiver evidence generation and candidate cycle.
+    // Repeated status rows are ambiguous even if flags agree; never borrow the most recent status.
+    const ClockRow* previous_clock=nullptr;
+    bool previous_confirmed=false;
+    for(const auto& row:clocks) {
+        const auto& x=row.clock;
+        const auto it=statuses.find({row.generation,row.cycle,x.itow_ms});
+        const StatusRow* status=nullptr;
+        if(x.measurement_time.native_tick&&it!=statuses.end()&&it->second.size()==1)status=&it->second.front();
+        const bool confirmed=status&&status->week&&status->tow;
+        if(confirmed)++a.result.clock_gnss_time_confirmed;
+        const char* evidence=!x.measurement_time.native_tick?"invalid_itow":
+            it==statuses.end()?"missing_status":it->second.size()!=1?"ambiguous_status":
+            confirmed?"week_tow_set":"week_or_tow_unset";
+        auto& o=out.clock;o<<x.source.byte_offset.value_or(0)<<','<<x.itow_ms<<','<<bool(x.measurement_time.native_tick)<<',';
+        cell(o,row.segment);o<<','<<x.clock_bias_ns<<','<<x.clock_drift_nsps<<','<<x.time_accuracy_ns<<','<<x.frequency_accuracy_psps<<','<<evidence<<',';
+        if(status)o<<status->offset<<','<<status->week<<','<<status->tow;
+        else o<<",,";
+        o<<'\n';
+        if(previous_clock&&previous_confirmed&&confirmed&&row.segment&&row.segment==previous_clock->segment&&
+           row.generation==previous_clock->generation&&row.cycle==previous_clock->cycle&&x.itow_ms>previous_clock->clock.itow_ms) {
+            const auto& prev=previous_clock->clock;
+            const double dt=(x.itow_ms-prev.itow_ms)*0.001;
+            const double db=double(x.clock_bias_ns)-prev.clock_bias_ns;
+            const double integrated=(double(x.clock_drift_nsps)+prev.clock_drift_nsps)*0.5*dt;
+            out.clock_consistency<<*row.segment<<','<<prev.source.byte_offset.value_or(0)<<','<<x.source.byte_offset.value_or(0)
+                <<','<<dt<<','<<db<<','<<integrated<<','<<db-integrated<<'\n';
+            ++a.result.clock_confirmed_intervals;++a.result.clock_consistency_intervals;
+        }
+        previous_clock=&row;previous_confirmed=confirmed;
     }
     a.result.reader=reader.stats();
     if(a.result.reader.bytes_read>previous_end)event(out.diagnostics,previous_end,"WIRE_TAIL","Unparsed trailing bytes");
@@ -669,7 +750,7 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
     const bool imu_interval=std::any_of(complete.begin(),complete.end(),
         [](const auto& item){return item.second>=2;});
     const bool coverage=has_interval("RAWX:gpst_ns") &&
-        has_interval("NAV-CLOCK:itow_ms") && imu_interval;
+        has_interval("NAV-CLOCK:itow_ms") && a.result.clock_confirmed_intervals>0 && imu_interval;
     a.result.status=coverage&&integrity?SensorAuditStatus::Success:
         (imu||a.result.rawx_timed||a.result.clock_timed?SensorAuditStatus::PartialData:SensorAuditStatus::NoUsableData);
     out.diagnostics<<",\"SYNC_STATUS\",\"UNRESOLVED: no independently paired sensor-to-GPST anchors\"\n";

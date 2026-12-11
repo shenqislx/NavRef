@@ -82,14 +82,14 @@ int main(int argc, char** argv) {
                 segments(dir/"clock_segments.csv"),windows(dir/"timing_windows.csv"),histogram(dir/"interval_histogram.csv"),
                 epochs(dir/"sensor_epochs.csv"),association(dir/"raw_meas_association.csv"),
                 pvt(dir/"navigation_pvt.csv"),attitude(dir/"navigation_attitude.csv"),
-                dynamics(dir/"ins_dynamics.csv"),alignment(dir/"sensor_alignment.csv"),clock(dir/"receiver_clock.csv"),nmea(dir/"nmea_fix.csv"),configuration(dir/"receiver_configuration.csv");
+                dynamics(dir/"ins_dynamics.csv"),alignment(dir/"sensor_alignment.csv"),clock(dir/"receiver_clock.csv"),nmea(dir/"nmea_fix.csv"),configuration(dir/"receiver_configuration.csv"),clock_consistency(dir/"receiver_clock_consistency.csv");
             for(auto* stream:{&sensors,&gnss,&frames,&summary,&diagnostics,&segments,&windows,&histogram,
-                &epochs,&association,&pvt,&attitude,&dynamics,&alignment,&clock,&nmea,&configuration})
+                &epochs,&association,&pvt,&attitude,&dynamics,&alignment,&clock,&nmea,&configuration,&clock_consistency})
                 if(!*stream)throw std::runtime_error("Cannot create audit outputs");
             const auto result=audit_sensor_timing(input,audit_receiver,audit_input,
-                {sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration});
+                {sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration,clock_consistency});
             for(auto* stream:{&sensors,&gnss,&frames,&summary,&diagnostics,&segments,&windows,&histogram,
-                &epochs,&association,&pvt,&attitude,&dynamics,&alignment,&clock,&nmea,&configuration}) {
+                &epochs,&association,&pvt,&attitude,&dynamics,&alignment,&clock,&nmea,&configuration,&clock_consistency}) {
                 stream->close();if(!*stream)throw std::runtime_error("Cannot flush audit outputs");
             }
             if(result.reader.bytes_read!=identity.size_bytes ||

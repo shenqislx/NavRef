@@ -58,7 +58,7 @@ TEST(SensorAudit, TimeGps) {
 }
 
 struct Capture {
-    std::ostringstream sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration;
+    std::ostringstream sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration,clock_consistency;
     /**
      * @brief Run audit with independent streams.
      * @param bytes Binary log.
@@ -66,7 +66,7 @@ struct Capture {
      */
     SensorAuditResult run(const std::string& bytes) {
         std::istringstream input(bytes);
-        return audit_sensor_timing(input,"r","s",{sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration});
+        return audit_sensor_timing(input,"r","s",{sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration,clock_consistency});
     }
 };
 /**
