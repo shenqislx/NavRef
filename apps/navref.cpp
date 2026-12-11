@@ -118,11 +118,12 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Assessment output directory must be new or empty");
             std::filesystem::create_directories(dir);
             std::ofstream segments(dir/"clock_segments.csv"),windows(dir/"clock_rate_windows.csv"),
-                uptime(dir/"uptime_fit.csv"),events(dir/"clock_events.csv");
-            for(auto* stream:{&segments,&windows,&uptime,&events})
+                uptime(dir/"uptime_fit.csv"),events(dir/"clock_events.csv"),models(dir/"clock_models.csv"),
+                validation(dir/"clock_model_validation.csv"),calibrated(dir/"calibrated_tag_fit.csv");
+            for(auto* stream:{&segments,&windows,&uptime,&events,&models,&validation,&calibrated})
                 if(!*stream)throw std::runtime_error("Cannot create clock assessment outputs");
-            const auto result=assess_clocks(input,clock_receiver,clock_input,{segments,windows,uptime,events});
-            for(auto* stream:{&segments,&windows,&uptime,&events}) {
+            const auto result=assess_clocks(input,clock_receiver,clock_input,{segments,windows,uptime,events,models,validation,calibrated});
+            for(auto* stream:{&segments,&windows,&uptime,&events,&models,&validation,&calibrated}) {
                 stream->close();if(!*stream)throw std::runtime_error("Cannot flush clock assessment outputs");
             }
             if(result.reader.bytes_read!=identity.size_bytes||
@@ -131,8 +132,11 @@ int main(int argc, char** argv) {
             write_clock_assessment_summary(dir/"clock_summary.json",identity,clock_receiver,result);
             fmt::print("RAWX timed={} STATUS valid={} NAV-CLOCK={} sensor streams={} rate windows={} uptime fits={}\n",
                 result.rawx_timed,result.status_valid,result.clock_frames,result.sensor_streams,result.rate_windows,result.uptime_fits);
+            fmt::print("Native cadence RAW/MEAS={}/{}; sufficient rate models RAW/MEAS={}/{}; validated coverage RAW/MEAS={}/{}\n",
+                result.raw_cadence_segments,result.meas_cadence_segments,result.raw_rate_models,result.meas_rate_models,
+                result.raw_validated_models,result.meas_validated_models);
             fmt::print("Diagnostic output: {}. Sensor-to-GPST synchronization unresolved.\n",dir.string());
-            if(!result.rawx_timed&&!result.sensor_streams&&!result.status_valid)return 2;
+            if(!result.rawx_timed&&!result.sensor_streams&&!result.status_valid&&!result.calibrated_tags)return 2;
             if(!result.basic_coverage||result.decode_failures||result.reader.discarded_bytes||
                 result.reader.checksum_failures||result.reader.truncated_candidates||
                 result.reader.oversized_candidates||result.reader.invalid_nmea_candidates)return 3;

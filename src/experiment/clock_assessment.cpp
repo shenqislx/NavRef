@@ -281,7 +281,7 @@ struct Assessment {
             v<<','<<w.phase.rms()<<','<<std::max(std::abs(w.phase.min),std::abs(w.phase.max))<<',';
             if(rate&&e.training.reg.usable())v<<(w.reg.slope()/e.training.reg.slope()-1)*1e6;
             v<<','<<adequate<<'\n';
-            if(seconds==600&&adequate)e.holdout_ppm.add((w.reg.slope()/e.training.reg.slope()-1)*1e6);
+            if(seconds==600&&adequate&&w.phase.n==w.reg.n)e.holdout_ppm.add((w.reg.slope()/e.training.reg.slope()-1)*1e6);
         }
         w={};
     }
@@ -501,9 +501,9 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     out.models<<"stream,generation,segment,evidence_generation,closing_reason,reference_gpst_ns,reference_tick,training_pairs,training_span_s,training_max_gap_s,training_coverage,training_rate_ticks_per_s,training_rms_ticks,slope_iid_se_ticks_per_s,intercept_relative_ticks,fit_status,holdout_count,holdout_min_ppm,holdout_max_ppm,holdout_mean_ppm,holdout_stddev_ppm,phase_count,phase_min_s,phase_max_s,phase_mean_s,phase_stddev_s,phase_rms_s\n";
     out.validation<<"stream,generation,segment,evidence_generation,nominal_window_s,window_index,first_rawx_gpst_ns,last_rawx_gpst_ns,span_s,phase_count,phase_min_s,phase_max_s,phase_mean_s,phase_stddev_s,phase_rms_s,phase_max_abs_s,local_rate_error_ppm,adequate_600s_coverage\n";
     out.uptime<<"generation,segment,boundary_reason,first_offset,last_offset,reference_uptime_ms,reference_itow_ms,training_count,training_span_s,training_max_gap_s,offset_at_reference_ms,offset_slope_ns_per_s,training_rms_ns,slope_iid_se_ns_per_s,fit_status,holdout_count,holdout_min_ns,holdout_max_ns,holdout_mean_ns,holdout_stddev_ns\n";
-    out.calibrated<<"provider,generation,segment,boundary_reason,first_offset,last_offset,reference_meas_tick,reference_calib_ms,pairs,meas_span_ticks,max_gap_ticks,calib_ms_per_meas_tick,rms_calib_ms,slope_iid_se_ms_per_tick,intercept_calib_ms,numeric_difference_count,numeric_difference_min,numeric_difference_max,numeric_difference_mean,numeric_difference_stddev\n";
+    out.calibrated<<"provider,generation,segment,boundary_reason,first_offset,last_offset,reference_meas_tick,reference_calib_ms,pairs,meas_span_ticks,max_gap_ticks,calib_ms_per_meas_tick,rms_calib_ms,slope_iid_se_ms_per_tick,intercept_calib_ms,unwrapped_numeric_difference_count,unwrapped_numeric_difference_min,unwrapped_numeric_difference_max,unwrapped_numeric_difference_mean,unwrapped_numeric_difference_stddev\n";
     out.events<<"byte_offset,generation,evidence_generation,event,detail\n";
-    Assessment a{out};UbxReader reader(input);std::uint64_t end=0;
+    Assessment a{out,{}, {}, {}, {}, {},0,0,0,0,{}};UbxReader reader(input);std::uint64_t end=0;
     std::optional<std::uint32_t> startup;
     std::set<std::string> observed_streams;
     while(const auto record=reader.next_record()) {

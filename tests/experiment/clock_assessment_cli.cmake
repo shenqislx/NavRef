@@ -6,7 +6,7 @@ execute_process(COMMAND "${NAVREF}" clock-assess --input "${WORK_DIR}/empty.ubx"
 if(NOT result EQUAL 2)
     message(FATAL_ERROR "Expected no data exit 2: ${result} ${output} ${error}")
 endif()
-foreach(name clock_segments clock_rate_windows uptime_fit clock_events)
+foreach(name clock_segments clock_rate_windows uptime_fit clock_events clock_models clock_model_validation calibrated_tag_fit)
     if(NOT EXISTS "${WORK_DIR}/out/${name}.csv")
         message(FATAL_ERROR "Missing ${name}.csv")
     endif()
