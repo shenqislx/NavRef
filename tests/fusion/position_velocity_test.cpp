@@ -5,7 +5,7 @@ namespace navref::gnss {
 namespace {
 using namespace test_fixture;
 
-/** @brief Verify shared selection, partial rows, frozen geometry and propagated covariance. */
+/** @brief Verify shared selection, separate four-state covariances and converged-position geometry. */
 TEST(PositionVelocity, BroadcastSequential) {
     const auto truth=receiver();
     const auto t=at(150);
@@ -43,7 +43,7 @@ TEST(PositionVelocity, BroadcastSequential) {
     };
     const auto out=fusion::solve_position_velocity_epoch(s,t,t,seed,bias-100,requests,code_path,rate_path);
     ASSERT_EQ(out.status,fusion::PositionVelocityStatus::Success);
-    ASSERT_TRUE(out.selection && out.selection->context && out.position.solution && out.velocity.solution && out.solution);
+    ASSERT_TRUE(out.selection && out.selection->context && out.position.solution && out.velocity.solution);
     const auto& p=*out.position.solution;const auto& v=*out.velocity.solution;
     EXPECT_LT((p.position_ecef_m-truth.position_ecef_m).norm(),1e-3);
     EXPECT_LT((v.position_ecef_m-p.position_ecef_m).norm(),1e-10);
@@ -51,23 +51,26 @@ TEST(PositionVelocity, BroadcastSequential) {
     EXPECT_NEAR(p.clock_bias_m,bias,1e-3);EXPECT_NEAR(v.clock_drift_mps,drift,1e-5);
     EXPECT_FALSE(out.position.selection);EXPECT_FALSE(out.velocity.selection);
     EXPECT_EQ(s.begin_epoch(t,t,seed,requests).status,EpochProductStatus::InvalidInput);
-    const auto& J=out.solution->velocity_position_sensitivity;
-    const auto& P=out.solution->covariance;
-    Eigen::Matrix4d G=Eigen::Matrix4d::Zero();G.leftCols<3>()=J;
-    EXPECT_GT(J.norm(),0);
-    EXPECT_TRUE((P.topLeftCorner<4,4>().isApprox(p.covariance,1e-12)));
-    EXPECT_TRUE((P.bottomLeftCorner<4,4>().isApprox(G*p.covariance,1e-12)));
-    EXPECT_TRUE((P.bottomRightCorner<4,4>().isApprox(v.covariance+G*p.covariance*G.transpose(),1e-12)));
-    EXPECT_TRUE(P.isApprox(P.transpose(),1e-12));
-    EXPECT_EQ(P.llt().info(),Eigen::Success);
+    EXPECT_TRUE(p.covariance.allFinite());EXPECT_TRUE(v.covariance.allFinite());
+    EXPECT_EQ(p.covariance.llt().info(),Eigen::Success);
+    EXPECT_EQ(v.covariance.llt().info(),Eigen::Success);
 
-    // The derivative should not depend strongly on a modest difference-step change.
-    EpochProductSelector second(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
-    fusion::PositionVelocityPolicy other_policy;other_policy.position_difference_step_m=20.0;
-    const auto again=fusion::solve_position_velocity_epoch(second,t,t,seed,bias-100,requests,code_path,rate_path,other_policy);
-    ASSERT_EQ(again.status,fusion::PositionVelocityStatus::Success);
-    ASSERT_TRUE(again.solution);
-    EXPECT_LT((again.solution->velocity_position_sensitivity-J).norm(),1e-5);
+    // Compare the unified path with independently selected standalone solvers.
+    EpochProductSelector pos_only(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    const auto pos=fusion::solve_pseudorange_position_epoch(pos_only,t,t,seed,bias-100,requests,code_path);
+    ASSERT_EQ(pos.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(pos.solution);
+    auto vel_seed=seed;vel_seed.broadcast->position_ecef_m=pos.solution->position_ecef_m;
+    EpochProductSelector vel_only(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    const auto vel=fusion::solve_doppler_velocity_epoch(vel_only,t,t,vel_seed,requests,rate_path);
+    ASSERT_EQ(vel.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(vel.solution);
+    EXPECT_LT((p.position_ecef_m-pos.solution->position_ecef_m).norm(),1e-6);
+    EXPECT_NEAR(p.clock_bias_m,pos.solution->clock_bias_m,1e-6);
+    EXPECT_TRUE(p.covariance.isApprox(pos.solution->covariance,1e-8));
+    EXPECT_LT((v.velocity_ecef_mps-vel.solution->velocity_ecef_mps).norm(),1e-8);
+    EXPECT_NEAR(v.clock_drift_mps,vel.solution->clock_drift_mps,1e-8);
+    EXPECT_TRUE(v.covariance.isApprox(vel.solution->covariance,1e-8));
 
     // No Doppler coverage must preserve a valid position solution.
     EpochProductSelector code_only(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
@@ -76,7 +79,7 @@ TEST(PositionVelocity, BroadcastSequential) {
     const auto partial=fusion::solve_position_velocity_epoch(code_only,t,t,seed,bias-100,only_code,code_path,rate_path);
     EXPECT_EQ(partial.status,fusion::PositionVelocityStatus::VelocityUnavailable);
     ASSERT_TRUE(partial.position.solution);
-    EXPECT_FALSE(partial.velocity.solution || partial.solution);
+    EXPECT_FALSE(partial.velocity.solution);
     EXPECT_EQ(partial.velocity.status,fusion::DopplerStatus::InsufficientDoppler);
 }
 
@@ -90,7 +93,7 @@ TEST(PositionVelocity, InvalidPolicyAndPartial) {
     const auto rate_path=[](const EpochProductLink&)->std::optional<fusion::DopplerPathTerms> {
         return fusion::DopplerPathTerms{corrections()};
     };
-    fusion::PositionVelocityPolicy invalid;invalid.position_difference_step_m=0;
+    fusion::PositionVelocityPolicy invalid;invalid.velocity.noise.max_sigma_mps=0;
     const auto bad=fusion::solve_position_velocity_epoch(s,at(150),at(150),antenna_states(),0,{r},
         code_path,rate_path,invalid);
     EXPECT_EQ(bad.status,fusion::PositionVelocityStatus::InvalidInput);EXPECT_FALSE(bad.selection);
@@ -98,7 +101,7 @@ TEST(PositionVelocity, InvalidPolicyAndPartial) {
         code_path,rate_path);
     ASSERT_TRUE(good.selection && good.selection->context);
     EXPECT_EQ(good.status,fusion::PositionVelocityStatus::PositionUnavailable);
-    EXPECT_FALSE(good.solution || good.velocity.solution);
+    EXPECT_FALSE(good.position.solution || good.velocity.solution);
 }
 
 /** @brief A missing L5 code bias must not invalidate its selected Doppler row. */
