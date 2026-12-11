@@ -104,7 +104,7 @@ UbxReader is non-copyable and non-movable: its lookahead, offsets, EOF state and
 
 The payload view reads U1/U2/U4/U8, I1/I2/I4/I8, R4/R8 by offset without struct casts or alignment assumptions. Floating-point values require IEEE-754 and preserve nonfinite values for decoder-level validation. Bounds violations throw. The view borrows a stable payload vector. Neither frame validity nor scalar decoding establishes semantic measurement validity. Tests cover known bytes, frame boundaries, checksum recovery, corrupted length, EOF, maximum length, stream failure, signed fields, IEEE-754 and bounds checks.
 
-NAV-PVT, ESF messages, generalized message dispatch, input indexing and actual F9K log validation remain deferred.
+ESF messages, generalized message dispatch, input indexing and actual F9K log validation remain deferred. NAV-PVT is implemented in Phase 1.8a below.
 
 ## Phase 1.2 RAWX decoding
 
@@ -215,3 +215,9 @@ Use solve_pseudorange_position_epoch(selector, ..., path, policy) for built-in c
 ## Phase 1.7c sequential P/V
 
 Call solve_position_velocity_epoch(selector, reception, cutoff, seed, clock_seed_m, requests, code_path, rate_path, policy) with the same receiver stream and code/Doppler masks. Selection occurs once. Position and velocity callbacks remain separate and use the existing built-in noise policies. Success requires both individual solutions; PositionUnavailable stops the solve and VelocityUnavailable retains the valid position. Read position.solution->covariance and velocity.solution->covariance separately. Velocity covariance is conditional on fixed SPP position; no combined covariance, sensitivity calculation or time update is performed. Standalone APIs remain supported.
+
+## Phase 1.8a NAV-PVT receiver baseline
+
+Use UbxReader and decode_nav_pvt for primary class 01/id 07, exactly 92 bytes (F9 LAP 1.50, section 3.15.14, pp. 122–125; [interface description](https://content.u-blox.com/sites/default/files/documents/u-blox-F9-LAP-1.50_InterfaceDescription_UBXDOC-963802114-13052.pdf)). Retain receiver/source/byte offset, native iTOW in milliseconds, raw UTC calendar and signed nano, flags (including flags3), fix type, carrier status, number of satellites, LLH, ellipsoidal and MSL heights, NED velocity, accuracy indicators, heading and pDOP. Invalid fixes and unknown fix codes retain decoded values. The conservative 3D comparison gate excludes no-fix, 2D, time-only, unknown, invalid LLH and unset fix-ok; DR-only and combined fixes remain separately identifiable. Fix validity does not certify velocity accuracy, synchronization or independence. For WGS84-attested data use nav_pvt_wgs84_ecef, rotating local NED velocity into ECEF at the reported LLH; never use MSL height for ECEF. The caller must verify datum/realization and antenna vs configured navigation reference point; no lever-arm or reference-point transform is inferred.
+
+NAV-PVT iTOW is week-relative and lacks GPS week. Preserve it as an unresolved native tick; UTC nano is not an iTOW correction. Do not assign GPST by copying the host date or silently matching the nearest RAWX frame. Full-week association, rollover, clock resets, and time/point alignment belong to Phase 1.8b. NAV-PVT accuracy estimates are not a complete covariance. F9K GNSS/DR output is a receiver baseline, not independent ground truth. No NAV2, NAV-PVAT, ESF, high-precision position messages or CLI integration in this phase; actual firmware and logs remain to be verified.

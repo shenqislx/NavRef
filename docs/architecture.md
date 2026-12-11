@@ -159,3 +159,5 @@ Phase 1.7a adds fixed-position GPS Doppler WLS for ECEF antenna velocity and com
 Phase 1.7b adds bounded independent Doppler weighting with one common receiver clock drift and one signal per satellite. EpochProductContext names selected, locked epoch products. Position and velocity APIs use overloads rather than correlated/modeled suffixes. SPP retains its correlated GF code covariance. Joint P/V orchestration remains pending. See mathematical reference v0.35.
 
 Phase 1.7c introduces solve_position_velocity_epoch: one selector advancement, projected code/Doppler contexts, SPP then Doppler at converged position. Return separate four-state covariances without position-to-velocity uncertainty propagation. Partial results remain available. See mathematical reference v0.36.
+
+Phase 1.8a adds the NAV-PVT decoder to navref_io, reusing UbxReader, UbxPayloadView and Atlas. It retains native time and receiver fix/accuracy metadata and offers explicit WGS84 ECEF conversion for usable 3D baseline results; no estimator coupling, week inference or dataset alignment yet.

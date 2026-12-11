@@ -159,3 +159,5 @@ Phase 1.7a adds library-level fixed-position GPS Doppler velocity and receiver c
 Phase 1.7b adds bounded independent GPS Doppler rate-domain noise and a CP/GF rate adapter. Pseudorange and Doppler entry points use overloads, with EpochProductContext naming selected epoch products. SPP retains its existing GF covariance model. No F9K calibration or joint P/V orchestration yet.
 
 Phase 1.7c adds sequential single-epoch GPS position and velocity with one product selection. Existing four-state solvers return separate covariances; Doppler uses the converged SPP position and its covariance remains conditional on fixed position. No P/V covariance propagation or inter-epoch state estimation. Real-data evaluation remains pending.
+
+Phase 1.8a adds primary UBX-NAV-PVT decoding (F9 LAP 1.50 layout), native time/quality/source retention and explicit WGS84 LLH/NED-to-ECEF conversion for usable 3D receiver baseline samples. No inferred GPS week, reference-point alignment or ground-truth claim; actual F9K data validation and epoch association remain pending.
