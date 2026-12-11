@@ -46,11 +46,12 @@ std::optional<double> raw_doppler_sigma(const gnss::EpochProductLink& link) {
  * @param plan Immutable selected links. @param path Frozen path-rate terms.
  * @param noise Absolute independent total range-rate sigma. @param policy WLS policy.
  * @return Conditional velocity, drift, and diagnostics. */
-DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
-    const DopplerPathEvaluator& path,const DopplerNoiseEvaluator& noise,
-    const estimation::WlsPolicy& policy) {
+static DopplerResult solve_doppler_impl(const gnss::EpochProductPlan& plan,
+    const DopplerPathEvaluator& path,const DopplerStochasticEvaluator& noise,
+    const estimation::WlsPolicy& policy,bool correlated) {
     DopplerResult result;
-    if(!path || !noise || !estimation::valid_wls_policy(policy) || plan.links().empty()) return result;
+    if(!path || !noise || !estimation::valid_wls_policy(policy) || plan.links().empty() ||
+        (correlated && !estimation::valid_covariance_policy(policy.measurement_covariance))) return result;
     const auto& seed=kinematics(plan.links().front());
     const auto capacity=static_cast<Eigen::Index>(plan.links().size());
     Eigen::MatrixXd H(capacity,4);
@@ -81,18 +82,28 @@ DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
             exclude(DopplerExclusionReason::PredictionFailure,prediction.status);
             continue;
         }
-        const auto s=noise(link);
-        if(!s || !std::isfinite(*s) || *s<=0.0) {
-            exclude(DopplerExclusionReason::InvalidWeight);
+        auto report=noise(link,*corrections);
+        std::optional<Eigen::MatrixXd> marginal;
+        if(report.status==gnss::DopplerNoiseStatus::Success) {
+            if(report.terms && report.terms->satellite==o.satellite && report.terms->signal==o.signal)
+                marginal=gnss::assemble_doppler_covariance({*report.terms});
+            if(!marginal) {report.status=gnss::DopplerNoiseStatus::InvalidInput;report.terms.reset();}
+        }
+        result.noise_diagnostics.push_back({o.satellite,o.signal,report});
+        if(!marginal) {
+            exclude(report.status==gnss::DopplerNoiseStatus::BelowElevationMask?
+                DopplerExclusionReason::BelowElevationMask:DopplerExclusionReason::InvalidWeight);
             continue;
         }
+        const double s=correlated?std::sqrt((*marginal)(0,0)):report.terms->external_independent_sigma_mps;
+        result.accepted_noise.push_back(*report.terms);
         const auto n=static_cast<Eigen::Index>(rows.size());
         const auto& p=*prediction.value;
         H.row(n).head<3>()=p.jacobian.velocity.transpose();
         H(n,3)=p.jacobian.clock_drift;
         residual(n)=p.residual;
-        sigma(n)=*s;
-        rows.push_back({o.satellite,o.signal,p.residual,*s});
+        sigma(n)=s;
+        rows.push_back({o.satellite,o.signal,p.residual,s});
         accepted.insert(o.satellite);
     }
     const auto n=static_cast<Eigen::Index>(rows.size());
@@ -103,7 +114,17 @@ DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
     H.conservativeResize(n,4);
     residual.conservativeResize(n);
     sigma.conservativeResize(n);
-    result.linear_diagnostics=estimation::solve_wls(H,residual,sigma,policy);
+    const auto R=gnss::assemble_doppler_covariance(result.accepted_noise);
+    if(!R) {result.status=DopplerStatus::InvalidCovariance;return result;}
+    std::optional<estimation::MeasurementWhitening> whitening;
+    if(correlated) {
+        whitening=estimation::make_measurement_whitening(*R,policy.measurement_covariance);
+        if(!whitening) {result.status=DopplerStatus::InvalidCovariance;return result;}
+        const auto A=whitening->apply_matrix(H);
+        const auto y=whitening->apply_vector(residual);
+        if(!A || !y) {result.status=DopplerStatus::NumericalFailure;return result;}
+        result.linear_diagnostics=estimation::solve_wls(*A,*y,Eigen::VectorXd::Ones(n),policy);
+    } else result.linear_diagnostics=estimation::solve_wls(H,residual,sigma,policy);
     const auto& fit=*result.linear_diagnostics;
     result.status=translate(fit.status);
     if(fit.status!=estimation::WlsStatus::Success) return result;
@@ -114,7 +135,12 @@ DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
     const Eigen::Vector4d delta=*fit.increment;
     const Eigen::Vector3d velocity=seed.velocity_ecef_mps+delta.head<3>();
     const Eigen::VectorXd post=residual-H*delta;
-    const double cost=(post.array()/sigma.array()).matrix().squaredNorm();
+    double cost=0;
+    if(whitening) {
+        const auto whitened=whitening->apply_vector(post);
+        if(!whitened) {result.status=DopplerStatus::NumericalFailure;return result;}
+        cost=whitened->squaredNorm();
+    } else cost=post.cwiseQuotient(sigma).squaredNorm();
     if(!velocity.allFinite() || velocity.stableNorm()>=kSpeedOfLightMps*0.01 ||
         !post.allFinite() || !std::isfinite(cost)) {
         result.status=DopplerStatus::NumericalFailure;
@@ -129,7 +155,7 @@ DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
     const std::string frame=precise?precise->link.context->frame:"WGS84";
     result.solution=DopplerSolution{seed.position_ecef_m,velocity,delta(3),*fit.covariance,
         plan.mode(),frame,plan.transition().current_datum,plan.reception_time(),
-        std::move(rows),cost,n-4};
+        std::move(rows),cost,n-4,*R,whitening?whitening->condition_number():1.0};
     return result;
 }
 
@@ -138,22 +164,98 @@ DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
  * @param antenna Fixed antenna position and velocity seed. @param requests Raw links.
  * @param path Path-rate evaluator. @param noise Absolute sigma. @param policy WLS policy.
  * @return Product selection and conditional velocity result. */
-DopplerResult solve_doppler_epoch(gnss::EpochProductSelector& selector,GnssTime reception,
+static DopplerResult solve_epoch_impl(gnss::EpochProductSelector& selector,GnssTime reception,
     GnssTime available_at,const gnss::EpochAntennaKinematics& antenna,
     const std::vector<gnss::EpochLinkRequest>& requests,const DopplerPathEvaluator& path,
-    const DopplerNoiseEvaluator& noise,const estimation::WlsPolicy& policy) {
-    if(!path || !noise || !estimation::valid_wls_policy(policy)) return {};
+    const DopplerStochasticEvaluator& noise,const estimation::WlsPolicy& policy,bool correlated) {
+    if(!path || !noise || !estimation::valid_wls_policy(policy) ||
+        (correlated && !estimation::valid_covariance_policy(policy.measurement_covariance))) return {};
     auto doppler_requests=requests;
     for(auto& r:doppler_requests) r.required={false,false,r.required.doppler};
     auto selection=selector.begin_epoch(reception,available_at,antenna,doppler_requests);
     DopplerResult result;
-    if(selection.plan) result=solve_doppler_plan(*selection.plan,path,noise,policy);
+    if(selection.plan) result=solve_doppler_impl(*selection.plan,path,noise,policy,correlated);
     else if(selection.status==gnss::EpochProductStatus::InvalidInput)
         result.status=DopplerStatus::InvalidInput;
     else result.status=selection.status==gnss::EpochProductStatus::NoEligibleObservations?
         DopplerStatus::InsufficientDoppler:DopplerStatus::ProductSelectionFailed;
     result.selection=std::move(selection);
     return result;
+}
+
+
+/** @brief Adapt the legacy independent absolute sigma callback.
+ * @param noise Legacy evaluator. @return Equivalent component evaluator. */
+static DopplerStochasticEvaluator independent_adapter(const DopplerNoiseEvaluator& noise) {
+    if(!noise) return {};
+    return [noise](const gnss::EpochProductLink& link,const gnss::PathCorrections&) {
+        gnss::DopplerNoiseResult out;
+        const auto s=noise(link);
+        if(!s || !std::isfinite(*s) || *s<=0.0) return out;
+        const auto& o=link.request.observation;
+        gnss::DopplerNoiseTerms a{o.satellite,o.signal};
+        a.external_independent_sigma_mps=*s;
+        out.status=gnss::DopplerNoiseStatus::Success;out.terms=a;
+        out.dominant_source=gnss::TrackingNoiseDominantSource::External;
+        return out;
+    };
+}
+
+/** @brief Legacy independent plan solve. @param plan Plan. @param path Path rates.
+ * @param noise Absolute independent sigma. @param policy WLS policy. @return Solution. */
+DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,const DopplerPathEvaluator& path,
+    const DopplerNoiseEvaluator& noise,const estimation::WlsPolicy& policy) {
+    return solve_doppler_impl(plan,path,independent_adapter(noise),policy,false);
+}
+
+/** @brief Legacy independent epoch solve. @param selector Stream. @param reception GPST.
+ * @param available_at Cutoff. @param antenna Fixed state. @param requests Raw links.
+ * @param path Path rates. @param noise Absolute sigma. @param policy WLS policy. @return Solution. */
+DopplerResult solve_doppler_epoch(gnss::EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
+    const gnss::EpochAntennaKinematics& antenna,const std::vector<gnss::EpochLinkRequest>& requests,
+    const DopplerPathEvaluator& path,const DopplerNoiseEvaluator& noise,const estimation::WlsPolicy& policy) {
+    return solve_epoch_impl(selector,reception,available_at,antenna,requests,path,independent_adapter(noise),policy,false);
+}
+
+/** @brief Correlated plan solve. @param plan Plan. @param path Path rates.
+ * @param noise Budget evaluator. @param policy WLS policy. @return Solution. */
+DopplerResult solve_doppler_plan_correlated(const gnss::EpochProductPlan& plan,const DopplerPathEvaluator& path,
+    const DopplerStochasticEvaluator& noise,const estimation::WlsPolicy& policy) {
+    return solve_doppler_impl(plan,path,noise,policy,true);
+}
+
+/** @brief Correlated epoch solve. @param selector Stream. @param reception GPST.
+ * @param available_at Cutoff. @param antenna Fixed state. @param requests Raw links.
+ * @param path Path rates. @param noise Budget evaluator. @param policy WLS policy. @return Solution. */
+DopplerResult solve_doppler_epoch_correlated(gnss::EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
+    const gnss::EpochAntennaKinematics& antenna,const std::vector<gnss::EpochLinkRequest>& requests,
+    const DopplerPathEvaluator& path,const DopplerStochasticEvaluator& noise,const estimation::WlsPolicy& policy) {
+    return solve_epoch_impl(selector,reception,available_at,antenna,requests,path,noise,policy,true);
+}
+
+/** @brief Bind validated empirical noise parameters. @param noise Model policy. @return Evaluator. */
+static DopplerStochasticEvaluator modeled_adapter(const gnss::DopplerNoisePolicy& noise) {
+    return [noise](const gnss::EpochProductLink& link,const gnss::PathCorrections&) {
+        return gnss::evaluate_link_doppler_noise(link,{},noise);
+    };
+}
+
+/** @brief Modeled plan solve. @param plan Plan. @param path Path rates.
+ * @param noise Noise policy. @param policy WLS policy. @return Solution. */
+DopplerResult solve_doppler_plan_modeled(const gnss::EpochProductPlan& plan,const DopplerPathEvaluator& path,
+    const gnss::DopplerNoisePolicy& noise,const estimation::WlsPolicy& policy) {
+    if(!gnss::valid_doppler_noise_policy(noise)) return {};
+    return solve_doppler_plan_correlated(plan,path,modeled_adapter(noise),policy);
+}
+
+/** @brief Modeled epoch solve. @param selector Stream. @param reception GPST.
+ * @param available_at Cutoff. @param antenna Fixed state. @param requests Raw links.
+ * @param path Path rates. @param noise Noise policy. @param policy WLS policy. @return Solution. */
+DopplerResult solve_doppler_epoch_modeled(gnss::EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
+    const gnss::EpochAntennaKinematics& antenna,const std::vector<gnss::EpochLinkRequest>& requests,
+    const DopplerPathEvaluator& path,const gnss::DopplerNoisePolicy& noise,const estimation::WlsPolicy& policy) {
+    if(!gnss::valid_doppler_noise_policy(noise)) return {};
+    return solve_doppler_epoch_correlated(selector,reception,available_at,antenna,requests,path,modeled_adapter(noise),policy);
 }
 
 }

@@ -180,6 +180,37 @@ TEST(Doppler, PreciseIndependentReference) {
     EXPECT_LT((actual-post).norm(),1e-5);
     EXPECT_NEAR(r.solution->weighted_residual_sum_squares,post.cwiseQuotient(sigmas).squaredNorm(),1e-3);
     EXPECT_LT((A.transpose()*actual.cwiseQuotient(sigmas)).norm(),1e-3);
+    ASSERT_TRUE(r.selection && r.selection->plan);
+
+    // Independent LDLT reference for a shared exact-signal receiver residual.
+    // This synthetic six-direction geometry includes below-horizon links; supply
+    // explicit test budgets rather than applying a physical elevation mask.
+    const auto correlated=fusion::solve_doppler_plan_correlated(*r.selection->plan,
+        [](const EpochProductLink&){return std::optional<PathCorrections>(corrections());},
+        [](const EpochProductLink& link,const PathCorrections&) {
+            DopplerNoiseResult report;
+            const auto& o=link.request.observation;
+            DopplerNoiseTerms terms{o.satellite,o.signal};
+            terms.external_independent_sigma_mps=*fusion::raw_doppler_sigma(link);
+            terms.receiver_signal_rate_loading_mps=0.1;
+            report.terms=terms;report.status=DopplerNoiseStatus::Success;return report;
+        });
+    ASSERT_EQ(correlated.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(correlated.solution);
+    Eigen::MatrixXd R=Eigen::MatrixXd::Constant(6,6,0.01);
+    R.diagonal()+=sigmas.array().square().matrix();
+    const auto rf=R.ldlt();
+    const Eigen::Matrix4d cov=(H.transpose()*rf.solve(H)).ldlt().solve(Eigen::Matrix4d::Identity());
+    const Eigen::Vector4d dx=cov*H.transpose()*rf.solve(perturb);
+    const Eigen::VectorXd resid=perturb-H*dx;
+    EXPECT_TRUE(correlated.solution->measurement_covariance_m2ps2.isApprox(R,1e-12));
+    EXPECT_TRUE(correlated.solution->covariance.isApprox(cov,1e-6));
+    EXPECT_LT((correlated.solution->velocity_ecef_mps-truth.velocity_ecef_mps-dx.head<3>()).norm(),1e-5);
+    EXPECT_NEAR(correlated.solution->clock_drift_mps,drift+dx(3),1e-5);
+    EXPECT_NEAR(correlated.solution->weighted_residual_sum_squares,resid.dot(rf.solve(resid)),1e-3);
+    EXPECT_GT(correlated.solution->correlation_condition_number,1.0);
+    EXPECT_EQ(correlated.accepted_noise.size(),6u);
+
 }
 
 
@@ -250,6 +281,37 @@ TEST(Doppler, GeometryRankAndCondition) {
         EXPECT_FALSE(r.solution);
         ASSERT_TRUE(r.linear_diagnostics);
     }
+}
+
+
+/** @brief Validate built-in policy before selecting, and preserve noise diagnostics. */
+TEST(Doppler, ModeledPolicyAndDiagnostics) {
+    auto s=selector(ProductMode::Precise,bundle());
+    auto r=code();r.required={false,false,true};
+    r.observation.doppler_hz.standard_deviation=0.5;
+    const auto path=[](const EpochProductLink&){return std::optional<PathCorrections>(corrections());};
+    DopplerNoisePolicy invalid;invalid.tracking.floor_mps=-1;
+    const auto bad=fusion::solve_doppler_epoch_modeled(s,at(150),at(150),antenna_states(),{r},path,invalid);
+    EXPECT_EQ(bad.status,fusion::DopplerStatus::InvalidInput);
+    EXPECT_FALSE(bad.selection);
+    estimation::WlsPolicy wp;wp.measurement_covariance.max_condition_number=0;
+    const auto bad_cov=fusion::solve_doppler_epoch_modeled(s,at(150),at(150),antenna_states(),{r},path,{},wp);
+    EXPECT_EQ(bad_cov.status,fusion::DopplerStatus::InvalidInput);
+    EXPECT_FALSE(bad_cov.selection);
+    const auto good=fusion::solve_doppler_epoch_modeled(s,at(150),at(150),antenna_states(),{r},path);
+    ASSERT_TRUE(good.selection && good.selection->plan);
+    EXPECT_EQ(good.status,fusion::DopplerStatus::InsufficientDoppler);
+    ASSERT_EQ(good.noise_diagnostics.size(),1u);
+    ASSERT_TRUE(good.noise_diagnostics.front().report.elevation_rad);
+    const auto direct=evaluate_link_doppler_noise(good.selection->plan->links().front());
+    EXPECT_EQ(good.noise_diagnostics.front().report.status,direct.status);
+    const auto masked=fusion::solve_doppler_plan_correlated(*good.selection->plan,path,
+        [](const EpochProductLink& link,const PathCorrections&) {
+            return evaluate_doppler_noise(link.request.observation,0.0,ProductMode::Precise);
+        });
+    ASSERT_EQ(masked.exclusions.size(),1u);
+    EXPECT_EQ(masked.exclusions.front().reason,fusion::DopplerExclusionReason::BelowElevationMask);
+    EXPECT_TRUE(masked.accepted_noise.empty());
 }
 
 }
