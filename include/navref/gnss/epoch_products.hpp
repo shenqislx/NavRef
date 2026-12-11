@@ -81,7 +81,7 @@ struct EpochProductAttempt {
 
 enum class EpochProductStatus {
     Success, InvalidInput, NoEligibleObservations, ProductsUnavailable,
-    GeometryFailure, StalePlan, LocalContextChanged
+    GeometryFailure, StaleContext, LocalContextChanged
 };
 
 enum class ProductTransition {
@@ -121,7 +121,7 @@ struct EpochProductLink {
 
 class EpochProductSelector;
 
-class EpochProductPlan {
+class EpochProductContext {
 public:
     [[nodiscard]] ProductMode mode() const noexcept;
     [[nodiscard]] GnssTime reception_time() const noexcept;
@@ -130,7 +130,7 @@ public:
 
 private:
     friend class EpochProductSelector;
-    EpochProductPlan(std::shared_ptr<const int> owner, ProductMode mode,
+    EpochProductContext(std::shared_ptr<const int> owner, ProductMode mode,
         GnssTime reception_time, GnssTime available_at, std::vector<EpochProductLink> links,
         EpochProductTransition transition);
     std::shared_ptr<const int> owner_;
@@ -147,13 +147,13 @@ struct EpochSelectionResult {
     std::optional<ProductMode> actual_mode;
     std::vector<EpochLinkDiagnostic> exclusions;
     std::vector<EpochProductAttempt> attempts;
-    std::optional<EpochProductPlan> plan;
+    std::optional<EpochProductContext> context;
 };
 
 struct LockedEpochResult {
     EpochProductStatus status;
     std::vector<EpochLinkDiagnostic> diagnostics;
-    std::optional<EpochProductPlan> plan;
+    std::optional<EpochProductContext> context;
 };
 
 /* One selector per receiver processing stream. Own immutable product inputs and
@@ -170,18 +170,18 @@ public:
         GnssTime available_at, const EpochAntennaKinematics& antenna,
         const std::vector<EpochLinkRequest>& requests);
 
-    [[nodiscard]] std::optional<EpochProductPlan> restrict_links(const EpochProductPlan& plan,
+    [[nodiscard]] std::optional<EpochProductContext> restrict_links(const EpochProductContext& plan,
         const std::vector<std::size_t>& indices) const;
 
-    [[nodiscard]] LockedEpochResult relinearize(const EpochProductPlan& plan,
+    [[nodiscard]] LockedEpochResult relinearize(const EpochProductContext& plan,
         const EpochAntennaKinematics& antenna) const;
 
-    [[nodiscard]] LockedEpochResult refresh_local_context(const EpochProductPlan& plan,
+    [[nodiscard]] LockedEpochResult refresh_local_context(const EpochProductContext& plan,
         const EpochAntennaKinematics& antenna) const;
 
     /* Outer iteration only: independently refresh initial product-available
      * links, keeping available subset and explicit product failure diagnostics. */
-    [[nodiscard]] LockedEpochResult refresh_available_links(const EpochProductPlan& initial,
+    [[nodiscard]] LockedEpochResult refresh_available_links(const EpochProductContext& initial,
         const EpochAntennaKinematics& antenna) const;
 
 private:

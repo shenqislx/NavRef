@@ -37,7 +37,7 @@ TEST(Spp, BroadcastPositionClockAndPartialProducts) {
         if(link.request.observation.satellite.number==7) return std::nullopt;
         return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
     };
-    const auto r=fusion::solve_spp_epoch(selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;});
+    const auto r=fusion::solve_pseudorange_position_epoch(selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;});
     ASSERT_EQ(r.status,fusion::SppStatus::Success);
     ASSERT_TRUE(r.solution && r.selection);
     EXPECT_LT((r.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
@@ -59,10 +59,10 @@ TEST(Spp, RejectInsufficientCode) {
     const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
         return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
     };
-    const auto r=fusion::solve_spp_epoch(s,at(150),at(150),antenna_states(),0,{code()},evaluate,[](const EpochProductLink&){return 1.0;});
+    const auto r=fusion::solve_pseudorange_position_epoch(s,at(150),at(150),antenna_states(),0,{code()},evaluate,[](const EpochProductLink&){return 1.0;});
     EXPECT_EQ(r.status,fusion::SppStatus::InsufficientCode);
     EXPECT_FALSE(r.solution);
-    ASSERT_TRUE(r.selection && r.selection->plan);
+    ASSERT_TRUE(r.selection && r.selection->context);
 }
 
 
@@ -125,7 +125,7 @@ TEST(Spp, PreciseIndependentReference) {
     std::size_t weight_calls=0;
     const auto noise=[&](const EpochProductLink&)->std::optional<double>{++weight_calls;return 2.0;};
     const auto t=at(150).add_ns(73384000);
-    const auto r=fusion::solve_spp_epoch(s,t,t,seed,0,requests,path,noise);
+    const auto r=fusion::solve_pseudorange_position_epoch(s,t,t,seed,0,requests,path,noise);
     ASSERT_EQ(r.status,fusion::SppStatus::Success);
     ASSERT_TRUE(r.solution && r.selection && r.linear_diagnostics);
     EXPECT_EQ(r.solution->mode,ProductMode::Precise);
@@ -248,7 +248,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
         fusion::SppReceiverBiasCalibration{"synthetic-q",at(0),at(360),ifb_q,ifb_sigma});
     spp_policy.receiver_bias_calibration.emplace(SignalId::GpsL5I,
         fusion::SppReceiverBiasCalibration{"synthetic-i",at(0),at(360),ifb_i,0.2});
-    const auto r=fusion::solve_spp_epoch_correlated(s,t,t,seed,0,requests,path,noise,spp_policy);
+    const auto r=fusion::solve_pseudorange_position_epoch(s,t,t,seed,0,requests,path,noise,spp_policy);
     ASSERT_EQ(r.status,fusion::SppStatus::Success);
     ASSERT_TRUE(r.solution && r.selection && r.linear_diagnostics);
     EXPECT_EQ(r.solution->mode,ProductMode::Precise);
@@ -294,7 +294,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     // The exact reference code is safe without any non-reference calibration.
     // All L5 rows (including I/Q) must be explicitly excluded.
     auto uncalibrated=selector(ProductMode::Precise,b);
-    const auto single=fusion::solve_spp_epoch_correlated(uncalibrated,t,t,seed,0,requests,path,noise);
+    const auto single=fusion::solve_pseudorange_position_epoch(uncalibrated,t,t,seed,0,requests,path,noise);
     ASSERT_EQ(single.status,fusion::SppStatus::Success);
     ASSERT_TRUE(single.solution);
     EXPECT_EQ(single.solution->rows.size(),6u);
@@ -307,7 +307,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     expired_policy.receiver_bias_calibration.at(SignalId::GpsL5Q).valid_until=at(100);
     expired_policy.receiver_bias_calibration.erase(SignalId::GpsL5I);
     auto expired=selector(ProductMode::Precise,b);
-    const auto stale=fusion::solve_spp_epoch_correlated(expired,t,t,seed,0,requests,path,noise,expired_policy);
+    const auto stale=fusion::solve_pseudorange_position_epoch(expired,t,t,seed,0,requests,path,noise,expired_policy);
     ASSERT_EQ(stale.status,fusion::SppStatus::Success);
     ASSERT_TRUE(stale.solution);EXPECT_EQ(stale.solution->rows.size(),6u);
 
@@ -318,7 +318,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
         p->correction_context.ionosphere_source=IonosphereCorrectionSource::SameEpochCodeDerived;
         return p;
     };
-    const auto rejected=fusion::solve_spp_epoch_correlated(endogenous,t,t,seed,0,requests,bad_path,noise,spp_policy);
+    const auto rejected=fusion::solve_pseudorange_position_epoch(endogenous,t,t,seed,0,requests,bad_path,noise,spp_policy);
     EXPECT_EQ(rejected.status,fusion::SppStatus::InsufficientCode);
     EXPECT_FALSE(rejected.solution);
     ASSERT_EQ(rejected.exclusions.size(),13u);
@@ -338,7 +338,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
         return p;
     };
     auto filtered_selector=selector(ProductMode::Precise,b);
-    const auto filtered=fusion::solve_spp_epoch_correlated(filtered_selector,t,t,seed,0,requests,
+    const auto filtered=fusion::solve_pseudorange_position_epoch(filtered_selector,t,t,seed,0,requests,
         filtered_path,noise,spp_policy);
     ASSERT_EQ(filtered.status,fusion::SppStatus::Success);
     ASSERT_TRUE(filtered.solution);
@@ -358,7 +358,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
         return p;
     };
     auto init_selector=selector(ProductMode::Precise,b);
-    const auto init=fusion::solve_spp_epoch_correlated(init_selector,t,t,seed,0,requests,
+    const auto init=fusion::solve_pseudorange_position_epoch(init_selector,t,t,seed,0,requests,
         initialized_path,noise,spp_policy);
     ASSERT_EQ(init.status,fusion::SppStatus::Success);
     ASSERT_TRUE(init.solution);
@@ -372,7 +372,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     const auto unknown_path=[&](const EpochProductLink& link) {
         auto p=path(link);p->correction_context={};return p;
     };
-    const auto unknown=fusion::solve_spp_epoch_correlated(unknown_selector,t,t,seed,0,requests,
+    const auto unknown=fusion::solve_pseudorange_position_epoch(unknown_selector,t,t,seed,0,requests,
         unknown_path,noise,spp_policy);
     ASSERT_EQ(unknown.status,fusion::SppStatus::Success);
     ASSERT_TRUE(unknown.solution);
@@ -391,7 +391,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
         } else if(far && report.terms) report.terms->tracking_sigma_m*=2;
         return report;
     };
-    const auto rw=fusion::solve_spp_epoch_correlated(reweighted,t,t,seed,0,requests,path,moving_noise,spp_policy);
+    const auto rw=fusion::solve_pseudorange_position_epoch(reweighted,t,t,seed,0,requests,path,moving_noise,spp_policy);
     ASSERT_EQ(rw.status,fusion::SppStatus::Success);
     ASSERT_TRUE(rw.solution && rw.final_weight_consistent);
     EXPECT_TRUE(*rw.final_weight_consistent);
@@ -401,7 +401,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
 
     auto frozen=selector(ProductMode::Precise,b);
     auto frozen_policy=spp_policy;frozen_policy.max_outer_reweights=0;
-    const auto fr=fusion::solve_spp_epoch_correlated(frozen,t,t,seed,0,requests,path,moving_noise,frozen_policy);
+    const auto fr=fusion::solve_pseudorange_position_epoch(frozen,t,t,seed,0,requests,path,moving_noise,frozen_policy);
     ASSERT_EQ(fr.status,fusion::SppStatus::Success);
     ASSERT_TRUE(fr.solution && fr.final_weight_consistent);
     EXPECT_FALSE(*fr.final_weight_consistent);
@@ -418,7 +418,7 @@ TEST(Spp, PreciseCorrelatedMulticode) {
         if(req.observation.pseudorange_m.value) *req.observation.pseudorange_m.value+=error;
     }
     auto nonzero=selector(ProductMode::Precise,b);
-    const auto nz=fusion::solve_spp_epoch_correlated(nonzero,t,t,seed,0,perturbed,path,noise,spp_policy);
+    const auto nz=fusion::solve_pseudorange_position_epoch(nonzero,t,t,seed,0,perturbed,path,noise,spp_policy);
     ASSERT_EQ(nz.status,fusion::SppStatus::Success);
     ASSERT_TRUE(nz.solution);
     const auto& rows=nz.solution->rows;

@@ -46,7 +46,7 @@ std::optional<double> raw_doppler_sigma(const gnss::EpochProductLink& link) {
  * @param plan Immutable selected links. @param path Frozen path-rate terms.
  * @param noise Component budget evaluator. @param policy WLS policy.
  * @param correlated Use full covariance whitening. @return Conditional velocity, drift, and diagnostics. */
-static DopplerResult solve_doppler_impl(const gnss::EpochProductPlan& plan,
+static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
     const DopplerPathEvaluator& path,const DopplerStochasticEvaluator& noise,
     const estimation::WlsPolicy& policy,bool correlated) {
     DopplerResult result;
@@ -174,7 +174,7 @@ static DopplerResult solve_epoch_impl(gnss::EpochProductSelector& selector,GnssT
     for(auto& r:doppler_requests) r.required={false,false,r.required.doppler};
     auto selection=selector.begin_epoch(reception,available_at,antenna,doppler_requests);
     DopplerResult result;
-    if(selection.plan) result=solve_doppler_impl(*selection.plan,path,noise,policy,correlated);
+    if(selection.context) result=solve_doppler_impl(*selection.context,path,noise,policy,correlated);
     else if(selection.status==gnss::EpochProductStatus::InvalidInput)
         result.status=DopplerStatus::InvalidInput;
     else result.status=selection.status==gnss::EpochProductStatus::NoEligibleObservations?
@@ -203,7 +203,7 @@ static DopplerStochasticEvaluator independent_adapter(const DopplerNoiseEvaluato
 
 /** @brief Legacy independent plan solve. @param plan Plan. @param path Path rates.
  * @param noise Absolute independent sigma. @param policy WLS policy. @return Solution. */
-DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,const DopplerPathEvaluator& path,
+DopplerResult solve_doppler_plan(const gnss::EpochProductContext& plan,const DopplerPathEvaluator& path,
     const DopplerNoiseEvaluator& noise,const estimation::WlsPolicy& policy) {
     return solve_doppler_impl(plan,path,independent_adapter(noise),policy,false);
 }
@@ -219,7 +219,7 @@ DopplerResult solve_doppler_epoch(gnss::EpochProductSelector& selector,GnssTime 
 
 /** @brief Correlated plan solve. @param plan Plan. @param path Path rates.
  * @param noise Budget evaluator. @param policy WLS policy. @return Solution. */
-DopplerResult solve_doppler_plan_correlated(const gnss::EpochProductPlan& plan,const DopplerPathEvaluator& path,
+DopplerResult solve_doppler_plan_correlated(const gnss::EpochProductContext& plan,const DopplerPathEvaluator& path,
     const DopplerStochasticEvaluator& noise,const estimation::WlsPolicy& policy) {
     return solve_doppler_impl(plan,path,noise,policy,true);
 }
@@ -242,7 +242,7 @@ static DopplerStochasticEvaluator modeled_adapter(const gnss::DopplerNoisePolicy
 
 /** @brief Modeled plan solve. @param plan Plan. @param path Path rates.
  * @param noise Noise policy. @param policy WLS policy. @return Solution. */
-DopplerResult solve_doppler_plan_modeled(const gnss::EpochProductPlan& plan,const DopplerPathEvaluator& path,
+DopplerResult solve_doppler_plan_modeled(const gnss::EpochProductContext& plan,const DopplerPathEvaluator& path,
     const gnss::DopplerNoisePolicy& noise,const estimation::WlsPolicy& policy) {
     if(!gnss::valid_doppler_noise_policy(noise)) return {};
     return solve_doppler_plan_correlated(plan,path,modeled_adapter(noise),policy);

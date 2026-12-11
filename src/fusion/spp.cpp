@@ -90,7 +90,7 @@ bool same_provenance(const CodeCorrectionContext& a,const CodeCorrectionContext&
 }
 
 struct ScreenedEpoch {
-    std::optional<EpochProductPlan> plan;
+    std::optional<EpochProductContext> context;
     std::vector<CodeNoiseTerms> noise;
     std::vector<CodeCorrectionContext> contexts;
     std::vector<double> bias_means;
@@ -110,7 +110,7 @@ struct ScreenedEpoch {
  * @param multicode Enable distinct bands per satellite. @param policy Solver and receiver binding.
  * @return Accepted subset and explicit exclusions, in original row order.
  */
-ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductPlan& pool,double clock,
+ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductContext& pool,double clock,
     const SppPathEvaluator& path,const SppStochasticEvaluator& noise,bool multicode,const SppPolicy& policy) {
     ScreenedEpoch out;
     out.receiver_id=policy.receiver_id;
@@ -214,8 +214,8 @@ ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductPlan& pool
         out.contexts=std::move(selected_contexts);out.bias_means=std::move(selected_bias);
         out.R=std::move(marginal);
     }
-    out.plan=selector.restrict_links(pool,indices);
-    if(!out.plan) {out.status=SppStatus::LocalContextChanged;return out;}
+    out.context=selector.restrict_links(pool,indices);
+    if(!out.context) {out.status=SppStatus::LocalContextChanged;return out;}
     out.whitening=estimation::make_measurement_whitening(*out.R,policy.wls.measurement_covariance);
     if(!out.whitening) {out.status=SppStatus::InvalidCovariance;return out;}
     out.status=SppStatus::Success;return out;
@@ -246,7 +246,7 @@ std::optional<double> covariance_change(const ScreenedEpoch& a,const ScreenedEpo
  * @param path Deterministic path evaluator. @return Linearization or unavailable model.
  * @note Path terms are recomputed; use supplied gradient or flag the frozen-path approximation.
  */
-std::optional<Linearization> linearize(const EpochProductPlan& plan,
+std::optional<Linearization> linearize(const EpochProductContext& plan,
     const ScreenedEpoch& model,double clock,const SppPathEvaluator& path) {
     const auto n=static_cast<Eigen::Index>(plan.links().size());
     Linearization x{Eigen::MatrixXd(n,4),Eigen::VectorXd(n),{},0.0};
@@ -326,12 +326,12 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
     auto code_requests=requests;
     for(auto& r:code_requests) r.required={r.required.code,false,false};
     result.selection=selector.begin_epoch(reception,available_at,seed,code_requests);
-    if(!result.selection->plan) {
+    if(!result.selection->context) {
         result.status=result.selection->status==EpochProductStatus::NoEligibleObservations?
             SppStatus::InsufficientCode:SppStatus::ProductSelectionFailed;
         return result;
     }
-    const auto initial=*result.selection->plan;
+    const auto initial=*result.selection->context;
     const auto mode=initial.mode();
     auto antenna=seed;
     double clock=clock_seed_m;
@@ -343,7 +343,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
         result.noise_diagnostics=model.diagnostics;
         result.exclusions=model.exclusions;
         if(model.status!=SppStatus::Success) {result.status=model.status;return result;}
-        auto plan=*model.plan;
+        auto plan=*model.context;
         const Eigen::VectorXd ones=Eigen::VectorXd::Ones(static_cast<Eigen::Index>(model.noise.size()));
         auto current=linearize(plan,model,clock,path);
         if(!current) {result.status=SppStatus::ModelUnavailable;return result;}
@@ -359,7 +359,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 auto refreshed=selector.refresh_available_links(initial,antenna);
                 result.outer_product_diagnostics=refreshed.diagnostics;
                 ScreenedEpoch final_model;
-                if(refreshed.plan) final_model=screen(selector,*refreshed.plan,clock,path,noise,multicode,policy);
+                if(refreshed.context) final_model=screen(selector,*refreshed.context,clock,path,noise,multicode,policy);
                 result.final_noise_diagnostics=final_model.diagnostics;
                 result.final_ionosphere_covariance_diagnostics=final_model.ionosphere_diagnostics;
                 result.final_screen_exclusions=final_model.exclusions;
@@ -394,16 +394,16 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 if(!std::isfinite(candidate_clock)) continue;
                 auto locked=selector.relinearize(plan,candidate);
                 bool refreshed=false;
-                if(!locked.plan && mode==ProductMode::Precise) {
+                if(!locked.context && mode==ProductMode::Precise) {
                     locked=selector.refresh_local_context(plan,candidate);
-                    refreshed=locked.plan.has_value();
+                    refreshed=locked.context.has_value();
                 }
-                if(!locked.plan) {
+                if(!locked.context) {
                     geometry_failure=geometry_failure || locked.status==EpochProductStatus::GeometryFailure;
                     result.local_diagnostics=locked.diagnostics;continue;
                 }
                 local_available=true;
-                auto next=linearize(*locked.plan,model,candidate_clock,path);
+                auto next=linearize(*locked.context,model,candidate_clock,path);
                 if(!next) continue;
                 model_available=true;
                 if(next->cost>=current->cost) {
@@ -417,7 +417,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 if(refreshed) ++result.context_refreshes;
                 antenna=std::move(candidate);
                 clock=candidate_clock;
-                plan=*locked.plan;
+                plan=*locked.context;
                 current=std::move(next);
                 accepted=true;
                 ++result.iterations;
@@ -440,7 +440,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
  * @param policy Solver policy; independent multicode requires explicit opt-in.
  * @return SPP result.
  */
-SppResult solve_spp_epoch(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
+SppResult solve_pseudorange_position_epoch(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
     const EpochAntennaKinematics& seed,double clock_seed_m,
     const std::vector<EpochLinkRequest>& requests,const SppPathEvaluator& path,
     const SppNoiseEvaluator& noise,const SppPolicy& policy) {
@@ -466,11 +466,25 @@ SppResult solve_spp_epoch(EpochProductSelector& selector,GnssTime reception,Gnss
  * @param policy Solver policy; independent multicode flag is irrelevant here.
  * @return SPP result with the final inner solve's frozen measurement covariance.
  */
-SppResult solve_spp_epoch_correlated(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
+SppResult solve_pseudorange_position_epoch(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
     const EpochAntennaKinematics& seed,double clock_seed_m,
     const std::vector<EpochLinkRequest>& requests,const SppPathEvaluator& path,
     const SppStochasticEvaluator& noise,const SppPolicy& policy) {
     return solve_spp_impl(selector,reception,available_at,seed,clock_seed_m,requests,path,noise,true,policy);
+}
+
+
+/** @brief Built-in code noise adapter. @param selector Session selector. @param reception GPST.
+ * @param available_at Cutoff. @param seed Initial antenna. @param clock_seed_m Clock seed.
+ * @param requests Code links. @param path Corrections. @param policy Solver/noise policy.
+ * @return SPP solution and diagnostics. */
+SppResult solve_pseudorange_position_epoch(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
+    const EpochAntennaKinematics& seed,double clock_seed_m,
+    const std::vector<EpochLinkRequest>& requests,const SppPathEvaluator& path,const SppPolicy& policy) {
+    const SppStochasticEvaluator noise=[&](const EpochProductLink& link,const CodeCorrectionContext& context) {
+        return evaluate_link_code_noise(link,context,policy.noise);
+    };
+    return solve_pseudorange_position_epoch(selector,reception,available_at,seed,clock_seed_m,requests,path,noise,policy);
 }
 
 }

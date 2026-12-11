@@ -91,7 +91,7 @@ struct DopplerResult {
  * @param noise Absolute range-rate sigma callback.
  * @param policy Generic WLS numerical policy.
  * @return Conditional four-state solution and diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_plan(const gnss::EpochProductPlan& plan,
+[[nodiscard]] DopplerResult solve_doppler_plan(const gnss::EpochProductContext& plan,
     const DopplerPathEvaluator& path, const DopplerNoiseEvaluator& noise,
     const estimation::WlsPolicy& policy = {});
 
@@ -115,7 +115,7 @@ struct DopplerResult {
 /** @brief Solve with explicit component budgets and full covariance on an immutable plan.
  * @param plan Doppler plan. @param path Frozen path rates. @param noise Budget callback.
  * @param policy WLS and covariance policy. @return Conditional solution and diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_plan_correlated(const gnss::EpochProductPlan& plan,
+[[nodiscard]] DopplerResult solve_doppler_plan_correlated(const gnss::EpochProductContext& plan,
     const DopplerPathEvaluator& path,const DopplerStochasticEvaluator& noise,
     const estimation::WlsPolicy& policy = {});
 
@@ -131,7 +131,7 @@ struct DopplerResult {
 /** @brief Use the built-in empirical model with default residual context.
  * @param plan Doppler plan in an ellipsoid-compatible ECEF frame. @param path Path rates.
  * @param noise Noise policy. @param policy WLS policy. @return Solution and diagnostics. */
-[[nodiscard]] DopplerResult solve_doppler_plan_modeled(const gnss::EpochProductPlan& plan,
+[[nodiscard]] DopplerResult solve_doppler_plan_modeled(const gnss::EpochProductContext& plan,
     const DopplerPathEvaluator& path,const gnss::DopplerNoisePolicy& noise = {},
     const estimation::WlsPolicy& policy = {});
 

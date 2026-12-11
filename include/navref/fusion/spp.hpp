@@ -56,6 +56,7 @@ struct SppPolicy {
      * the initial model but still reports final consistency diagnostics. */
     std::size_t max_outer_reweights{2};
     double relative_covariance_tolerance{1e-3};
+    gnss::CodeNoisePolicy noise; // Built-in noise model.
 };
 
 enum class SppStatus {
@@ -129,7 +130,7 @@ struct SppResult {
 /* GPS code-only four-state SPP, with caller-provided seed, corrections and
  * noise. One begin_epoch per call. No automatic cold start, product switch,
  * outlier rejection, time-tag adjustment or state carry-over. */
-[[nodiscard]] SppResult solve_spp_epoch(gnss::EpochProductSelector& selector,
+[[nodiscard]] SppResult solve_pseudorange_position_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
     const SppPathEvaluator& path, const SppNoiseEvaluator& noise,
@@ -138,10 +139,21 @@ struct SppResult {
 /* Correlated multicode path: one eligible code per satellite/frequency band.
  * Non-reference signals require explicit receiver calibration. Each inner solve
  * freezes R; outer re-screening may change weights and accepted rows. */
-[[nodiscard]] SppResult solve_spp_epoch_correlated(gnss::EpochProductSelector& selector,
+[[nodiscard]] SppResult solve_pseudorange_position_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
     const SppPathEvaluator& path, const SppStochasticEvaluator& noise,
     const SppPolicy& policy = {});
+
+
+/** @brief Solve GPS pseudorange position using the built-in code error model.
+ * @param selector Session selector. @param reception GPST. @param available_at Cutoff.
+ * @param seed Initial antenna. @param clock_seed_m Initial clock metres. @param requests Code links.
+ * @param path Corrections with provenance. @param policy Solver and noise policy.
+ * @return SPP result; existing GF covariance and calibrated multicode retained. */
+[[nodiscard]] SppResult solve_pseudorange_position_epoch(gnss::EpochProductSelector& selector,
+    GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
+    double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
+    const SppPathEvaluator& path, const SppPolicy& policy = {});
 
 }
