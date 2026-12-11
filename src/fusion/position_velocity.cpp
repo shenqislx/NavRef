@@ -56,7 +56,8 @@ PositionVelocityResult solve_position_velocity_epoch(EpochProductSelector& selec
     if(!code_path || !rate_path || !std::isfinite(clock_seed_m) ||
         !valid_spp_policy(policy.position) || !estimation::valid_wls_policy(policy.velocity.wls) ||
         !valid_doppler_noise_policy(policy.velocity.noise) ||
-        !std::isfinite(policy.position_difference_step_m) || policy.position_difference_step_m<=0)
+        !std::isfinite(policy.position_difference_step_m) || policy.position_difference_step_m<1.0 ||
+        policy.position_difference_step_m>100.0)
         return out;
     auto combined=requests;
     for(auto& r:combined) r.required.phase=false;

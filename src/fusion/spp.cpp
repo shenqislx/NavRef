@@ -322,6 +322,7 @@ bool valid_spp_policy(const SppPolicy& policy) noexcept {
  * @param noise Noise components, evaluated only at outer screening boundaries.
  * @param multicode True to retain multiple signals per satellite.
  * @param policy Iteration, convergence and numerical conditioning limits.
+ * @param selected Optional already selected context; no epoch advancement when present.
  * @return Solution and conditional covariance only on convergence; explicit diagnostics otherwise.
  * @note No state is transferred between calls. Distinct satellites and rank are checked.
  * @see docs/mathematical-reference.md, Phase 1.6.

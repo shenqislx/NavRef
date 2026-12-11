@@ -14,7 +14,7 @@ enum class PositionVelocityStatus { Success, InvalidInput, ProductSelectionFaile
 struct PositionVelocityPolicy {
     SppPolicy position;
     DopplerPolicy velocity;
-    // Central difference at frozen accepted Doppler rows, paths and weights.
+    // Central difference at frozen accepted Doppler rows, paths and weights (1–100 m).
     double position_difference_step_m{10.0};
 };
 
