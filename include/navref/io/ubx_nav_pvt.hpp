@@ -2,6 +2,7 @@
 
 #include "navref/core/observations.hpp"
 #include "navref/io/ubx_reader.hpp"
+#include "navref/io/ubx_navigation_time.hpp"
 
 #include <Eigen/Core>
 #include <cstdint>
@@ -39,6 +40,7 @@ struct NavPvtResult {
     std::string receiver_id;
     SourceLocation source;
     NavPvtSource navigation_source{NavPvtSource::Unknown};
+    NavigationGroup navigation_group{NavigationGroup::Unknown};
     // Native navigation epoch only: NAV-PVT does not carry GPS week.
     std::uint32_t itow_ms{0};
     MeasurementTime measurement_time;

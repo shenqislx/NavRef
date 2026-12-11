@@ -8,7 +8,6 @@
 namespace navref::io {
 namespace {
 constexpr std::size_t kPayloadBytes=92;
-constexpr std::uint32_t kMillisecondsPerGpsWeek=604800000u;
 constexpr double kDegToRad=0.017453292519943295769;
 
 /** @brief Map documented fix types without losing unknown native values.
@@ -61,9 +60,9 @@ NavPvtResult decode_nav_pvt(const UbxFrame& frame,const std::string& receiver_id
     out.receiver_id=receiver_id;out.source={source_id,frame.byte_offset,std::nullopt};
     out.navigation_source=frame.id.message_class==0x01?NavPvtSource::Primary:NavPvtSource::Secondary;
     out.itow_ms=p.u4(0);
-    out.measurement_time.clock_domain=receiver_id+
-        (out.navigation_source==NavPvtSource::Primary?":nav_pvt_itow_ms":":nav2_pvt_itow_ms");
-    if(out.itow_ms<kMillisecondsPerGpsWeek) out.measurement_time.native_tick=out.itow_ms;
+    out.measurement_time=navigation_itow(out.itow_ms,receiver_id);
+    out.navigation_group=out.navigation_source==NavPvtSource::Primary?
+        NavigationGroup::PrimaryPriority:NavigationGroup::Secondary;
     out.valid=p.u1(11);out.flags=p.u1(21);out.flags2=p.u1(22);out.flags3=p.u2(78);
     out.last_correction_age_code=static_cast<std::uint8_t>((out.flags3>>1)&0x0fu);
     out.utc={p.u2(4),p.u1(6),p.u1(7),p.u1(8),p.u1(9),p.u1(10),p.i4(16),p.u4(12),

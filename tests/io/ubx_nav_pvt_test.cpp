@@ -41,7 +41,7 @@ TEST(NavPvt, DecodeFields) {
     EXPECT_EQ(p.navigation_source,NavPvtSource::Primary);
     EXPECT_EQ(p.source.byte_offset,987u);
     EXPECT_EQ(p.itow_ms,345600123u);EXPECT_EQ(p.measurement_time.native_tick,345600123);
-    EXPECT_EQ(p.measurement_time.clock_domain,"f9k:nav_pvt_itow_ms");
+    EXPECT_EQ(p.measurement_time.clock_domain,"f9k:navigation_itow_ms");
     EXPECT_FALSE(p.measurement_time.resolved());EXPECT_FALSE(p.measurement_time.gpst);
     EXPECT_EQ(p.utc.year,2026);EXPECT_EQ(p.utc.month,12);EXPECT_EQ(p.utc.day,11);
     EXPECT_EQ(p.utc.hour,23);EXPECT_EQ(p.utc.minute,59);EXPECT_EQ(p.utc.second,60);
@@ -130,8 +130,10 @@ TEST(NavPvt, SecondaryStreamIdentity) {
     EXPECT_EQ(secondary.source.byte_offset,1087u);
     EXPECT_EQ(secondary.itow_ms,primary.itow_ms);
     EXPECT_EQ(secondary.measurement_time.native_tick,primary.measurement_time.native_tick);
-    EXPECT_EQ(secondary.measurement_time.clock_domain,"r:nav2_pvt_itow_ms");
-    EXPECT_NE(secondary.measurement_time.clock_domain,primary.measurement_time.clock_domain);
+    EXPECT_EQ(secondary.measurement_time.clock_domain,"r:navigation_itow_ms");
+    EXPECT_EQ(secondary.measurement_time.clock_domain,primary.measurement_time.clock_domain);
+    EXPECT_EQ(primary.navigation_group,NavigationGroup::PrimaryPriority);
+    EXPECT_EQ(secondary.navigation_group,NavigationGroup::Secondary);
     EXPECT_FALSE(secondary.measurement_time.resolved());
     EXPECT_EQ(secondary.utc.nano,primary.utc.nano);
     EXPECT_EQ(secondary.fix_type,primary.fix_type);
@@ -202,6 +204,7 @@ TEST(NavPvt, UtcCalendarValidity) {
 TEST(NavPvt, SafeDefaults) {
     NavPvtResult p;
     EXPECT_EQ(p.navigation_source,NavPvtSource::Unknown);
+    EXPECT_EQ(p.navigation_group,NavigationGroup::Unknown);
     EXPECT_EQ(p.fix_type,NavPvtFixType::Unknown);
     EXPECT_FALSE(p.fix_ok);EXPECT_TRUE(p.invalid_llh);
     EXPECT_FALSE(p.usable_3d_position());EXPECT_FALSE(nav_pvt_wgs84_ecef(p));

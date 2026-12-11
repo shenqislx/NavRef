@@ -2,6 +2,7 @@
 
 #include "navref/core/observations.hpp"
 #include "navref/io/ubx_reader.hpp"
+#include "navref/io/ubx_navigation_time.hpp"
 #include <array>
 
 namespace navref::io {
@@ -11,6 +12,7 @@ struct NavAttResult {
     SourceLocation source;
     std::uint32_t itow_ms{0};
     MeasurementTime measurement_time;
+    NavigationGroup navigation_group{NavigationGroup::Unknown};
     std::uint8_t version{0};
     // Vehicle roll, pitch, heading, in radians. Accuracy zero means unavailable.
     std::array<ScalarMeasurement,3> attitude_rad;
@@ -23,6 +25,7 @@ struct NavStatusResult {
     SourceLocation source;
     std::uint32_t itow_ms{0};
     MeasurementTime measurement_time;
+    NavigationGroup navigation_group{NavigationGroup::Unknown};
     std::uint8_t gps_fix{0},flags{0},fix_status{0},flags2{0};
     bool fix_ok{false},differential_solution{false},week_set{false},tow_set{false};
     bool differential_corrections_available{false},carrier_solution_valid{false};
