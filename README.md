@@ -165,3 +165,5 @@ Phase 1.8a adds primary UBX-NAV-PVT and secondary UBX-NAV2-PVT decoding (F9 LAP 
 Phase 1.8a additionally decodes all six F9 LAP 1.50 ESF IDs and primary NAV-ATT/NAV-STATUS. Raw sensor words and native timestamps are preserved; known sensor types are scaled, compensated INS dynamics remain distinct from raw IMU input, and captured RESETALG does not execute a reset. RAWX v1 remains supported. No time synchronization or mechanization yet.
 
 Phase 1.8a review: enforce unique nonzero MEAS types, expose named sensor types and RAW/MEAS compatibility, separate navigation priority group from the common unresolved iTOW domain, preserve native sensor/provider and receiver-local tick identities, and gate alignment angles by range/status/errors. Mixed wire-log and independent axis tests cover all decoded message families.
+
+UBX message payload decoding uses one public header (`navref/io/ubx_protocol.hpp`) and one implementation (`src/io/ubx_protocol.cpp`), shared by RAWX, NAV and ESF. Reader and payload byte access remain independent.

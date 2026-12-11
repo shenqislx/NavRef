@@ -165,3 +165,5 @@ Phase 1.8a adds shared NAV-PVT/NAV2-PVT decoding to navref_io, reusing UbxReader
 Phase 1.8a ESF and auxiliary NAV decoders also reside in navref_io. ESF uses typed variant payloads and source provenance; native sensor data, mounting alignment, compensated vehicle dynamics and fusion diagnostics remain distinct. No inference of synchronized body-frame IMU input from raw messages.
 
 NavigationGroup records priority-message association independently of ClockDomain; equal unresolved iTOW does not establish association. ESF native clock labels scope provider/raw/receiver-local ticks without assigning scale or calibration. Sensor type compatibility and mounting-angle range/status checks remain decoder diagnostics, not estimator acceptance.
+
+UBX message definitions and payload decoders are consolidated in ubx_protocol.hpp/.cpp; UbxReader and UbxPayloadView remain independent transport and byte-access layers. No change to decoder behavior.
