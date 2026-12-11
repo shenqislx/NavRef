@@ -187,6 +187,29 @@ struct NavStatusResult {
 [[nodiscard]] NavStatusResult decode_nav_status(const UbxFrame& frame,const std::string& receiver_id,
     const std::string& source_id);
 
+// NAV-TIMEGPS / NAV2-TIMEGPS
+
+struct NavTimeGpsResult {
+    std::string receiver_id;
+    SourceLocation source;
+    NavigationGroup navigation_group{NavigationGroup::Unknown};
+    std::uint32_t itow_ms{0},accuracy_ns{0};
+    std::int32_t ftow_ns{0};
+    std::int16_t week{0};
+    std::int8_t leap_seconds{0};
+    std::uint8_t valid{0};
+    bool tow_valid{false},week_valid{false},leap_seconds_valid{false};
+    MeasurementTime measurement_time;
+};
+
+/** @brief Identify NAV/NAV2 TIMEGPS. @param frame UBX frame. @return Match. */
+[[nodiscard]] bool is_nav_timegps(const UbxFrame& frame) noexcept;
+/** @brief Decode GPS navigation time; not a sensor sample anchor.
+ * @param frame Validated UBX frame. @param receiver_id Receiver identity. @param source_id Log identity.
+ * @return Native fields and GPST only when validity and range checks pass. */
+[[nodiscard]] NavTimeGpsResult decode_nav_timegps(const UbxFrame& frame,const std::string& receiver_id,
+    const std::string& source_id);
+
 // ESF
 
 // Sensor values remain in their source frame and clock domain.
