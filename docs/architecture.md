@@ -1,6 +1,6 @@
 # NavRef Software Architecture
 
-Status: accepted initial architecture (v0.7)
+Status: accepted architecture (v0.8). Phase 0 and the Phase 1 library through 1.8b1 are implemented as described below. Phases 2–7 remain design.
 
 ## Purpose
 
@@ -23,7 +23,7 @@ Prefer expressive, memorable English module and variable names. Literary referen
 
 Favor precise technical identifiers for mathematical quantities, units, coordinate frames, public data schemas and protocol fields; expressive names may supplement them rather than obscure their semantics. Document non-obvious names in a glossary and use one name per concept. Maintain consistent casing and naming conventions across modules.
 
-All module and variable names in design documents are working labels. Defer the final naming scheme and individual identifiers until the design conventions are established and implementation begins.
+Adopt a name when its module exists and record it in the coding-conventions glossary. ChronosClockMapper, navref::atlas, and navref::gnss::Oracle are adopted. Other glossary entries remain proposals.
 
 ## Logical layers
 
@@ -38,32 +38,24 @@ All module and variable names in design documents are working labels. Defer the 
 
 These are responsibility boundaries rather than a mandatory serial execution pipeline. The application composes the modules; physical models must not depend on vendor parsers or concrete estimators.
 
-## Proposed repository layout
+## Repository layout
 
 ```text
 NavRef/
-  apps/
+  apps/navref.cpp
   include/navref/
+    core/ experiment/ io/ gnss/ estimation/ fusion/ math/
   src/
-    core/
-    io/
-    gnss/
-    ins/
-    fusion/
-    estimation/
-    smoothing/
-    quality/
+    core/ experiment/ io/ gnss/ estimation/ fusion/ math/
   configs/
-  scripts/
   tests/
-  data/
   docs/
   .github/workflows/
   CMakeLists.txt
   CMakePresets.json
 ```
 
-The estimation module contains generic mathematical algorithms. Fusion contains navigation-specific state management, model selection, state injection and update orchestration. Create modules incrementally as implementation requires them.
+`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_fusion` holds the GPS single-epoch SPP, Doppler, and sequential position/velocity adapters. `navref_experiment` holds configuration, manifests, and the sensor-timing audit. Directories for INS mechanization, smoothing, and quality, and the `scripts/` and `data/` trees, are created when those modules start.
 
 ## Common data types
 
@@ -75,7 +67,7 @@ Observation types retain raw measurement units, validity, lock time, half-cycle 
 
 - GPST: signed int64 nanoseconds since GPS epoch (1980-01-06); UTC only at external interfaces when needed.
 - Global position and velocity: ECEF, m and m/s. ECEF is the preferred initial mechanization frame; local ENU/NED outputs are explicit conversions.
-- Attitude: SO(3)/quaternion; rotation direction, perturbation convention and quaternion ordering must be documented before implementation.
+- Attitude: Hamilton SO(3), scalar-first serialization, right-multiplicative body perturbation. The 15D manifold primitives are implemented. INS mechanization remains a later phase. See navigation conventions and mathematical reference Sections 1–2.
 - Angular rate: rad/s; specific force: m/s^2.
 - Clock bias and drift: m and m/s.
 - Carrier phase: cycles; Doppler: Hz with explicitly documented sign. Model layer performs conversion.
@@ -134,7 +126,11 @@ Phase 1 includes the following ordered workstreams after the broadcast observati
 - 1.5.3c2: Session-locked product mode and frozen local epoch contexts.
 - 1.6a: WLS SPP.
 - 1.6b: GPS code stochastic model and full covariance whitening.
-- 1.7–1.8: Doppler velocity and NAV-PVT comparison.
+- 1.7a–c: Doppler velocity, Doppler noise, and sequential single-epoch position and velocity.
+- 1.8a: NAV-PVT, NAV2-PVT, ESF, NAV-ATT, and NAV-STATUS decoding.
+- 1.8b1: Native GNSS/IMU timing audit. Numerical NAV-PVT comparison waits on a justified time association.
+
+Phase 0, the broadcast chain through Phase 1.5.1, and the workstreams above through 1.8b1 are in the tree. Phase 1 is still open: schema v1 does not run a solver or lock a product mode, ANTEX and Klobuchar are absent, and real F9K logs have not been compared with a NavRef trajectory. Phases 2–7 have no implementation.
 
 Phase 1.5.3a implements native orbit/clock input and interpolation; 1.5.3b adds GPS Bias-SINEX and code bias resolution against an explicitly bound IF clock datum. Phase 1.5.3c1 shares the physical geometry/observation equations between the existing broadcast API and a native precise adapter; it requires explicit compatible frame, orbit reference, clock datum and periodic relativity convention. CoM-to-signal-APC offset and offset rate are supplied by an external calibrated antenna/attitude evaluator; no ANTEX reader or satellite attitude model is implemented yet. Phase 1.5.3c2 adds an owning per-receiver epoch product selector, frozen local model plans, partial observation coverage checks and same-mode outage/continuity diagnostics. This is a model-layer selector, not an estimator or experiment/CLI adapter. Provide exactly two user-facing product modes: Broadcast (LNAV-first with CNAV TGD/ISC metadata) and Precise Orbit & Clock (SP3 + CLK + compatible OSB/DCB). Choose one mode and compatible datum before estimator initialization and keep it for the entire processing session. Missing coverage excludes affected rows; no epoch plan is produced only if no usable rows remain. A later epoch may resume only the same mode. A different mode requires a separate estimator session. Do not substitute or mix incompatible products. See GNSS conventions and experiment protocol.
 
@@ -142,9 +138,9 @@ Validation and regression tests are required throughout the phases, not only at 
 
 ## Next design decisions
 
-The [offline data pipeline](data-pipeline.md), [coordinate and attitude conventions](navigation-conventions.md), [GNSS observation and signal conventions](gnss-conventions.md), [estimator interfaces and state management](estimator-state-management.md), and [configuration and experiment protocol](experiment-protocol.md) are accepted. The [naming and coding conventions](coding-conventions.md) are also accepted. Phase 0 infrastructure includes common data types, mathematical primitives and experiment preparation. Full solver execution and navigation outputs remain deferred.
+The [offline data pipeline](data-pipeline.md), [coordinate and attitude conventions](navigation-conventions.md), [GNSS observation and signal conventions](gnss-conventions.md), [estimator interfaces and state management](estimator-state-management.md), and [configuration and experiment protocol](experiment-protocol.md) are accepted. The [naming and coding conventions](coding-conventions.md) are also accepted. Phase 0 infrastructure includes common data types, mathematical primitives, and experiment preparation. Library single-epoch GPS code and Doppler solvers exist. Experiment integration, trajectory files, and navigation-filter execution remain ahead.
 
-Phase 1.6 introduces navref_estimation (generic whitened SVD WLS) and navref_fusion (GPS four-state code-only SPP adapter). The SPP adapter consumes the locked epoch product selector, checks code coverage and rank, freezes initial weights/row set and recomputes path terms during local iterations, with optional total code-path gradient. Caller supplies initial antenna/clock state and explicit corrections/noise; solution covariance is conditional on the diagonal noise and local model. No automatic initialization, Doppler solution or experiment integration yet.
+Phase 1.6 introduces navref_estimation (generic whitened SVD WLS) and navref_fusion (GPS four-state code-only SPP adapter). The SPP adapter consumes the locked epoch product selector, checks code coverage and rank, freezes initial weights/row set and recomputes path terms during local iterations, with optional total code-path gradient. Caller supplies initial antenna/clock state and explicit corrections/noise; solution covariance is conditional on the supplied noise and local model. Automatic initialization, experiment integration, and trajectory output remain ahead. Doppler velocity is Phase 1.7.
 
 Phase 1.6 review: independent deterministic path and initial noise callbacks; optional total ECEF code-path gradient, otherwise flagged frozen-path approximation. Default selects first eligible code per satellite (caller orders calibrated preferred signals); independent multicode requires explicit opt-in. The accepted rows and weights remain fixed. Strict local context is refreshed only for same-source precise products with screened CLK continuity, unchanged bias interval and overlapping orbit polynomials agreeing at both query epochs (0.01 m, 0.0001 m/s). Broadcast record, BIA interval and source changes remain rejected. Covariance factor and singular spectrum diagnostics are retained; dense covariance must be numerically positive definite. Check convergence after the last permitted update. Product selection history is not estimator acceptance history.
 
@@ -154,9 +150,9 @@ Phase 1.6b adds GPS code stochastic modeling with diagnostic correction provenan
 
 Phase 1.6b review: the four-state clock reference is an exact code; non-reference code requires a valid receiver calibration. Default one code per satellite per band. Filtered same-epoch code-derived ionosphere is supported with bound KF sensitivity metadata; unknown provenance is permitted under a reported independent approximation. Unbound direct estimates and jointly estimated ionosphere remain unsupported. R includes receiver calibration residual correlation across satellites of the same signal, uses normalized spectral gates and exact structural blocks, and is frozen per inner solve. Outer re-screening may change the row set and weights, without reselection of session products or history mutation. See the mathematical reference and data pipeline for the precise contract.
 
-Phase 1.7a adds fixed-position GPS Doppler WLS for ECEF antenna velocity and common receiver clock drift. It uses the existing range-rate model, one usable signal per satellite, explicit path rates and independent absolute range-rate sigmas. The plan API consumes an immutable Doppler-enabled selection without mutating the selector. The standalone epoch entry point consumes one epoch on its own stream; SPP currently selects code-only, so joint position/velocity orchestration remains future work. No automatic path-rate calibration or real-data validation.
+Phase 1.7a adds fixed-position GPS Doppler WLS for ECEF antenna velocity and common receiver clock drift. It uses the existing range-rate model, one usable signal per satellite, explicit path rates and independent absolute range-rate sigmas. The plan API consumes an immutable Doppler-enabled selection without mutating the selector. The standalone epoch entry point consumes one epoch on its own stream. Sequential position-then-velocity orchestration is Phase 1.7c. No automatic path-rate calibration or real-data validation.
 
-Phase 1.7b adds bounded independent Doppler weighting with one common receiver clock drift and one signal per satellite. EpochProductContext names selected, locked epoch products. Position and velocity APIs use overloads rather than correlated/modeled suffixes. SPP retains its correlated GF code covariance. Joint P/V orchestration remains pending. See mathematical reference v0.35.
+Phase 1.7b adds bounded independent Doppler weighting with one common receiver clock drift and one signal per satellite. EpochProductContext names selected, locked epoch products. Position and velocity APIs use overloads rather than correlated/modeled suffixes. SPP retains its correlated GF code covariance. Sequential single-epoch position and velocity is Phase 1.7c. See mathematical reference v0.35 for this noise model and v0.36 for the sequential epoch.
 
 Phase 1.7c introduces solve_position_velocity_epoch: one selector advancement, projected code/Doppler contexts, SPP then Doppler at converged position. Return separate four-state covariances without position-to-velocity uncertainty propagation. Partial results remain available. See mathematical reference v0.36.
 
@@ -167,3 +163,5 @@ Phase 1.8a ESF and auxiliary NAV decoders also reside in navref_io. ESF uses typ
 NavigationGroup records priority-message association independently of ClockDomain; equal unresolved iTOW does not establish association. ESF native clock labels scope provider/raw/receiver-local ticks without assigning scale or calibration. Sensor type compatibility and mounting-angle range/status checks remain decoder diagnostics, not estimator acceptance.
 
 UBX message definitions and payload decoders are consolidated in ubx_protocol.hpp/.cpp; UbxReader and UbxPayloadView remain independent transport and byte-access layers. No change to decoder behavior.
+
+Phase 1.8b1 adds `navref sensor-audit`. It writes native GNSS and IMU timing diagnostics for one UBX log (schema 2) and does not infer an absolute clock mapping. See [sensor timing assessment](sensor-timing-assessment.md). NAV-PVT comparison remains later work.

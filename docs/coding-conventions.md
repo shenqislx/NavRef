@@ -1,6 +1,6 @@
 # Naming Convention and Coding Style
 
-Status: accepted design v0.4. Names in the candidate glossary are not final APIs. Select concrete identifiers as each module is implemented.
+Status: accepted design v0.4. Chronos, Atlas, and Oracle are adopted names. Other glossary entries remain proposals until their modules exist.
 
 ## 1. Naming philosophy
 
@@ -47,7 +47,7 @@ Use established algorithm terminology for numerical operations. A filter or smoo
 
 Use explicit frame and unit suffixes when a type does not already encode them. Short conventional mathematical names (F, H, P, Q, R, K, dt, etc.) are acceptable inside tightly scoped numerical derivations with a clear mapping to the mathematical reference. Use descriptive names at interfaces; avoid a bare x or R where the physical meaning is ambiguous. Distinguish measurement covariance from rotation matrices. Do not encode state indices in multiple modules.
 
-Proposed formatting: clang-format based on LLVM, four-space indentation, 100-column target, no tabs; the formatting configuration will be committed with the build infrastructure. Prefer braces for control flow. Comment requirements are defined in Section 5.
+Formatting is clang-format based on LLVM, four-space indentation, 100-column target, no tabs, committed as `.clang-format` with `FixNamespaceComments: false`. Prefer braces for control flow. Comment requirements are defined in Section 5.
 
 ## 4. C++ design
 
@@ -89,14 +89,14 @@ Use GoogleTest for C++ and an appropriate Python test framework when required. O
 
 Each algorithm change that alters math, assumptions, units, signs or numerical approximations must update mathematical-reference.md in the same change. Link non-obvious code to the relevant section and maintain test traceability. Keep engineering design documents and the glossary aligned with implementation.
 
-## 8. Phase 0 implementation sequence (proposed)
+## 8. Phase 0 implementation sequence
 
 1. Minimal CMake project, C++17, pinned dependencies, build presets, format configuration, basic CLI and GoogleTest smoke test.
 2. CI for Ubuntu 24.04 and an available Apple Silicon macOS runner; confirm actual runner label and architecture at implementation time.
 3. Common GPST time, satellite/signal identity and observation types with unit tests.
 4. Minimal configuration validation and diagnostics, then Phase 1 parser and standalone GNSS work.
 
-Only create directories and dependency declarations as needed. Keep commits reviewable. Build and test both configurations before claiming cross-platform support. No build, CI or algorithm implementation is included in this document.
+Phase 0 of this sequence is implemented: CMake presets, pinned dependencies, CI on Ubuntu 24.04 and macOS 15 arm64, common types, configuration preparation, and GoogleTest. Create later directories and dependency declarations only when a module needs them. Keep commits reviewable. Build and test both configurations before claiming cross-platform support.
 
 ## 9. Git and pull-request workflow
 

@@ -1,6 +1,6 @@
 # Offline Data Pipeline and Time Synchronization
 
-Status: accepted design v0.1 — device-specific timing and implementation details remain open
+Status: accepted design. The sections through "Open decisions" are the target pipeline. Phase notes record the implementation through 1.8b1. Absolute sensor-to-GPST calibration and estimator scheduling are still open.
 
 ## Overview
 
@@ -83,7 +83,7 @@ The signatures are conceptual, not finalized C++ APIs. Use concrete value types 
 
 ## Open decisions
 
-The exact F9K firmware and available timing fields must be verified using a representative log. Confirm rate versus averaged measurement semantics, initial interpolation policy, gap thresholds, body-frame definition, and covariance treatment before implementation. Initial design assumes offline processing, not a bounded-latency streaming receiver.
+The exact F9K firmware and available timing fields must be verified using a representative log. Phase 1.8a decodes the LAP 1.50 messages used for that inspection, and Phase 1.8b1 exports native timing diagnostics. Neither assigns a sensor-to-GPST mapping. Confirm rate versus averaged measurement semantics, interpolation policy, gap thresholds, body-frame definition, and covariance treatment before INS mechanization. The design assumes offline processing, with no bounded-latency streaming receiver.
 
 ## Phase 0.3 implementation notes
 
@@ -104,7 +104,7 @@ UbxReader is non-copyable and non-movable: its lookahead, offsets, EOF state and
 
 The payload view reads U1/U2/U4/U8, I1/I2/I4/I8, R4/R8 by offset without struct casts or alignment assumptions. Floating-point values require IEEE-754 and preserve nonfinite values for decoder-level validation. Bounds violations throw. The view borrows a stable payload vector. Neither frame validity nor scalar decoding establishes semantic measurement validity. Tests cover known bytes, frame boundaries, checksum recovery, corrupted length, EOF, maximum length, stream failure, signed fields, IEEE-754 and bounds checks.
 
-Generalized message dispatch, input indexing and actual F9K log validation remain deferred. NAV-PVT and ESF decoders are implemented in Phase 1.8a below.
+A general message dispatcher, dataset indexing, and validation on actual F9K logs remain later work. NAV-PVT and ESF decoders are Phase 1.8a. The sensor-audit CLI is Phase 1.8b1.
 
 ## Phase 1.2 RAWX decoding
 
@@ -124,7 +124,7 @@ RINEX 3 known non-GPS records are skipped using their record lengths (GLONASS fo
 
 TOC is interpreted as a Gregorian GPS calendar epoch, never as UTC. TOE uses the explicit full GPS week in orbit row 5 and seconds of week in row 3. Both are kept independently; a difference exceeding one week is rejected as inconsistent rather than silently unwrapping a truncated week number. The record transmission field is a week-relative value which may be negative or exceed 604800; use the explicit TOE-week rule in the GPS LNAV table footnote. The 4.02 general section 6.11 describes alignment to the clock epoch week; for legacy records where these weeks differ the table-specific rule is used. Unknown transmission time (blank or standard 999999999.999 sentinel) remains absent. This time is approximate message availability metadata, not the signal transmission time used in observation geometry. No selection policy or guarantee of causality follows from parsing it. See mathematical reference Section 7.
 
-CLI integration, real-file validation, orbit/clock evaluation, time-dependent ephemeris selection and ION/STO/EOP decoding remain deferred.
+CLI integration and RINEX ION/STO/EOP decoding remain later work. Orbit and clock evaluation and time-dependent ephemeris selection are Oracle (Phase 1.4). Parser tests use synthetic records. They are not a full navigation-file compliance audit.
 
 ## Phase 1.3.2 Modern GPS navigation ingestion
 
@@ -140,21 +140,21 @@ Construct SignalBiasStore from the parsed modern records independently of Oracle
 
 ## Phase 1.5.1 Geometry and observation prediction
 
-The caller selects one Oracle record for a satellite/epoch and separately selects L5 health and ISC. The vacuum link solver owns a copy of the exact selected record in its result; the predictor obtains TGD from that record to prevent mismatched orbit and bias. Antenna kinematics and reception GPST are explicit. Propagation failure returns GeometryStatus and the Oracle status when available; unsupported/invalid/missing observations return individual ObservationStatus values, not fabricated zero residuals. Geometry does not depend on a pseudorange measurement. Retain the link for the same antenna state/epoch when predicting multiple signals. Recompute for a new linearization point. The predictor is stateless and does not mutate measurements or run a filter. It consumes explicit atmosphere inputs; coefficient decoding, atmosphere models and receiver-local time conversion are deferred. No CLI or DatasetLoader integration yet.
+The caller selects one Oracle record for a satellite/epoch and separately selects L5 health and ISC. The vacuum link solver owns a copy of the exact selected record in its result; the predictor obtains TGD from that record to prevent mismatched orbit and bias. Antenna kinematics and reception GPST are explicit. Propagation failure returns GeometryStatus and the Oracle status when available; unsupported/invalid/missing observations return individual ObservationStatus values, not fabricated zero residuals. Geometry does not depend on a pseudorange measurement. Retain the link for the same antenna state/epoch when predicting multiple signals. Recompute for a new linearization point. The predictor is stateless and does not mutate measurements or run a filter. It consumes explicit atmosphere inputs. IONEX maps and the baseline neutral delay are Phase 1.5.2a. RINEX header coefficient decoding and receiver-local time conversion remain later work. CLI and DatasetLoader integration of this predictor remain later work.
 
-## Planned offline auxiliary products (Phase 1.5.2 and later)
+## Offline auxiliary products (Phase 1.5.2 and later)
 
 Allow multiple IONEX files spanning the observation interval and interpolation brackets. Parse maps independently of navigation files, normalize time with explicit time-scale conversion, retain native grid/shell metadata, missing cells, TEC and optional RMS. Require deterministic product selection and reject undocumented fallback. Include source product names, analysis center, final/rapid class, coverage, file SHA-256, effective interpolation/mapping policy and time conversions in run provenance. Product creation/publication time is distinct from modeled epoch. Offline final products may have been published after recording; do not assert real-time availability. Report gaps and extrapolation/rejection counts.
 
-A dual-frequency estimator is separate from the raw observation parser and stateless physical prediction. Preserve receiver, satellite, signal pair, tracking arc, clock segment and source identities; handle missing observations, slips and hardware bias changes explicitly. Forward-only and offline smoothed estimates must be labeled separately. Pass delay/rate through PathCorrections without concealing uncertainty or dependency on the original observations. If used as a prior/factor in joint estimation, avoid reusing correlated data as independent evidence. Future precise SP3/CLK/Bias-SINEX products follow the same provenance and compatibility rules. IONEX parsing and GIM evaluation are implemented in Phase 1.5.2a (see the next section); the dual-frequency estimator, precise-product ingestion and new configuration/manifest schema remain planned.
+A dual-frequency estimator is separate from the raw observation parser and stateless physical prediction. Preserve receiver, satellite, signal pair, tracking arc, clock segment and source identities; handle missing observations, slips and hardware bias changes explicitly. Forward-only and offline smoothed estimates must be labeled separately. Pass delay/rate through PathCorrections without concealing uncertainty or dependency on the original observations. If used as a prior/factor in joint estimation, avoid reusing correlated data as independent evidence. Precise SP3/CLK/Bias-SINEX products follow the same provenance and compatibility rules and are implemented in Phases 1.5.3a–c2. IONEX parsing and GIM evaluation are Phase 1.5.2a. The causal dual-frequency filter is Phase 1.5.2b. Offline ionosphere smoothing, joint receiver DCB estimation, and the configuration/manifest schema for these products are later work.
 
 ## Phase 1.5.2a GIM ingestion and evaluation
 
 Read one or more decompressed daily IONEX 1.0 files with verified constant GPS-UTC offsets and explicit source IDs. Pass an ordered, homogeneous product set to GimProvider; earlier entries win overlapping map epochs. Keep file hashes and product class/center in external experiment provenance until configuration/manifest integration. The provider returns source IDs and bracket epochs for each estimate. It accepts reception GPST, geodetic receiver position and look angles from the solved geometry LOS. Copy the L1 slant delay into PathCorrections. Neutral delay uses separate explicit surface meteorology. Both rates remain independent inputs, not inferred or zeroed. No automatic selection of downloaded products or fallback, no IONEX DCB application, no actual dataset/CLI/schema integration yet. Reject leap-second-spanning files at the caller boundary until a leap-second-aware UTC converter is available; the fixed-offset parser cannot detect an unmarked offset transition.
 
-## Planned Phase 1.5.3 precise products and session locking
+## Phase 1.5.3 precise products and session locking
 
-Ingest SP3, CLK and compatible Bias-SINEX OSB/DCB independently, then validate a compatible bundle. Normalize units/time/frame, preserve interpolation brackets and uncertainty, handle discontinuities and reconcile antenna and clock/bias conventions. Choose Broadcast or Precise Orbit & Clock before estimator initialization and lock the mode/datum for the entire processing session. Do not substitute products across modes. If coverage is missing, exclude affected observations and retain valid rows; resume only with the same mode. Hold local context through iterations and log sources, gaps and same-mode continuity events. Retain independent GIM/dual-frequency atmosphere selection. See GNSS conventions and experiment protocol.
+Phases 1.5.3a–c2 implement this policy in the library. Schema v1 does not select a product mode. Ingest SP3, CLK and compatible Bias-SINEX OSB/DCB independently, then validate a compatible bundle. Normalize units/time/frame, preserve interpolation brackets and uncertainty, handle discontinuities and reconcile antenna and clock/bias conventions. Choose Broadcast or Precise Orbit & Clock before estimator initialization and lock the mode/datum for the entire processing session. Do not substitute products across modes. If coverage is missing, exclude affected observations and retain valid rows; resume only with the same mode. Hold local context through iterations and log sources, gaps and same-mode continuity events. Retain independent GIM/dual-frequency atmosphere selection. See GNSS conventions and experiment protocol.
 
 ## Phase 1.5.2b geometry-free estimation
 
@@ -210,7 +210,7 @@ For each inner solve, build R and its block whitening factor once in accepted ro
 
 ## Phase 1.7b position and velocity APIs
 
-Use solve_pseudorange_position_epoch(selector, ..., path, policy) for built-in code budgets (SppPolicy.noise), or pass an absolute sigma callback or CodeNoiseResult callback before policy. Existing GF covariance, receiver code calibration and outer iterations remain unchanged. Use solve_doppler_velocity_epoch(selector, ..., path, policy) or solve_doppler_velocity(context, path, policy) for built-in independent rate budgets (DopplerPolicy.noise); an external total sigma callback is an alternative overload. Both Doppler paths bound total sigma (floor 0.02 m/s, reject above 1 m/s by default). DopplerPathTerms carries deterministic path and optional residual budget overrides; apply_ionosphere_rate binds a same-epoch non-initial IonosphereEstimate rate and L1 marginal variance. Caller decides whether to accept prediction-only estimates and supplies other path rates/availability. No current-Doppler-derived ionosphere rate or shared receiver rate covariance. Product context is selected once per standalone epoch; joint P/V orchestration is future work.
+Use solve_pseudorange_position_epoch(selector, ..., path, policy) for built-in code budgets (SppPolicy.noise), or pass an absolute sigma callback or CodeNoiseResult callback before policy. Existing GF covariance, receiver code calibration and outer iterations remain unchanged. Use solve_doppler_velocity_epoch(selector, ..., path, policy) or solve_doppler_velocity(context, path, policy) for built-in independent rate budgets (DopplerPolicy.noise); an external total sigma callback is an alternative overload. Both Doppler paths bound total sigma (floor 0.02 m/s, reject above 1 m/s by default). DopplerPathTerms carries deterministic path and optional residual budget overrides; apply_ionosphere_rate binds a same-epoch non-initial IonosphereEstimate rate and L1 marginal variance. Caller decides whether to accept prediction-only estimates and supplies other path rates/availability. No current-Doppler-derived ionosphere rate or shared receiver rate covariance. Product context is selected once per standalone epoch. Sequential position and velocity with one selection is Phase 1.7c.
 
 ## Phase 1.7c sequential P/V
 

@@ -43,7 +43,7 @@ Store filtered/predicted nominal states, covariances, transition/cross-covarianc
 
 ## Deferred implementation decisions
 
-Exact gravity model, integration fidelity, initialization, IMU noise, actual F9K axes/mounting, GNSS signal-specific models and final expressive naming remain to be specified. Accepted conventions are not evidence of a validated implementation.
+Atlas, SO(3), and the 15D error-state primitives are implemented (Phase 0.4). GNSS signal models are specified in the GNSS conventions. Exact gravity model, integration fidelity, initialization, IMU noise, and actual F9K axes and mounting remain to be specified before mechanization. These INS conventions are the design for that later module.
 
 ## Phase 0.4 implementation notes
 
