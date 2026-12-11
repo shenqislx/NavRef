@@ -63,6 +63,7 @@ add_library(navref_experiment STATIC
     src/experiment/logger.cpp
     src/experiment/manifest.cpp
     src/experiment/sensor_audit.cpp
+    src/experiment/clock_assessment.cpp
 )
 target_link_libraries(navref_experiment PUBLIC navref_core
     PRIVATE yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json navref_picosha2)
@@ -115,6 +116,7 @@ if(BUILD_TESTING)
         tests/math/nav_state_test.cpp
         tests/experiment/experiment_test.cpp
         tests/experiment/sensor_audit_test.cpp
+        tests/experiment/clock_assessment_test.cpp
         tests/io/ubx_reader_test.cpp
         tests/io/ubx_rawx_test.cpp
         tests/io/ubx_nav_pvt_test.cpp
@@ -143,6 +145,10 @@ if(BUILD_TESTING)
     add_test(NAME cli_version COMMAND navref --version)
     add_test(NAME cli_prepare_help COMMAND navref prepare --help)
     add_test(NAME cli_sensor_audit_help COMMAND navref sensor-audit --help)
+    add_test(NAME cli_clock_assess_help COMMAND navref clock-assess --help)
+    add_test(NAME cli_clock_assess_empty COMMAND ${CMAKE_COMMAND}
+        -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/clock-assess-cli-test
+        -P ${PROJECT_SOURCE_DIR}/tests/experiment/clock_assessment_cli.cmake)
     add_test(NAME cli_sensor_audit_empty COMMAND ${CMAKE_COMMAND}
         -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/sensor-audit-cli-test
         -P ${PROJECT_SOURCE_DIR}/tests/experiment/sensor_audit_cli.cmake)

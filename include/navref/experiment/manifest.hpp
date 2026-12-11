@@ -2,6 +2,7 @@
 
 #include "navref/experiment/config.hpp"
 #include "navref/experiment/sensor_audit.hpp"
+#include "navref/experiment/clock_assessment.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -34,5 +35,15 @@ void prepare_experiment(const ExperimentConfig& config);
 void write_sensor_audit_summary(const std::filesystem::path& destination,const InputIdentity& input,
     const std::string& receiver_id,const SensorAuditResult& result,
     const std::filesystem::path& capture_config={});
+
+/**
+ * @brief Persist long-duration clock diagnostic coverage and provenance.
+ * @param destination Summary JSON path.
+ * @param input Immutable receiver-log identity.
+ * @param receiver_id Receiver identity.
+ * @param result Assessment counts and reader integrity.
+ */
+void write_clock_assessment_summary(const std::filesystem::path& destination,const InputIdentity& input,
+    const std::string& receiver_id,const ClockAssessmentResult& result);
 
 }

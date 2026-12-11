@@ -59,3 +59,38 @@ The audit consumes UBX and checksum-valid NMEA in wire order. Valid unhandled NM
 ## Review fixes
 
 TAG Block framing is deferred by request; collect untagged primary NMEA. Tagged input can still produce a wire gap; no claim of secondary NMEA identity. RTCM remains unsupported. Empty supported NAV polls are diagnostics, not missing sensor data. Malformed configuration and NMEA semantic records are counted but do not cut sensor streams; reader corruption and malformed timing/sensor records may cut continuity conservatively. NAV-CLOCK coverage requires exact same-iTOW unique NAV-STATUS weekSet and towSet in the same candidate integrity generation and native cycle, independently of wire order. Missing, repeated or invalid evidence stays unresolved; no GPS week inference. Clock consistency is delta bias minus average endpoint drift times elapsed iTOW seconds, only between adjacent confirmed observations in the same candidate segment. It is not IMU synchronization error. Status association is candidate evidence, not a guarantee of absolute GNSS time. NMEA GGA quality alone does not prove validity; RMC A/V and mode are separate evidence. Negative speed/HDOP/age and out-of-range course are retained and flagged. Leap second is a candidate only. Known CFG keys have documented type, unit, scale and optional decoded value; unknown keys retain raw bits. Structurally parseable out-of-constraint queries are retained and labeled. Configuration does not change estimator settings. Schema 4 adds validity/constraint fields and clock consistency CSV.
+
+
+## Phase 1.8b2a: long-duration clock assessment (Issue #22)
+
+    navref clock-assess --input recording.ubx --output-dir clock-full --receiver-id f9k
+
+Schema 2 is separate from sensor-audit. It keeps bounded domain/axis state, at most 32 MEAS providers, one uptime pair fit, one calibrated-tag fit per provider and three active windows per axis. No sample/signature retention. Seven CSVs and clock_summary.json are streamed; output size grows with diagnostic windows and events. The input is hashed before and after assessment. NAV-CLOCK remains optional and is counted only.
+
+| Output | Content |
+| --- | --- |
+| clock_segments.csv | Shared candidate RAW/MEAS-provider domain segment, per-axis cadence and duplicate statistics, unwrapped ticks and offsets. Wrap count is domain-level, repeated in axis rows. |
+| clock_rate_windows.csv | Endpoint and centered regression rates, RMS ticks, IID slope SE, max gap and pair coverage. Windows 10/60/600 s. |
+| clock_models.csv | Frozen first-600-s affine fit per axis/evidence segment, training coverage and independent phase/rate summaries. |
+| clock_model_validation.csv | Held-out phase residual in seconds, min/max/mean/stddev/RMS/max abs, local regression rate error. |
+| uptime_fit.csv | Direct same-message valid NAV-STATUS uptime/iTOW fit, offset, slope ns/s, RMS and conditional IID SE, holdout residuals. |
+| calibrated_tag_fit.csv | Per-provider same-message timeTag/calibTtag candidate affine fit, slope in ms/native tick, numeric unwrapped difference (not a time difference unless units are confirmed), raw reference tags and offsets. |
+| clock_events.csv | Integrity, candidate domain wrap, reorder, gap and receiver/evidence boundaries. |
+| clock_summary.json | SHA256, reader integrity, build provenance, independent capability counts and policy. |
+
+Native segments share a candidate high-water counter per RAW domain or MEAS provider. Rejected small backward arrivals (RAW <=128 ticks, MEAS <=2 ticks) are counted, not inserted; other unexplained backsteps or forward increments over the diagnostic maximum cut the domain. The maximum accepted step is 1,000,000 RAW ticks or 10,000 MEAS ticks. Candidate near-boundary modular wraps are not hardware confirmation. Axis intervals above five times the preceding online mean (after eight positive intervals) are flagged, not automatically called resets. A new axis inherits the current candidate domain cycle, not a verified absolute timestamp; independent sensor clocks, delayed/missing messages or multiple unobserved wraps are not identifiable. Integrity gaps and candidate receiver reboot cut native domains. RAWX reset/backward/invalid time or >10 s gap cuts only cross-clock evidence; reset/backward also cuts uptime fit. Native cadence survives GNSS outage. A sensor-domain boundary ends its own cross-clock models.
+
+File-order RAWX pairs use the latest fresh axis tag; the independent variable is approximate GPST, not simultaneous IMU sampling time. The first 600 s train a centered affine regression, with at least 540 s span, 30 pairs, <=10 s maximum anchor gap, and >=90% distinct RAWX pair fraction between accepted endpoints. Later 600 s windows must meet the same constraints to count as held-out rate coverage; shorter/partial windows remain diagnostic. TrainingOnly/InsufficientCoverage/ValidatedCoverage describe sample coverage, not an accuracy pass. Phase residual = (observed tick - predicted tick)/fitted rate, using the frozen training line. Window mean and RMS help distinguish long trends from output-phase scatter, but file-order phase is not physical latency. IID slope SE assumes independent homoscedastic residuals; correlated/quantized phase noise can invalidate it. No absolute synchronization or Chronos mapping.
+
+NAV-STATUS fits accept weekSet/towSet and in-range iTOW; identical pairs are skipped, inconsistent increments (>10 ms difference or one counter stationary) reject and cut the fit. Candidate large counter steps cut it too. Training freezes after 600 s; held-out residuals remain separate. Both the training and holdout spans must meet 540 s, 30 pairs and a 10 s maximum gap for ValidatedCoverage. Held-out residual trend, RMS and conditional slope SE are exported to assess possible long-term drift. A reported fit can have insufficient coverage. Calibrated tag relations are same-message, per provider, with candidate wrap and discontinuity segmentation; native numeric difference may be ambiguous across independent wraps or unequal scales. Segment rows and 600 s calibTtag-window rows share an explicit parent segment ID and reference/last tags and offsets, exposing local slope and offset changes without retaining history.
+
+Exit 0 means at least one independent native cadence or same-message fit capability and clean relevant integrity; 2 no native data; 3 partial/dirty; 1 execution failure. It does not establish coverage overlap, six-axis completeness or readiness for tight coupling. Use the capability counts and compare matching domain/evidence segments and offset ranges in CSVs. No hard-coded 42.7255 kHz or Issue #22 offset.
+
+### Benchmark on the original full recording
+
+Linux/WSL (GNU time):
+
+    /usr/bin/time -v ./build/release/navref clock-assess --input recording.ubx --output-dir clock-full
+    du -sh clock-full
+
+Record elapsed time, maximum RSS, input size and output size; throughput = input bytes / elapsed seconds (including hashing). On macOS use /usr/bin/time -l. Compare equivalent short and long slices and a full log on the same machine; no RSS or throughput measurement is claimed by the generated-stream unit test. The real 3.1 GB recording remains local to the user. Do not optimize the reader or parallelize without measurements.
