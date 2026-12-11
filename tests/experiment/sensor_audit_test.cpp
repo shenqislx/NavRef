@@ -1,5 +1,8 @@
 #include "navref/experiment/sensor_audit.hpp"
 #include "navref/io/ubx_protocol.hpp"
+#include "navref/io/nmea_protocol.hpp"
+#include <stdexcept>
+#include <algorithm>
 #include <gtest/gtest.h>
 #include <sstream>
 #include <cstring>
@@ -237,5 +240,98 @@ TEST(SensorAudit, EmptyAndPartialLog) {
     Capture partial;EXPECT_EQ(partial.run(rawx(1)).status,SensorAuditStatus::PartialData);
     Capture malformed;EXPECT_EQ(malformed.run(wire(0x10,3,std::vector<std::uint8_t>(5))).status,SensorAuditStatus::NoUsableData);
 }
+/**
+ * @brief Encode a valid NMEA sentence from its body.
+ * @param body Characters between delimiter and checksum.
+ * @return Wire sentence.
+ */
+std::string nmea(const std::string& body) {
+    unsigned x=0;for(unsigned char ch:body)x^=ch;
+    const char* hex="0123456789ABCDEF";
+    return "$"+body+"*"+hex[x>>4]+hex[x&15]+"\r\n";
+}
+
+/**
+ * @brief Verify signed clock estimates, missing absolute time and malformed length.
+ */
+TEST(SensorAudit, NavClockDecoder) {
+    std::istringstream input(clock(1234));UbxReader reader(input);
+    const auto f=reader.next();ASSERT_TRUE(f);
+    const auto x=decode_nav_clock(*f,"r","s");
+    EXPECT_EQ(x.clock_bias_ns,-12);EXPECT_EQ(x.clock_drift_nsps,34);
+    EXPECT_EQ(x.time_accuracy_ns,56u);EXPECT_EQ(x.frequency_accuracy_psps,78u);
+    EXPECT_EQ(x.measurement_time.native_tick,1234);EXPECT_FALSE(x.measurement_time.gpst);
+    auto bad=*f;put(bad.payload,0,604800000);EXPECT_FALSE(decode_nav_clock(bad,"r","s").measurement_time.native_tick);
+    bad.payload.pop_back();EXPECT_THROW(static_cast<void>(decode_nav_clock(bad,"r","s")),std::invalid_argument);
+}
+
+/**
+ * @brief Verify mixed valid NMEA does not induce artificial timing discontinuities.
+ */
+TEST(SensorAudit, MixedNmeaAndConfiguration) {
+    const auto rmc=nmea("GNRMC,123519.25,A,3112.000,S,12130.000,W,10.0,84.4,111226,2.0,W,A,V");
+    const auto gga=nmea("GNGGA,123519.25,3112.000,S,12130.000,W,4,18,0.8,10.0,M,-2.0,M,1.0,0042");
+    std::vector<std::uint8_t> ver(70);const std::string sw="EXT CORE",hw="00190000",ext="FWVER=LAP 1.50";
+    std::copy(sw.begin(),sw.end(),ver.begin());std::copy(hw.begin(),hw.end(),ver.begin()+30);
+    std::copy(ext.begin(),ext.end(),ver.begin()+40);
+    std::vector<std::uint8_t> cfg(4+4+2+4+8);cfg[0]=1;cfg[1]=0;put(cfg,4,0x30210001);put(cfg,8,100,2);
+    put(cfg,10,0x50001234);put(cfg,14,0x89abcdef);put(cfg,18,0x12345678);
+    std::vector<std::uint8_t> poll(8);put(poll,4,0x0fffFFFFu);
+    const auto bytes=rawx(1)+clock(1000)+raw(10,1)+rmc+wire(0x0a,4,ver)+wire(5,1,{6,0x8b})+
+        wire(5,0,{6,0x8b})+wire(6,0x8b,poll)+wire(6,0x8b,cfg)+gga+nmea("GNTXT,01,01,02,hello")+
+        raw(20,2)+rawx(2)+clock(2000);
+    Capture o;const auto r=o.run(bytes);
+    EXPECT_EQ(r.status,SensorAuditStatus::Success);EXPECT_EQ(r.reader.discarded_bytes,0u);
+    EXPECT_EQ(r.reader.valid_nmea_sentences,3u);EXPECT_EQ(r.nmea_fix_frames,2u);
+    EXPECT_EQ(r.mon_ver_frames,1u);EXPECT_EQ(r.ack_frames,2u);EXPECT_EQ(r.valget_frames,2u);
+    const auto fixes=rows(o.nmea.str());ASSERT_EQ(fixes.size(),2u);
+    EXPECT_EQ(fixes[0].at("date_ddmmyy"),"111226");EXPECT_NEAR(std::stod(fixes[0].at("speed_mps")),10*1852.0/3600,1e-12);
+    EXPECT_NEAR(std::stod(fixes[0].at("latitude_deg")),-31.2,1e-12);
+    EXPECT_NEAR(std::stod(fixes[0].at("longitude_deg")),-121.5,1e-12);
+    EXPECT_EQ(fixes[1].at("fix_quality"),"4");EXPECT_EQ(fixes[1].at("ellipsoidal_height_m"),"8");
+    EXPECT_EQ(fixes[0].at("byte_offset"),std::to_string(rawx(1).size()+clock(1000).size()+raw(10,1).size()));
+    const auto configs=rows(o.configuration.str());ASSERT_EQ(configs.size(),8u);
+    EXPECT_EQ(configs[2].at("detail"),ext);EXPECT_EQ(configs[3].at("message"),"ACK-ACK");
+    EXPECT_EQ(configs[4].at("message"),"ACK-NAK");
+    EXPECT_EQ(configs[5].at("record"),"query");EXPECT_TRUE(configs[5].at("raw_bits").empty());
+    EXPECT_EQ(configs[6].at("key_name"),"CFG-RATE-MEAS");EXPECT_EQ(configs[6].at("raw_bits"),"100");
+    EXPECT_EQ(configs[7].at("raw_bits"),std::to_string(0x1234567889abcdefULL));
+    const auto clocks=rows(o.clock.str());ASSERT_EQ(clocks.size(),2u);
+    EXPECT_EQ(clocks[1].at("segment_id"),clocks[0].at("segment_id"));
+    EXPECT_EQ(clocks[0].at("clock_bias_ns"),"-12");
+}
+
+/**
+ * @brief Verify malformed NMEA recovery and empty fix fields.
+ */
+TEST(SensorAudit, NmeaRecoveryAndNoFix) {
+    const auto nofix=nmea("GNRMC,,V,,,,,,,,,,N,V");
+    std::istringstream input(nofix);UbxReader reader(input);
+    const auto r=reader.next_record();ASSERT_TRUE(r);
+    const auto x=decode_nmea_fix(std::get<NmeaSentence>(*r),"s");
+    EXPECT_FALSE(x.utc_seconds_of_day);EXPECT_FALSE(x.latitude_deg);EXPECT_FALSE(x.position_reported_valid);
+    auto invalid=nmea("GNGGA,123519,3112.000,N,12130.000,E,1,08,1.0,10,M,0,M,,");
+    invalid[invalid.size()-4]='Z';
+    Capture o;const auto a=o.run(rawx(1)+invalid+rawx(2)+clock(2000));
+    EXPECT_EQ(a.reader.invalid_nmea_candidates,1u);EXPECT_EQ(a.rawx_frames,2u);EXPECT_GT(a.reader.discarded_bytes,0u);
+}
+
+/**
+ * @brief Verify CFG key widths, unknown keys and malformed response rejection.
+ */
+TEST(SensorAudit, ValgetBounds) {
+    UbxFrame f{{6,0x8b},0,{1,0,0,0}};
+    for(const unsigned code:{1u,2u,3u,4u,5u}) {
+        const auto o=f.payload.size();const unsigned width=code<=2?1u:1u<<(code-2);
+        f.payload.resize(o+4+width);put(f.payload,o,(code<<28)|0x1234);
+        for(unsigned i=0;i<width;++i)f.payload[o+4+i]=static_cast<std::uint8_t>(i+1);
+    }
+    const auto x=decode_cfg_valget(f,"s");ASSERT_EQ(x.items.size(),5u);
+    EXPECT_EQ(x.items[0].bytes.size(),1u);EXPECT_EQ(x.items[2].bytes.size(),2u);
+    EXPECT_EQ(x.items[3].bytes.size(),4u);EXPECT_EQ(x.items[4].bytes.size(),8u);
+    EXPECT_EQ(x.items[4].raw_bits,0x0807060504030201ULL);EXPECT_TRUE(x.items[4].name.empty());
+    f.payload.pop_back();EXPECT_THROW(static_cast<void>(decode_cfg_valget(f,"s")),std::invalid_argument);
+}
+
 }
 }

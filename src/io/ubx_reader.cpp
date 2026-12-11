@@ -88,8 +88,8 @@ void UbxReader::consume(std::size_t count) {
  * @note This offline reader may read ahead by one maximum-length frame.
  */
 std::optional<UbxFrame> UbxReader::next() {
-    const auto record=next_impl(false);
-    return record?std::optional<UbxFrame>(std::get<UbxFrame>(*record)):std::nullopt;
+    auto record=next_impl(false);
+    return record?std::optional<UbxFrame>(std::get<UbxFrame>(std::move(*record))):std::nullopt;
 }
 
 /**
@@ -132,56 +132,7 @@ std::optional<NmeaSentence> UbxReader::read_nmea() {
         }
         if(ch=='\r') {
             if(!fill(i+2)||buffer_[i+1]!='\n')return std::nullopt;
-        } else if(ch<32||ch>126||ch=='
-    while (fill(1)) {
-        if(mixed && buffer_[0]=='
-            consume(1);
-            ++stats_.discarded_bytes;
-            continue;
-        }
-        if (!fill(2)) {
-            ++stats_.truncated_candidates;
-        } else if (buffer_[1] == kSync2) {
-            if (!fill(kHeaderBytes)) {
-                ++stats_.truncated_candidates;
-            } else {
-                const std::size_t length = static_cast<std::size_t>(buffer_[4]) |
-                    (static_cast<std::size_t>(buffer_[5]) << 8);
-                const std::size_t frame_size = length + kFrameOverheadBytes;
-                if (length > max_payload_bytes_) {
-                    ++stats_.oversized_candidates;
-                } else if (!fill(frame_size)) {
-                    ++stats_.truncated_candidates;
-                } else if (!checksum_matches(buffer_, frame_size)) {
-                    ++stats_.checksum_failures;
-                } else {
-                    UbxFrame frame{{buffer_[2], buffer_[3]}, offset_, {}};
-                    frame.payload.reserve(length);
-                    for (std::size_t i = 0; i < length; ++i) {
-                        frame.payload.push_back(buffer_[kHeaderBytes + i]);
-                    }
-                    consume(frame_size);
-                    ++stats_.valid_frames;
-                    return ReceiverRecord{std::move(frame)};
-                }
-            }
-        }
-        consume(1);
-        ++stats_.discarded_bytes;
-    }
-    return std::nullopt;
-}
-
-/**
- * @brief Access cumulative reader diagnostics.
- * @return Statistics owned by the reader; updated by subsequent next calls.
- */
-const UbxReaderStats& UbxReader::stats() const noexcept {
-    return stats_;
-}
-
-}
-)return std::nullopt;
+        } else if(ch<32||ch>126||ch==0x24)return std::nullopt;
     }
     return std::nullopt;
 }
@@ -193,54 +144,7 @@ const UbxReaderStats& UbxReader::stats() const noexcept {
  */
 std::optional<ReceiverRecord> UbxReader::next_impl(bool mixed) {
     while (fill(1)) {
-        if (buffer_[0] != kSync1) {
-            consume(1);
-            ++stats_.discarded_bytes;
-            continue;
-        }
-        if (!fill(2)) {
-            ++stats_.truncated_candidates;
-        } else if (buffer_[1] == kSync2) {
-            if (!fill(kHeaderBytes)) {
-                ++stats_.truncated_candidates;
-            } else {
-                const std::size_t length = static_cast<std::size_t>(buffer_[4]) |
-                    (static_cast<std::size_t>(buffer_[5]) << 8);
-                const std::size_t frame_size = length + kFrameOverheadBytes;
-                if (length > max_payload_bytes_) {
-                    ++stats_.oversized_candidates;
-                } else if (!fill(frame_size)) {
-                    ++stats_.truncated_candidates;
-                } else if (!checksum_matches(buffer_, frame_size)) {
-                    ++stats_.checksum_failures;
-                } else {
-                    UbxFrame frame{{buffer_[2], buffer_[3]}, offset_, {}};
-                    frame.payload.reserve(length);
-                    for (std::size_t i = 0; i < length; ++i) {
-                        frame.payload.push_back(buffer_[kHeaderBytes + i]);
-                    }
-                    consume(frame_size);
-                    ++stats_.valid_frames;
-                    return frame;
-                }
-            }
-        }
-        consume(1);
-        ++stats_.discarded_bytes;
-    }
-    return std::nullopt;
-}
-
-/**
- * @brief Access cumulative reader diagnostics.
- * @return Statistics owned by the reader; updated by subsequent next calls.
- */
-const UbxReaderStats& UbxReader::stats() const noexcept {
-    return stats_;
-}
-
-}
-) {
+        if(mixed && buffer_[0]==0x24) {
             if(auto n=read_nmea())return ReceiverRecord{std::move(*n)};
             ++stats_.invalid_nmea_candidates;
         }
@@ -272,66 +176,7 @@ const UbxReaderStats& UbxReader::stats() const noexcept {
                     }
                     consume(frame_size);
                     ++stats_.valid_frames;
-                    return frame;
-                }
-            }
-        }
-        consume(1);
-        ++stats_.discarded_bytes;
-    }
-    return std::nullopt;
-}
-
-/**
- * @brief Access cumulative reader diagnostics.
- * @return Statistics owned by the reader; updated by subsequent next calls.
- */
-const UbxReaderStats& UbxReader::stats() const noexcept {
-    return stats_;
-}
-
-}
-)return std::nullopt;
-    }
-    return std::nullopt;
-}
-
-/**
- * @brief Scan the wire stream in legacy UBX-only or mixed mode.
- * @param mixed Enable NMEA recognition.
- * @return Next valid record.
- */
-std::optional<ReceiverRecord> UbxReader::next_impl(bool mixed) {
-    while (fill(1)) {
-        if (buffer_[0] != kSync1) {
-            consume(1);
-            ++stats_.discarded_bytes;
-            continue;
-        }
-        if (!fill(2)) {
-            ++stats_.truncated_candidates;
-        } else if (buffer_[1] == kSync2) {
-            if (!fill(kHeaderBytes)) {
-                ++stats_.truncated_candidates;
-            } else {
-                const std::size_t length = static_cast<std::size_t>(buffer_[4]) |
-                    (static_cast<std::size_t>(buffer_[5]) << 8);
-                const std::size_t frame_size = length + kFrameOverheadBytes;
-                if (length > max_payload_bytes_) {
-                    ++stats_.oversized_candidates;
-                } else if (!fill(frame_size)) {
-                    ++stats_.truncated_candidates;
-                } else if (!checksum_matches(buffer_, frame_size)) {
-                    ++stats_.checksum_failures;
-                } else {
-                    UbxFrame frame{{buffer_[2], buffer_[3]}, offset_, {}};
-                    frame.payload.reserve(length);
-                    for (std::size_t i = 0; i < length; ++i) {
-                        frame.payload.push_back(buffer_[kHeaderBytes + i]);
-                    }
-                    consume(frame_size);
-                    ++stats_.valid_frames;
-                    return frame;
+                    return ReceiverRecord{std::move(frame)};
                 }
             }
         }
