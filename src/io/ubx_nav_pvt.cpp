@@ -8,6 +8,7 @@
 namespace navref::io {
 namespace {
 constexpr std::size_t kPayloadBytes=92;
+constexpr std::uint32_t kMillisecondsPerGpsWeek=604800000u;
 constexpr double kDegToRad=0.017453292519943295769;
 
 /** @brief Map documented fix types without losing unknown native values.
@@ -18,9 +19,24 @@ NavPvtFixType fix_type(std::uint8_t value) {
 
 }
 
-/** @brief Identify primary NAV-PVT. @param frame UBX frame. @return Match. */
+/** @brief Identify either documented PVT navigation stream. @param frame UBX frame. @return Match. */
 bool is_nav_pvt(const UbxFrame& frame) noexcept {
-    return frame.id.message_class==0x01 && frame.id.message_id==0x07;
+    return (frame.id.message_class==0x01 || frame.id.message_class==0x29) &&
+        frame.id.message_id==0x07;
+}
+
+/** @brief Check Gregorian date and protocol time ranges. @return Structural validity. */
+bool NavPvtUtc::calendar_fields_valid() const noexcept {
+    if(year==0 || month<1 || month>12 || day<1 || hour>23 || minute>59 ||
+        second>60 || nano < -1000000000 || nano>1000000000) return false;
+    constexpr unsigned days_per_month[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    const bool leap=(year%4==0 && (year%100!=0 || year%400==0));
+    return day<=days_per_month[month-1]+(month==2 && leap?1u:0u);
+}
+
+/** @brief Check receiver flags and calendar structure. @return Calendar-use eligibility. */
+bool NavPvtUtc::usable_calendar() const noexcept {
+    return valid_date && valid_time && fully_resolved && calendar_fields_valid();
 }
 
 /** @brief Gate only 3D position candidates. @return Receiver flag and plausible LLH. */
@@ -33,20 +49,23 @@ bool NavPvtResult::usable_3d_position() const noexcept {
         std::isfinite(ellipsoidal_height_m);
 }
 
-/** @brief Decode F9 LAP 1.50 section 3.15.14. @param frame Validated UBX frame.
+/** @brief Decode F9 LAP 1.50 sections 3.15.14 and 3.16.9. @param frame Validated UBX frame.
  * @param receiver_id Receiver identity. @param source_id Log identity. @return Decoded PVT. */
 NavPvtResult decode_nav_pvt(const UbxFrame& frame,const std::string& receiver_id,
     const std::string& source_id) {
     if(!is_nav_pvt(frame) || frame.payload.size()!=kPayloadBytes ||
        receiver_id.empty() || source_id.empty())
-        throw std::invalid_argument("NAV-PVT requires message 01/07, 92 bytes and nonempty source identities");
+        throw std::invalid_argument("PVT requires message 01/07 or 29/07, 92 bytes and nonempty source identities");
     const UbxPayloadView p(frame.payload);
     NavPvtResult out{};
     out.receiver_id=receiver_id;out.source={source_id,frame.byte_offset,std::nullopt};
+    out.navigation_source=frame.id.message_class==0x01?NavPvtSource::Primary:NavPvtSource::Secondary;
     out.itow_ms=p.u4(0);
-    out.measurement_time.clock_domain=receiver_id+":nav_pvt_itow_ms";
-    out.measurement_time.native_tick=out.itow_ms;
+    out.measurement_time.clock_domain=receiver_id+
+        (out.navigation_source==NavPvtSource::Primary?":nav_pvt_itow_ms":":nav2_pvt_itow_ms");
+    if(out.itow_ms<kMillisecondsPerGpsWeek) out.measurement_time.native_tick=out.itow_ms;
     out.valid=p.u1(11);out.flags=p.u1(21);out.flags2=p.u1(22);out.flags3=p.u2(78);
+    out.last_correction_age_code=static_cast<std::uint8_t>((out.flags3>>1)&0x0fu);
     out.utc={p.u2(4),p.u1(6),p.u1(7),p.u1(8),p.u1(9),p.u1(10),p.i4(16),p.u4(12),
         (out.valid&1)!=0,(out.valid&2)!=0,(out.valid&4)!=0};
     out.native_fix_type=p.u1(20);out.fix_type=fix_type(out.native_fix_type);
