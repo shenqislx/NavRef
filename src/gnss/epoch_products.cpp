@@ -465,6 +465,25 @@ std::optional<EpochProductContext> EpochProductSelector::restrict_links(const Ep
         std::move(links),plan.transition_);
 }
 
+/** @brief Project eligible masks without selecting new products.
+ * @param context Current owned context. @param mask Desired row types. @return Subset or absence. */
+std::optional<EpochProductContext> EpochProductSelector::restrict_observables(
+    const EpochProductContext& context,RequiredObservables mask) const {
+    if(context.owner_!=owner_ || !last_epoch_ || context.reception_time_!=*last_epoch_)
+        return std::nullopt;
+    std::vector<EpochProductLink> links;
+    for(auto link:context.links_) {
+        auto& r=link.request.required;
+        r={r.code && mask.code,r.phase && mask.phase,r.doppler && mask.doppler};
+        if(!any(r)) continue;
+        if(!r.code) link.broadcast_l5_bias.reset();
+        links.push_back(std::move(link));
+    }
+    if(links.empty()) return std::nullopt;
+    return EpochProductContext(owner_,context.mode_,context.reception_time_,context.available_at_,
+        std::move(links),context.transition_);
+}
+
 /** @brief Recompute a selected epoch with exactly its frozen product context.
  * @param plan Current selector-owned plan. @param antenna Updated frame-specific kinematics.
  * @return Complete replacement plan or failure; never changes mode or selector state. */

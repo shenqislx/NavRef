@@ -294,6 +294,23 @@ SppStatus map_status(estimation::WlsStatus status) {
 
 }
 
+/** @brief Validate solver policy independent of noise callback. @param policy Policy. @return Validity. */
+static bool valid_spp_solver_policy(const SppPolicy& policy) noexcept {
+    return !(policy.max_iterations==0 ||
+       policy.max_backtracks>30 || !std::isfinite(policy.position_tolerance_m) ||
+       policy.position_tolerance_m<=0 || !std::isfinite(policy.clock_tolerance_m) ||
+       policy.clock_tolerance_m<=0 || !estimation::valid_wls_policy(policy.wls) ||
+       !estimation::valid_covariance_policy(policy.wls.measurement_covariance) ||
+       band(policy.clock_reference_signal)==0 || policy.max_outer_reweights>20 ||
+       !std::isfinite(policy.relative_covariance_tolerance) || policy.relative_covariance_tolerance<=0 ||
+       policy.relative_covariance_tolerance>=1);
+}
+
+/** @brief Validate built-in SPP policy. @param policy Policy. @return Validity. */
+bool valid_spp_policy(const SppPolicy& policy) noexcept {
+    return valid_spp_solver_policy(policy) && gnss::valid_code_noise_policy(policy.noise);
+}
+
 /** @brief Estimate ECEF antenna position and GPS receiver clock from code observations.
  * @param selector Session-locked product selector, advanced once for this epoch.
  * @param reception Physical reception GPST.
@@ -305,6 +322,7 @@ SppStatus map_status(estimation::WlsStatus status) {
  * @param noise Noise components, evaluated only at outer screening boundaries.
  * @param multicode True to retain multiple signals per satellite.
  * @param policy Iteration, convergence and numerical conditioning limits.
+ * @param selected Optional already selected context; no epoch advancement when present.
  * @return Solution and conditional covariance only on convergence; explicit diagnostics otherwise.
  * @note No state is transferred between calls. Distinct satellites and rank are checked.
  * @see docs/mathematical-reference.md, Phase 1.6.
@@ -312,26 +330,29 @@ SppStatus map_status(estimation::WlsStatus status) {
 static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
     const EpochAntennaKinematics& seed,double clock_seed_m,
     const std::vector<EpochLinkRequest>& requests,const SppPathEvaluator& path,
-    const SppStochasticEvaluator& noise,bool multicode,const SppPolicy& policy) {
+    const SppStochasticEvaluator& noise,bool multicode,const SppPolicy& policy,
+    const EpochProductContext* selected=nullptr) {
     SppResult result;
-    if(!path || !noise || !std::isfinite(clock_seed_m) || policy.max_iterations==0 ||
-       policy.max_backtracks>30 || !std::isfinite(policy.position_tolerance_m) ||
-       policy.position_tolerance_m<=0 || !std::isfinite(policy.clock_tolerance_m) ||
-       policy.clock_tolerance_m<=0 || !estimation::valid_wls_policy(policy.wls) ||
-       !estimation::valid_covariance_policy(policy.wls.measurement_covariance) ||
-       band(policy.clock_reference_signal)==0 || policy.max_outer_reweights>20 ||
-       !std::isfinite(policy.relative_covariance_tolerance) || policy.relative_covariance_tolerance<=0 ||
-       policy.relative_covariance_tolerance>=1)
+    if(!path || !noise || !std::isfinite(clock_seed_m) || !valid_spp_solver_policy(policy))
         return result;
-    auto code_requests=requests;
-    for(auto& r:code_requests) r.required={r.required.code,false,false};
-    result.selection=selector.begin_epoch(reception,available_at,seed,code_requests);
-    if(!result.selection->context) {
-        result.status=result.selection->status==EpochProductStatus::NoEligibleObservations?
-            SppStatus::InsufficientCode:SppStatus::ProductSelectionFailed;
-        return result;
+    std::optional<EpochProductContext> initial_context;
+    if(selected) {
+        initial_context=selector.restrict_observables(*selected,{true,false,false});
+        if(!initial_context) {
+            result.status=SppStatus::InsufficientCode;return result;
+        }
+    } else {
+        auto code_requests=requests;
+        for(auto& r:code_requests) r.required={r.required.code,false,false};
+        result.selection=selector.begin_epoch(reception,available_at,seed,code_requests);
+        if(!result.selection->context) {
+            result.status=result.selection->status==EpochProductStatus::NoEligibleObservations?
+                SppStatus::InsufficientCode:SppStatus::ProductSelectionFailed;
+            return result;
+        }
+        initial_context=result.selection->context;
     }
-    const auto initial=*result.selection->context;
+    const auto initial=*initial_context;
     const auto mode=initial.mode();
     auto antenna=seed;
     double clock=clock_seed_m;
@@ -481,11 +502,30 @@ SppResult solve_pseudorange_position_epoch(EpochProductSelector& selector,GnssTi
 SppResult solve_pseudorange_position_epoch(EpochProductSelector& selector,GnssTime reception,GnssTime available_at,
     const EpochAntennaKinematics& seed,double clock_seed_m,
     const std::vector<EpochLinkRequest>& requests,const SppPathEvaluator& path,const SppPolicy& policy) {
-    if(!valid_code_noise_policy(policy.noise)) return {};
+    if(!valid_spp_policy(policy)) return {};
     const SppStochasticEvaluator noise=[&](const EpochProductLink& link,const CodeCorrectionContext& context) {
         return evaluate_link_code_noise(link,context,policy.noise);
     };
     return solve_pseudorange_position_epoch(selector,reception,available_at,seed,clock_seed_m,requests,path,noise,policy);
+}
+
+
+/** @brief Solve from existing products. @param selector Owning selector. @param context Selected epoch.
+ * @param clock_seed_m Clock seed. @param path Corrections. @param policy Built-in policy. @return Result. */
+SppResult solve_pseudorange_position(EpochProductSelector& selector,const EpochProductContext& context,
+    double clock_seed_m,const SppPathEvaluator& path,const SppPolicy& policy) {
+    if(!valid_spp_policy(policy) || context.links().empty()) return {};
+    EpochAntennaKinematics seed;
+    const auto& g=context.links().front().geometry;
+    if(const auto* precise=std::get_if<PreciseLinkGeometry>(&g)) {
+        if(!precise->link.context) return {};
+        seed.precise=precise->link.antenna;seed.precise_frame=precise->link.context->frame;
+    } else seed.broadcast=std::get<GpsSignalGeometry>(g).antenna;
+    const SppStochasticEvaluator noise=[&](const EpochProductLink& link,const CodeCorrectionContext& c) {
+        return evaluate_link_code_noise(link,c,policy.noise);
+    };
+    return solve_spp_impl(selector,context.reception_time(),context.reception_time(),seed,clock_seed_m,
+        {},path,noise,true,policy,&context);
 }
 
 }

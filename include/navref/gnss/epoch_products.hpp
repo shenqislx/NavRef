@@ -173,6 +173,12 @@ public:
     [[nodiscard]] std::optional<EpochProductContext> restrict_links(const EpochProductContext& plan,
         const std::vector<std::size_t>& indices) const;
 
+    /** @brief Keep only the requested observable types already eligible in context.
+     * @param context Current selector-owned context. @param mask Observable types.
+     * @return Nonempty projected context or absence; never adds a row or advances history. */
+    [[nodiscard]] std::optional<EpochProductContext> restrict_observables(
+        const EpochProductContext& context,RequiredObservables mask) const;
+
     [[nodiscard]] LockedEpochResult relinearize(const EpochProductContext& plan,
         const EpochAntennaKinematics& antenna) const;
 

@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.35. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.36. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -1016,3 +1016,10 @@ All sigmas are in m/s. Receiver-reported Hz sigma becomes $\lambda\sigma_D$; CN0
 Doppler consumes the ionosphere module's GF-filter rate $\widehat{\dot I}_1$ and marginal variance (covariance(1,1)), not a rate derived from current Doppler. Initial rate zero is not a measured estimate. The existing anchored GF KF also accepts code updates; a standalone CP-only rate estimator without a delay anchor is future work. CP and Doppler tracking errors are treated approximately independent. Explicit external rate and residual budget may also be supplied. There is one common receiver clock drift state for L1/L5; no receiver shared-rate covariance or inter-signal drift state.
 
 Independent total sigma is the Euclidean norm of component sigmas. Positive finite sigma below the configured minimum is floored; above the maximum it is rejected rather than artificially upweighted. Defaults 0.02 and 1 m/s also apply to external absolute sigma. The four-state solve directly divides rows by effective sigmas and uses thin SVD, without forming measurement R. State covariance remains conditional on fixed receiver position and the independent residual model; no residual scaling, position uncertainty propagation or P/V covariance yet. Generic correlated WLS and SPP GF covariance remain available.
+
+
+### Phase 1.7c — sequential position and velocity
+
+Select code and Doppler product coverage once at the reception epoch. Project the locked context into code-only and Doppler-only row masks without modifying selector history. Run existing SPP on the code subset; update Doppler geometry at the converged ECEF antenna position using the initial Doppler subset and verified local context refresh. No new links are added. A code-only product failure need not exclude a valid Doppler row. Position failure stops the sequential solve; velocity failure retains the position result.
+
+Write $a=[p^T,b]^T$ and $q=[v^T,\dot b]^T$. The position WLS returns its four-state covariance $P_a$; the velocity WLS returns its four-state conditional covariance $P_{q|p}$ at the fixed SPP position. Both retain their existing observation models and noise weighting. One velocity WLS is performed on a successful epoch. No position sensitivity, additional perturbation solves, combined covariance or inter-epoch covariance time update is computed. A downstream estimator may initialize from the two separate covariance blocks under an explicit block-diagonal approximation; this does not assert that the position and velocity errors are statistically independent. Complete same-epoch uncertainty propagation, dynamic state coupling and temporal covariance management are outside this single-epoch solver. No real-data validation yet.
