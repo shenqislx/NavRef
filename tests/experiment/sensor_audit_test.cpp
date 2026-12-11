@@ -10,11 +10,23 @@
 namespace navref::experiment {
 namespace {
 using namespace io;
-/** @brief Write a little-endian integer. @param p Payload. @param o Offset. @param x Bits. @param n Width. */
+/**
+ * @brief Write a little-endian integer.
+ * @param p Payload.
+ * @param o Offset.
+ * @param x Bits.
+ * @param n Width.
+ */
 void put(std::vector<std::uint8_t>& p,std::size_t o,std::uint32_t x,std::size_t n=4) {
     for(std::size_t i=0;i<n;++i) p.at(o+i)=static_cast<std::uint8_t>(x>>(8*i));
 }
-/** @brief Construct a valid UBX wire frame. @param cls Class. @param id ID. @param p Payload. @return Bytes. */
+/**
+ * @brief Construct a valid UBX wire frame.
+ * @param cls Class.
+ * @param id ID.
+ * @param p Payload.
+ * @return Bytes.
+ */
 std::string wire(std::uint8_t cls,std::uint8_t id,const std::vector<std::uint8_t>& p) {
     std::string s{static_cast<char>(0xb5),static_cast<char>(0x62),static_cast<char>(cls),static_cast<char>(id),
         static_cast<char>(p.size()&255),static_cast<char>((p.size()>>8)&255)};
@@ -22,7 +34,9 @@ std::string wire(std::uint8_t cls,std::uint8_t id,const std::vector<std::uint8_t
     unsigned a=0,b=0;for(std::size_t i=2;i<s.size();++i){a=(a+static_cast<unsigned char>(s[i]))&255;b=(b+a)&255;}
     s.push_back(static_cast<char>(a));s.push_back(static_cast<char>(b));return s;
 }
-/** @brief Verify signed fTOW, validity flags, week boundary and secondary identity. */
+/**
+ * @brief Verify signed fTOW, validity flags, week boundary and secondary identity.
+ */
 TEST(SensorAudit, TimeGps) {
     UbxFrame f{{1,0x20},20,std::vector<std::uint8_t>(16)};
     put(f.payload,0,1000);put(f.payload,4,static_cast<std::uint32_t>(-123));put(f.payload,8,2400,2);
@@ -41,15 +55,22 @@ TEST(SensorAudit, TimeGps) {
 }
 
 struct Capture {
-    std::ostringstream sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment;
-    /** @brief Run audit with independent streams. @param bytes Binary log. @return Audit result. */
+    std::ostringstream sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration;
+    /**
+     * @brief Run audit with independent streams.
+     * @param bytes Binary log.
+     * @return Audit result.
+     */
     SensorAuditResult run(const std::string& bytes) {
         std::istringstream input(bytes);
-        return audit_sensor_timing(input,"r","s",{sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment});
+        return audit_sensor_timing(input,"r","s",{sensors,gnss,frames,summary,diagnostics,segments,windows,histogram,epochs,association,pvt,attitude,dynamics,alignment,clock,nmea,configuration});
     }
 };
-/** @brief Read CSV rows by column name; test fixtures contain no embedded newlines.
- * @param text CSV. @return Rows. */
+/**
+ * @brief Read CSV rows by column name; test fixtures contain no embedded newlines.
+ * @param text CSV.
+ * @return Rows.
+ */
 std::vector<std::map<std::string,std::string>> rows(const std::string& text) {
     auto split=[](const std::string& line) {
         std::vector<std::string> cells;std::string field;bool quoted=false;
@@ -70,42 +91,65 @@ std::vector<std::map<std::string,std::string>> rows(const std::string& text) {
     return result;
 }
 constexpr unsigned types[]={14,13,5,16,17,18};
-/** @brief Generate RAW sensor words, optionally a subset of axes. @param tick Tag. @param value Signature seed.
- * @param first First axis. @param count Axis count. @return Wire frame. */
+/**
+ * @brief Generate RAW sensor words, optionally a subset of axes.
+ * @param tick Tag.
+ * @param value Signature seed.
+ * @param first First axis.
+ * @param count Axis count.
+ * @return Wire frame.
+ */
 std::string raw(std::uint32_t tick,unsigned value,std::size_t first=0,std::size_t count=6) {
     std::vector<std::uint8_t> p(4+8*count);
     for(std::size_t i=0;i<count;++i){put(p,4+8*i,(types[first+i]<<24)|(value+first+i));put(p,8+8*i,tick);}
     return wire(0x10,3,p);
 }
-/** @brief Generate matching MEAS signature. @param tick Tag. @param value Signature seed. @param provider Provider. @return Wire frame. */
+/**
+ * @brief Generate matching MEAS signature.
+ * @param tick Tag.
+ * @param value Signature seed.
+ * @param provider Provider.
+ * @return Wire frame.
+ */
 std::string meas(std::uint32_t tick,unsigned value,unsigned provider=7) {
     std::vector<std::uint8_t> p(32);put(p,0,tick);put(p,4,6u<<11,2);put(p,6,provider,2);
     for(std::size_t i=0;i<6;++i)put(p,8+4*i,(types[i]<<24)|(value+i));
     return wire(0x10,2,p);
 }
-/** @brief Generate a valid approximate RAWX epoch. @param tow Seconds of week. @param reset Reset flag. @return Wire frame. */
+/**
+ * @brief Generate a valid approximate RAWX epoch.
+ * @param tow Seconds of week.
+ * @param reset Reset flag.
+ * @return Wire frame.
+ */
 std::string rawx(double tow,bool reset=false) {
     std::vector<std::uint8_t> p(16);std::uint64_t bits;std::memcpy(&bits,&tow,8);
     for(std::size_t i=0;i<8;++i)p[i]=static_cast<std::uint8_t>(bits>>(8*i));
     put(p,8,2400,2);p[12]=reset?2:0;p[13]=1;return wire(2,0x15,p);
 }
-/** @brief Generate valid TIMEGPS. @param ms Native iTOW. @return Wire frame. */
-std::string timegps(unsigned ms) {
-    std::vector<std::uint8_t> p(16);put(p,0,ms);put(p,8,2400,2);p[11]=3;return wire(1,0x20,p);
+/**
+ * @brief Generate NAV-CLOCK.
+ * @param ms Native iTOW.
+ * @return Wire frame.
+ */
+std::string clock(unsigned ms) {
+    std::vector<std::uint8_t> p(20);put(p,0,ms);put(p,4,static_cast<std::uint32_t>(-12));put(p,8,34);put(p,12,56);put(p,16,78);return wire(1,0x22,p);
 }
-/** @brief Validate raw/meas candidate pairing, cross-frame assembly, window evidence and dynamic exports. */
+/**
+ * @brief Validate raw/meas candidate pairing, cross-frame assembly, window evidence and dynamic exports.
+ */
 TEST(SensorAudit, MixedGnssImuLog) {
-    std::string bytes=rawx(1)+timegps(1000);
+    std::string bytes=rawx(1)+clock(1000);
     bytes+=raw(100,10,0,3)+raw(100,10,3,3)+meas(250,10);
-    bytes+=raw(110,20)+meas(270,20)+rawx(11)+timegps(11000);
-    bytes+=raw(120,30)+meas(290,30)+rawx(61)+timegps(61000);
+    bytes+=raw(110,20)+meas(270,20)+rawx(11)+clock(11000);
+    bytes+=raw(120,30)+meas(290,30)+rawx(61)+clock(61000);
     std::vector<std::uint8_t> pvt(92);put(pvt,0,61000);pvt[20]=3;pvt[21]=1;put(pvt,48,1234);
     bytes+=wire(0x29,7,pvt);
     std::vector<std::uint8_t> att(32);put(att,20,10);bytes+=wire(1,5,att);
     std::vector<std::uint8_t> ins(36);put(ins,0,1|(1u<<8));put(ins,12,1000);bytes+=wire(0x10,0x15,ins);
     std::vector<std::uint8_t> alg(16);alg[4]=1;bytes+=wire(0x10,0x14,alg);
     Capture o;const auto r=o.run(bytes);
-    EXPECT_EQ(r.status,SensorAuditStatus::Success);EXPECT_EQ(r.rawx_timed,3u);EXPECT_EQ(r.timegps_timed,3u);
+    EXPECT_EQ(r.status,SensorAuditStatus::Success);EXPECT_EQ(r.rawx_timed,3u);EXPECT_EQ(r.clock_timed,3u);
     EXPECT_EQ(r.raw_complete,3u);EXPECT_EQ(r.meas_complete,3u);EXPECT_EQ(r.association_candidates,3u);
     const auto a=rows(o.association.str());ASSERT_EQ(a.size(),3u);
     for(std::size_t i=0;i<3;++i){EXPECT_EQ(a[i].at("status"),"unique_ordered_candidate");
@@ -126,20 +170,26 @@ TEST(SensorAudit, MixedGnssImuLog) {
     EXPECT_EQ(rows(o.dynamics.str()).at(0).at("gx_valid"),"1");
     EXPECT_EQ(rows(o.alignment.str()).at(0).at("usable_angles"),"1");
 }
-/** @brief Repeated quantized signatures cannot produce a unique match. */
+/**
+ * @brief Repeated quantized signatures cannot produce a unique match.
+ */
 TEST(SensorAudit, AmbiguousStaticAssociation) {
     Capture o;const auto r=o.run(raw(100,10)+raw(110,10)+meas(200,10)+meas(210,10));
     EXPECT_EQ(r.association_candidates,0u);
     const auto a=rows(o.association.str());ASSERT_EQ(a.size(),2u);
     for(const auto& row:a)EXPECT_EQ(row.at("status"),"ambiguous_meas_signature");
 }
-/** @brief Unique signatures with contradictory ordering are rejected. */
+/**
+ * @brief Unique signatures with contradictory ordering are rejected.
+ */
 TEST(SensorAudit, AssociationOrderConflict) {
     Capture o;const auto r=o.run(raw(100,10)+raw(110,20)+meas(200,20)+meas(210,10));
     EXPECT_EQ(r.association_candidates,0u);
     for(const auto& row:rows(o.association.str()))EXPECT_EQ(row.at("status"),"order_conflict");
 }
-/** @brief Segment wrap, reset and corrupted-log evidence without bridging intervals. */
+/**
+ * @brief Segment wrap, reset and corrupted-log evidence without bridging intervals.
+ */
 TEST(SensorAudit, CounterAndIntegrityBoundaries) {
     std::string bytes=rawx(1)+raw(0xfffffff0u,1)+raw(0xfffffffau,2)+raw(4,3)+raw(14,4);
     bytes+=rawx(2,true)+raw(24,5);
@@ -160,7 +210,9 @@ TEST(SensorAudit, CounterAndIntegrityBoundaries) {
     }
     EXPECT_TRUE(wrap&&gap&&decode&&reset);
 }
-/** @brief Validate repeated/missing axes and gyro/accelerometer label spread. */
+/**
+ * @brief Validate repeated/missing axes and gyro/accelerometer label spread.
+ */
 TEST(SensorAudit, AxisTimingAndJitter) {
     std::string bytes=raw(100,1,0,3)+raw(100,1,0,1)+raw(100,1,3,2);
     std::vector<std::uint8_t> p(52);
@@ -177,7 +229,9 @@ TEST(SensorAudit, AxisTimingAndJitter) {
     bool hist=false;for(const auto& row:rows(o.histogram.str()))if(row.at("stream")=="r:esf_raw_sensor:type:14"&&row.at("interval")=="6")hist=true;
     EXPECT_TRUE(hist);
 }
-/** @brief Empty and partial inputs never report sufficient audit coverage. */
+/**
+ * @brief Empty and partial inputs never report sufficient audit coverage.
+ */
 TEST(SensorAudit, EmptyAndPartialLog) {
     Capture empty;EXPECT_EQ(empty.run("").status,SensorAuditStatus::NoUsableData);
     Capture partial;EXPECT_EQ(partial.run(rawx(1)).status,SensorAuditStatus::PartialData);

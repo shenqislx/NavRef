@@ -218,7 +218,9 @@ void prepare_experiment(const ExperimentConfig& config) {
     }
 }
 
-/** @brief Write audit metadata using the existing manifest identity/serialization helpers. */
+/**
+ * @brief Write audit metadata using the existing manifest identity/serialization helpers.
+ */
 void write_sensor_audit_summary(const std::filesystem::path& destination,const InputIdentity& input,
     const std::string& receiver_id,const SensorAuditResult& r,const std::filesystem::path& capture_config) {
     Json capture=Json::object();
@@ -235,19 +237,19 @@ void write_sensor_audit_summary(const std::filesystem::path& destination,const I
         capture_identity=input_json(id,true);
     }
     const auto& s=r.reader;
-    const Json value{{"schema_version",2},{"audit_status",sensor_audit_status_name(r.status)},
+    const Json value{{"schema_version",3},{"audit_status",sensor_audit_status_name(r.status)},
         {"sync_status","Unresolved"},{"input",input_json(input,true)},{"build",build_identity()},
         {"receiver_id",receiver_id},{"capture_configuration",capture},{"capture_configuration_input",capture_identity},
-        {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"timegps_frames",r.timegps_frames},
-        {"timegps_timed",r.timegps_timed},{"raw_frames",r.raw_frames},{"meas_frames",r.meas_frames},
+        {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"clock_frames",r.clock_frames},{"clock_timed",r.clock_timed},{"legacy_timegps_frames",r.legacy_timegps_frames},
+        {"nmea_fix_frames",r.nmea_fix_frames},{"mon_ver_frames",r.mon_ver_frames},{"ack_frames",r.ack_frames},{"valget_frames",r.valget_frames},{"raw_frames",r.raw_frames},{"meas_frames",r.meas_frames},
         {"axis_order",Json::array({"gx","gy","gz","ax","ay","az"})},{"raw_axis_counts",r.raw_axes},
         {"meas_axis_counts",r.meas_axes},{"raw_complete_unique_tag_groups",r.raw_complete},
         {"meas_complete_unique_tag_groups",r.meas_complete},{"association_candidates",r.association_candidates},
         {"decode_failures",r.decode_failures},{"failed_messages_class_id_decimal",r.failed_messages},
         {"reader",{{"bytes_read",s.bytes_read},{"discarded_bytes",s.discarded_bytes},{"valid_frames",s.valid_frames},
             {"checksum_failures",s.checksum_failures},{"oversized_candidates",s.oversized_candidates},
-            {"truncated_candidates",s.truncated_candidates}}},
-        {"coverage_rule","positive interval in one RAWX segment and one TIMEGPS stream segment, at least two complete unique tag groups in one sensor domain segment, no reader/decode defects"},
+            {"truncated_candidates",s.truncated_candidates},{"valid_nmea_sentences",s.valid_nmea_sentences},{"invalid_nmea_candidates",s.invalid_nmea_candidates}}},
+        {"coverage_rule","positive interval in one RAWX segment and one NAV-CLOCK native iTOW segment, at least two complete unique tag groups in one sensor domain segment, no reader/decode defects"},
         {"notes","Coverage only; not absolute synchronization. Consult segment/window CSVs for native time spans. Capture settings are user-attested."}};
     write_json(destination,value);
 }
