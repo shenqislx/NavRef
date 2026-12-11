@@ -156,4 +156,17 @@ struct SppResult {
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
     const SppPathEvaluator& path, const SppPolicy& policy = {});
 
+
+/** @brief Validate built-in SPP configuration without consuming an epoch.
+ * @param policy Solver and noise policy. @return Validity. */
+[[nodiscard]] bool valid_spp_policy(const SppPolicy& policy) noexcept;
+
+/** @brief Solve position from an already selected context, without begin_epoch.
+ * @param selector Owning selector. @param context Current selected products.
+ * @param clock_seed_m Clock seed. @param path Corrections. @param policy Built-in model.
+ * @return Position solution and diagnostics; only eligible code rows are used. */
+[[nodiscard]] SppResult solve_pseudorange_position(gnss::EpochProductSelector& selector,
+    const gnss::EpochProductContext& context,double clock_seed_m,const SppPathEvaluator& path,
+    const SppPolicy& policy = {});
+
 }

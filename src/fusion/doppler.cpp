@@ -59,7 +59,8 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
     Eigen::VectorXd residual(capacity),sigma(capacity);
     std::set<SatelliteId> accepted;
     std::vector<DopplerRow> rows;
-    for(const auto& link:plan.links()) {
+    for(std::size_t index=0;index<plan.links().size();++index) {
+        const auto& link=plan.links()[index];
         if(!link.request.required.doppler) continue;
         const auto& o=link.request.observation;
         const auto exclude=[&](DopplerExclusionReason why,
@@ -94,6 +95,8 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
         }
         const double s=*report.sigma_mps;
         result.accepted_noise.push_back(*report.terms);
+        result.accepted_link_indices.push_back(index);
+        result.accepted_path.push_back(*corrections);
         const auto n=static_cast<Eigen::Index>(rows.size());
         const auto& p=*prediction.value;
         H.row(n).head<3>()=p.jacobian.velocity.transpose();

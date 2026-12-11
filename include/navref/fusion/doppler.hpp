@@ -79,6 +79,9 @@ struct DopplerResult {
     std::optional<DopplerSolution> solution;
     std::vector<DopplerNoiseDiagnostic> noise_diagnostics;
     std::vector<gnss::DopplerNoiseTerms> accepted_noise;
+    // Indices into the supplied context and frozen path terms in accepted row order.
+    std::vector<std::size_t> accepted_link_indices;
+    std::vector<DopplerPathTerms> accepted_path;
 };
 
 /** @brief Convert receiver-reported Doppler tracking sigma in Hz to range-rate sigma in m/s.

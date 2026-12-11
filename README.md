@@ -157,3 +157,5 @@ Phase 1.6b review: the four-state clock reference is an exact code; non-referenc
 Phase 1.7a adds library-level fixed-position GPS Doppler velocity and receiver clock-drift WLS for Broadcast and Precise products, with conditional covariance, product/row exclusions and explicit path rates. One signal per satellite; caller-supplied independent sigma or raw Doppler sigma conversion. Joint SPP/Doppler epoch orchestration and NAV-PVT validation remain pending.
 
 Phase 1.7b adds bounded independent GPS Doppler rate-domain noise and a CP/GF rate adapter. Pseudorange and Doppler entry points use overloads, with EpochProductContext naming selected epoch products. SPP retains its existing GF covariance model. No F9K calibration or joint P/V orchestration yet.
+
+Phase 1.7c adds sequential single-epoch GPS position and velocity, one product selection, and first-order P/V covariance propagation (frozen rate paths/weights, independent residual code/rate approximation). Real-data evaluation remains pending.
