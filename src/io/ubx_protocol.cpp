@@ -368,6 +368,38 @@ NavStatusResult decode_nav_status(const UbxFrame& frame,const std::string& recei
     return r;
 }
 
+// NAV-TIMEGPS / NAV2-TIMEGPS
+
+/** @brief Identify either GPS navigation time message. @param frame UBX frame. @return Match. */
+bool is_nav_timegps(const UbxFrame& frame) noexcept {
+    return (frame.id.message_class==1 || frame.id.message_class==0x29) && frame.id.message_id==0x20;
+}
+
+/** @brief Decode GPS navigation time per LAP 1.50. @param frame UBX frame.
+ * @param receiver_id Receiver. @param source_id Source. @return Native time and validity. */
+NavTimeGpsResult decode_nav_timegps(const UbxFrame& frame,const std::string& receiver_id,const std::string& source_id) {
+    if(!is_nav_timegps(frame) || frame.payload.size()!=16 || receiver_id.empty() || source_id.empty())
+        throw std::invalid_argument("Invalid NAV-TIMEGPS input");
+    const UbxPayloadView p(frame.payload);
+    NavTimeGpsResult r;r.receiver_id=receiver_id;r.source={source_id,frame.byte_offset,std::nullopt};
+    r.navigation_group=frame.id.message_class==1?NavigationGroup::PrimaryNonPriority:NavigationGroup::Secondary;
+    r.itow_ms=p.u4(0);r.ftow_ns=p.i4(4);r.week=p.i2(8);r.leap_seconds=p.i1(10);
+    r.valid=p.u1(11);r.accuracy_ns=p.u4(12);
+    r.tow_valid=(r.valid&1)!=0;r.week_valid=(r.valid&2)!=0;r.leap_seconds_valid=(r.valid&4)!=0;
+    r.measurement_time=navigation_itow(r.itow_ms,receiver_id);
+    if(r.tow_valid && r.week_valid && r.week>0 && r.measurement_time.native_tick &&
+       r.ftow_ns>=-500000 && r.ftow_ns<=500000) {
+        try {
+            r.measurement_time.gpst=GnssTime::from_week_tow(r.week,
+                static_cast<std::int64_t>(r.itow_ms)*1000000).add_ns(r.ftow_ns);
+            r.measurement_time.quality=SyncQuality::NativeGpst;
+        } catch(const std::overflow_error&) {
+            // Keep native fields if GPST overflows.
+        }
+    }
+    return r;
+}
+
 // ESF
 
 namespace {
