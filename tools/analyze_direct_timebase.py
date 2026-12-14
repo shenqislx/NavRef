@@ -63,12 +63,15 @@ class DirectAssociation:
         self.seeds={}
         self.previous_status=None
         self.status_valid=True
+        self.references={}
 
     def process(self, rows, scope):
         if scope!=self.scope:
             self.__init__(self.period,self.tolerance,self.search)
             self.scope=scope
         status=[]
+        if len(scope[2])!=1:
+            self.status_valid=False
         streams=defaultdict(list)
         original=Counter()
         for r in rows:
@@ -109,6 +112,8 @@ class DirectAssociation:
             if len(identity_set)!=1:
                 self.grids.pop(name,None)
                 self.seeds.pop(name,None)
+                for k in list(self.references):
+                    if k[0]==name: del self.references[k]
                 output[name]={"status":"NativeSegmentBoundary","original":original[name]}
                 continue
             identity=next(iter(identity_set))
@@ -119,6 +124,8 @@ class DirectAssociation:
                 entry=(identity,Grid(self.period*factor,self.tolerance*factor,name!="RAWX"))
                 self.grids[name]=entry
                 self.seeds.pop(name,None)
+                for k in list(self.references):
+                    if k[0]==name: del self.references[k]
             grid=entry[1]
             slotted=[]
             for r,v,_ in values:
@@ -162,13 +169,23 @@ class DirectAssociation:
                    "unpaired_status":original["STATUS"]-count}
                 if name=="RAWX":
                     h["rawx_local_minus_status_ms"]=stats(delta)
+                    if count>=30 and status_coverage>=.9:
+                        origin=self.references.setdefault((name,shift),median(delta))
+                        h["change_from_first_adequate_median_ms"]=median(delta)-origin
                 else:
                     h["C_calib_minus_startup_ms"]=stats([v[0] for v in pairs])
                     h["D_itow_minus_calib_ms"]=stats([v[1] for v in pairs])
-                    h["B_itow_minus_startup_ms"]=stats([v[0]+v[1] for v in pairs])
+                    h["B_itow_minus_startup_ms"]=stats([signed_delta(v[0]+v[1],0) for v in pairs])
                     # STATUS is often sparse; denominator is eligible STATUS,
                     # not the intentionally unpaired higher-rate SPEED stream.
                     h["conditional_affine"]=offset_affine(pairs) if count>=30 and status_coverage>=.9 else None
+                    if count>=30 and status_coverage>=.9:
+                        anchor=self.references.setdefault((name,shift),(pairs[0][3],int(round(median(v[0] for v in pairs)))))
+                        elapsed=signed_delta(pairs[-1][3],anchor[0])/1000
+                        h["first_adequate_reference_startup_ms"]=anchor[0]
+                        h["first_adequate_reference_C_ms"]=anchor[1]
+                        h["C_change_from_reference_ms"]=signed_delta(int(round(median(v[0] for v in pairs))),anchor[1])
+                        h["elapsed_to_last_pair_s"]=elapsed
                 hypotheses.append(h)
             output[name]={"status":"UnresolvedEpochAlias","original":original[name],
                           "valid":len(values),"seed_slot_difference":self.seeds[name],
@@ -225,7 +242,7 @@ def event_intervals(rows, current_first, current_last, gap_s, increment_tol, ste
             lo=min(int(a["byte_offset"]),int(b["byte_offset"]))
             hi=max(off,int(u["byte_offset"]))
             if (not 0<dt<=gap_s*1000 or du<=0 or abs(dt-du)>increment_tol or
-                u["native_segment"]!=b["native_segment"] or
+                int(u["byte_offset"])<=int(b["byte_offset"]) or u["native_segment"]!=b["native_segment"] or
                 bisect_right(bad,hi)>bisect_left(bad,lo)):
                 yield {"byte_offset":off,"kind":"UnknownDiscontinuity","reason":"BoundaryOrGap"}
             else:
@@ -281,6 +298,8 @@ def main():
     aggregate=defaultdict(OnlineStats)
     counts=Counter()
     nblocks=0
+    prior_status=None
+    prior_scope=None
     def reduced(source):
         for key,week,rs in blocks(source,a.block_seconds,a.max_rows):
             rows=[r for r in rs if r["kind"] in ("STATUS","CLOCK","CLOCK_BOUNDARY","RAWX","SPEED")]
@@ -316,7 +335,23 @@ def main():
                     aggregate[(e["kind"],"startup_D+1_B+0")].add(e["delta_clkB_ns"]-e["startup_integral_clkD_ns"])
                 # Keep all intervals, including quiet intervals, for reproducible statistics.
                 events.write(json.dumps(e,allow_nan=False)+"\n")
+            if scope!=prior_scope:
+                prior_status=None
+                prior_scope=scope
             for r in rows:
+                if r["kind"]=="STATUS":
+                    if not valid_status(r):
+                        prior_status=None
+                    else:
+                        if prior_status is not None:
+                            dg=int(r["itow_ms"])-int(prior_status["itow_ms"])
+                            du=signed_delta(int(r["startup_ms"]),int(prior_status["startup_ms"]))
+                            if dg>0 and du>0 and a.tow_step_ms<=abs(dg-du)<=a.increment_tolerance_ms:
+                                counts["StatusLabelStep"]+=1
+                                events.write(json.dumps({"kind":"StatusLabelStep","byte_offset":int(r["byte_offset"]),
+                                    "previous_status_offset":int(prior_status["byte_offset"]),"itow_ms":int(r["itow_ms"]),
+                                    "delta_Bobs_ns":(dg-du)*1000000,"dt_ms":dg,"du_ms":du})+"\n")
+                        prior_status=r
                 if r["kind"]=="RAWX" and r.get("rawx_clock_reset")=="1":
                     counts["RawxClockReset"]+=1
                     events.write(json.dumps({"kind":"RawxClockReset","byte_offset":int(r["byte_offset"]),

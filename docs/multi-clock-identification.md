@@ -142,3 +142,6 @@ motion/clock signal) before inferring hardware latency or a true GPST mapping.
   Python command independently. No full-log performance result is claimed. The Python
   block row cap and training-block count bound work; do not extrapolate the prior 5 MB
   C++ RSS to Python or to export size.
+
+
+Follow-up after the PR25 full-log report: [direct timebase and clock events](direct-timebase-assessment.md). The prior cumulative closure residual is not an accepted correction model. Independent thermal excitation and physical timing remain required.

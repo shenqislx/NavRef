@@ -15,9 +15,53 @@ from statistics import median
 import numpy as np
 
 from analyze_receiver_timebase import blocks, signed_delta, stats
-from analyze_thermal_clocks import series
+from analyze_receiver_timebase import unique_by
 
 HORIZONS=(10,60,300,600,1800,3600)
+
+
+def causal_series(rows,max_gap):
+    """Fresh STATUS anchors; temperatures only from preceding wire interval.
+
+    This deliberately does not reuse thermal series interpolation, which may
+    consult the next temperature observation within the block.
+    """
+    statuses=[r for r in rows if r["kind"]=="STATUS"]
+    if len(unique_by(statuses,lambda r:int(r["itow_ms"])))!=len(statuses) or any(r["time_valid"]!="1" for r in statuses):
+        return {}
+    if len({r["native_segment"] for r in statuses})!=1:return {}
+    result=defaultdict(list);latest={};temp={};previous=None
+    for r in rows:
+        kind=r["kind"]
+        if kind in ("RAW","MEAS","SPEED") and r["native_acceptance"]=="Accepted":
+            tag=int(r["native_tag"]);mask=int(r["mask"]);ns=r["native_segment"]
+            source="RAW" if kind=="RAW" else "MEAS:"+r["provider"]
+            if r.get("temperature_c"):
+                value=float(r["temperature_c"])
+                if np.isfinite(value):temp[source]=(value,ns)
+            if kind=="RAW":
+                for axis in range(6):
+                    if mask&(1<<axis):latest["RAW:"+str(axis)]=(tag,ns,source)
+            else:
+                name=kind+":"+r["provider"]+":"+str(mask)
+                latest[name+":native"]=(tag,ns,source)
+                if r["time_valid"]=="1" and r["calibrated_acceptance"]=="Accepted" and r["calib_ms"]:
+                    latest[name+":calib"]=(int(r["calib_ms"]),r["calibrated_segment"]+"|"+ns,source)
+        if kind!="STATUS":continue
+        u,g=int(r["startup_ms"]),int(r["itow_ms"])
+        if previous is not None:
+            du=signed_delta(u,previous[0]);dg=g-previous[1]
+            if not 0<du<=max_gap*1000 or dg<=0 or abs(du-dg)>10:return {}
+        previous=(u,g);offset=int(r["byte_offset"])
+        for name,(tag,segment,source) in latest.items():
+            # RAW same-segment temperature only; MEAS temperature may be a
+            # provider-domain proxy (still no independent physical timing).
+            obs=temp.get(source)
+            value=obs[0] if obs and (source!="RAW" or obs[1]==segment) else None
+            result[name].append((u,tag,value,segment,source,offset))
+        result["STATUS:itow"].append((u,g,None,r["native_segment"],"",offset))
+        latest.clear();temp.clear()
+    return result
 
 
 def line_rate(points):
@@ -62,8 +106,7 @@ class Prediction:
         self.n=0
         self.ss={m:0. for m in rates}
         self.maximum={m:0. for m in rates}
-        self.done=set()
-        self.previous_elapsed=0.
+        self.next_horizon=0
 
     def step(self,x,y):
         elapsed=x-self.x
@@ -71,23 +114,23 @@ class Prediction:
             return []
         out=[]
         self.n+=1
+        reached=[]
+        while self.next_horizon<len(self.horizons) and self.horizons[self.next_horizon]<=elapsed:
+            reached.append(self.horizons[self.next_horizon]);self.next_horizon+=1
         for m,rate in self.rates.items():
             e=1000*((y-self.y)-rate*elapsed)/rate
             self.ss[m]+=e*e
             self.maximum[m]=max(self.maximum[m],abs(e))
             # Report actual duration, never pretend an irregular anchor is exact.
-            for h in self.horizons:
-                if self.previous_elapsed<h<=elapsed and (m,h) not in self.done:
-                    self.done.add((m,h))
+            for h in reached:
                     out.append({"model":m,"horizon_s":h,"actual_span_s":elapsed,
                                 "origin_offset":self.offset,"samples":self.n,"frozen_rate_ticks_per_startup_s":rate,
                                 "endpoint_error_ms":e,"rms_ms":(self.ss[m]/self.n)**.5,
                                 "max_abs_ms":self.maximum[m]})
-        self.previous_elapsed=elapsed
         return out
 
     def complete(self):
-        return len(self.done)==len(self.rates)*len(self.horizons)
+        return self.next_horizon==len(self.horizons)
 
 
 class PhaseTrack:
@@ -134,14 +177,14 @@ class PhaseTrack:
             return out
         if self.history[-1][0]-self.history[0][0]<self.a.training_seconds:
             return out
+        if self.last_origin is not None and self.x-self.last_origin<self.a.origin_spacing_s:
+            return out
         history=list(self.history)
         local=line_rate(history)
         if local is None or local<=0:
             return out
         if self.global_rate is None:
             self.global_rate=local
-        if self.last_origin is not None and self.x-self.last_origin<self.a.origin_spacing_s:
-            return out
         # Rolling rate: robust median of slopes in consecutive recent subwindows;
         # unlike local LSQ, each complete subwindow has equal influence.
         bins=defaultdict(list)
@@ -250,14 +293,13 @@ def main():
     p.add_argument("--rolling-seconds",type=int,default=60)
     p.add_argument("--origin-spacing-s",type=int,default=600)
     p.add_argument("--max-anchor-gap-s",type=float,default=2)
-    p.add_argument("--temperature-max-age-s",type=float,default=2)
     p.add_argument("--max-history",type=int,default=20000)
     p.add_argument("--horizons",type=int,nargs="+",default=list(HORIZONS))
     a=p.parse_args()
     if not (10<=a.block_seconds<=3600 and 100<=a.max_rows<=1000000 and
             60<=a.training_seconds<=3600 and 5<=a.rolling_seconds<=a.training_seconds and
             60<=a.origin_spacing_s<=3600 and 0<a.max_anchor_gap_s<=10 and
-            0<a.temperature_max_age_s<=60 and 100<=a.max_history<=100000 and
+            100<=a.max_history<=100000 and
             a.horizons and all(1<=v<=3600 for v in a.horizons)):
         p.error("invalid policy")
     a.horizons=sorted(set(a.horizons))
@@ -271,7 +313,7 @@ def main():
             for r in availability_rows(rows,availability):
                 avail.write(json.dumps(r,allow_nan=False)+"\n")
                 if r["kind"]=="MeasurementGap":gap_counts[r["stream"]]+=1
-            streams,status=series(rows,None,a.max_anchor_gap_s,None,a.temperature_max_age_s)
+            streams=causal_series(rows,a.max_anchor_gap_s)
             for name,t in tracks.items():
                 if name not in streams:t.reset(None)
             status_id=tuple(sorted({r["native_segment"] for r in rows if r["kind"]=="STATUS"}))
@@ -282,8 +324,8 @@ def main():
                     t.reset(None);continue
                 for v in points:
                     identity=(key,week,status_id,v[3],v[4])
-                    for r in t.push(v,identity,int(rows[0]["byte_offset"])):
-                        r.update(stream=name,scope=identity)
+                    for r in t.push(v,identity,v[5]):
+                        r.update(stream=name,scope=identity,end_status_offset=v[5])
                         counts[name+":"+r["model"]+":"+str(r["horizon_s"])]+=1
                         pred.write(json.dumps(r,allow_nan=False)+"\n")
         for t in availability.values():
@@ -292,7 +334,7 @@ def main():
     summary={"sync_status":"Unresolved","completed_prediction_counts":dict(counts),
              "cancelled_or_incomplete_forecasts":{k:t.cancelled+len(t.active) for k,t in tracks.items()},
              "measurement_gap_counts":dict(gap_counts),"policy":{k:v for k,v in vars(a).items() if k not in ("input","output")},
-             "note":"Conditional phase changes vs STATUS, no physical GPST. Forecasts frozen at origin, temperature held at latest observed value. Availability is native label evidence, not verified loss; first eight intervals learn cadence."}
+             "note":"Conditional phase changes vs STATUS, no physical GPST. Forecasts frozen at origin; temperature uses only preceding wire intervals and is held at last observed value. Forecast validity is separate from IMU availability; first eight intervals learn cadence."}
     (a.output/"summary.json").write_text(json.dumps(summary,indent=2,allow_nan=False)+"\n")
 
 
