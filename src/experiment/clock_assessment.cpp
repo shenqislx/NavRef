@@ -338,9 +338,10 @@ struct Assessment {
      * @brief Emit event provenance.
      * @param offset Wire offset.
      * @param kind Category.
-     * @param detail Detail.
+     * @param detail Bounded aggregation key.
+     * @param sample_detail Optional per-event numeric detail.
      */
-    void event(std::uint64_t offset,const std::string& kind,const std::string& detail) {
+    void event(std::uint64_t offset,const std::string& kind,const std::string& detail,const std::string& sample_detail={}) {
         auto& count=event_counts[{kind,detail}];
         if(!count.n)count.first=offset;
         ++count.n;count.last=offset;
@@ -348,7 +349,7 @@ struct Assessment {
             ++result.suppressed_events;return;
         }
         out.events<<offset<<','<<generation<<','<<evidence_generation<<',';quote(out.events,kind);
-        out.events<<',';quote(out.events,detail);out.events<<'\n';
+        out.events<<',';quote(out.events,sample_detail.empty()?detail:detail+":"+sample_detail);out.events<<'\n';
     }
     /**
      * @brief Identify a sensor stream.
@@ -565,7 +566,7 @@ struct Assessment {
         auto& a=d.axes[*k];d.types[*k]=word.data_type;const auto u=d.counter.unwrapped;
         if(label=="RAW"&&prior&&!boundary(step)&&u>*prior) {
             const auto missing=d.epoch_gap.observe(u-*prior,0.0);
-            if(missing){++result.raw_epoch_gaps;result.raw_missing_epochs_candidate+=missing;event(offset,"raw_epoch_gap","RAW");}
+            if(missing){++result.raw_epoch_gaps;result.raw_missing_epochs_candidate+=missing;event(offset,"raw_epoch_gap","RAW","step="+std::to_string(u-*prior)+";candidate_missing="+std::to_string(missing));}
         }
         if(!a.n){a.first_tick=u;a.first_offset=offset;}
         else if(u==a.last_tick)++a.duplicates;
@@ -573,7 +574,7 @@ struct Assessment {
             const double dt=double(u-a.last_tick);
             if(label!="RAW") {
                 const auto missing=a.gap.observe(u-a.last_tick,2.0);
-                if(missing){++result.meas_axis_gaps;result.meas_missing_samples_candidate+=missing;event(offset,"meas_axis_gap",name(label,word.data_type));}
+                if(missing){++result.meas_axis_gaps;result.meas_missing_samples_candidate+=missing;event(offset,"meas_axis_gap",name(label,word.data_type),"step="+std::to_string(u-a.last_tick)+";candidate_missing="+std::to_string(missing));}
             }
             if(a.cadence.n>=8&&dt>5*a.cadence.mean){++result.forward_gaps;event(offset,"axis_long_interval",name(label,word.data_type));}
             a.cadence.add(dt);
