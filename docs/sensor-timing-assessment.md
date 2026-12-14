@@ -122,3 +122,40 @@ On a slice with NAV-CLOCK, use the audit's exact-iTOW NAV-STATUS associations:
     python tools/analyze_clock_slice.py clock --audit audit-slice --output clock-relation --start-offset 0 --end-offset 20000000
 
 The script compares the change in iTOW-startup_ms, integrated NAV-CLOCK drift and reported bias change within contiguous confirmed segments. It exports both possible drift sign comparisons without choosing a correction sign. Gaps, week rollover, restart and missing/ambiguous status associations split the comparison. No RAWX or sensor GPST mapping is produced. Short-slice tools are separate from the bounded-memory C++ command; sample cap is explicit.
+
+
+## Phase 1.8b2b: receiver timebase identification (clock schema 4)
+
+Refs #22; Schema 3 full-log evidence showed MEAS axis sequences are individually monotonic, gyro and accel groups differ by about 5 native ticks, speed tick messages follow a 100-tick grid, and all 10,427,429 calibrated tags equal the raw timeTag. These are observations for that log, not firmware constants.
+
+- A checksum-valid empty ESF-MEAS (class 0x10 ID 0x02, length 0) is an unsupported control-shaped frame, not a confirmed poll. Count it separately, do not create a measurement or reset native counters. Both audits report partial semantic coverage (exit 3 for useful data) when such a frame is present. Nonempty malformed ESF payloads keep strict validation and conservative boundaries.
+- Native gap diagnostics learn a nominal interval from eight positive intervals. On the shared RAW candidate counter, integer multiples of the learned interval identify candidate missing native epochs once (not six times). MEAS per-axis gaps use a two-tick rounding tolerance; counts are candidate missing samples, not verified losses. Early irregular cadence, large discontinuities and changing cadence can make integer inference unreliable. Existing long-interval and boundary diagnostics remain. Numeric details are recorded in bounded event examples; summary counts all detected gaps. Counter wraps in order statistics use a shortest modular projection relative to the candidate high water, not a physical reset determination.
+- No reordering is recommended for this recording. No physical mapping or synchronization status upgrade.
+
+Run with optional diagnostic export (can be much larger than compact default output):
+
+    navref clock-assess --input recording.ubx --output-dir clock-full-v4 --export-timebase --meas-reorder-ticks 0
+
+The new timebase_observations.csv contains wire-order RAWX approximate GPST, NAV-STATUS iTOW/startup validity, NAV-CLOCK native time/bias/drift, and MEAS provider/mask/raw/calibrated tag, with independent SPEED rows (raw speed word retained). No timestamp assigned to a sensor observation. Empty frames remain in clock_events.csv. Export is opt-in and streamed; file size scales with messages. Use without --export-timebase for compact cadence assessment.
+
+    python tools/analyze_receiver_timebase.py --input clock-full-v4/timebase_observations.csv --output timebase-v4
+
+This standard-library tool uses bounded 600 s blocks (row cap), splits receiver evidence generation and inferred GPS week, compares mutual unique nearest RAWX/status TOW candidates within an explicit 20 ms tolerance, and enumerates speed-to-RAWX wire index shifts -3..+3. All are hypotheses, not simultaneous measurements. Duplicate epochs and inconsistent increments are rejected; block edges truncate pair coverage. Freeze C = calib_ms - startup_ms (shortest modular difference) on the first adequate block per provider/shift/evidence segment/week; subsequent adequate blocks report independent conditional residuals, MAD/RMS and counts. All aliases remain visible; no automatic best hypothesis or physical uncertainty claim. A stable C may differ by integer epochs even in perfectly clean data. Compare the MEAS groups to neighboring SPEED tags as file-order relative evidence only. GPST week comes from RAWX, not iTOW alone. No extrapolation across reset or unsupported clock boundary.
+
+Receiver clock closure is computed on unique same-iTOW confirmed STATUS/CLOCK pairs without bridging invalid or missing pairs:
+e = delta clkB - delta(iTOW-startup_ms)*1e6 - integral clkD.
+Per-block totals and individual residual statistics are diagnostic; gaps, duplicate/invalid pairs and inconsistent increments split integration. Not a hardware model or a correction. Validate with independent motion or externally timestamped observations before assigning absolute GPST or hardware latency.
+
+Python tests (no additional dependencies):
+    python -m unittest discover -s tests/tools -p test_receiver_timebase.py
+
+Previous PR #24 review improvements for optional reorder recovery/accounting and physical association quality remain separate follow-up work. No new real-log result is claimed until the test agent runs schema 4.
+
+The summary distinguishes reader/decode cleanliness from unsupported semantic coverage (`semantic_coverage_clean`). `meas_no_reported_reorder_loss` is only a narrow diagnostic, not proof of reconstruction completeness. The Python tool requires a consistent valid STATUS sequence for adequate candidate training/holdout; ambiguous/missing associations and edge truncation remain visible. Gap counting is conditional on cadence learned inside a native segment; gaps exceeding the counter step limit are represented by segment boundaries, not estimated missing counts.
+
+
+## Multi-clock model revision (schema 5)
+
+The schema 4 timebase proposal above is superseded by [multi-clock system identification](multi-clock-identification.md). Independent relative drift, thermal features, RAW temperature/tags and multiple closure hypotheses are now explicit. Use the schema 5 commands and do not assume common oscillator drift.
+
+Review follow-up uses timebase CSV schema 3 with native acceptance, independent calibrated/SPEED counter segments and six closure hypotheses. See the model document for grid alias rejection, temperature interpolation and time-trend comparison.

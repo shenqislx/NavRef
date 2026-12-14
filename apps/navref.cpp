@@ -50,10 +50,12 @@ int main(int argc, char** argv) {
 
     std::string clock_input,clock_dir,clock_receiver="f9k";
     std::uint32_t meas_reorder_ticks=0;
+    bool export_timebase=false;
     auto* assess=app.add_subcommand("clock-assess","Bounded-memory long-duration clock diagnostics");
     assess->add_option("--input",clock_input)->required();
     assess->add_option("--output-dir",clock_dir)->required();
     assess->add_option("--receiver-id",clock_receiver);
+    assess->add_flag("--export-timebase",export_timebase,"Export native timebase observations for offline candidate association");
     assess->add_option("--meas-reorder-ticks",meas_reorder_ticks,"Opt-in native MEAS per-axis reorder horizon; disables MEAS RAWX pairing")->check(CLI::Range(0,10000));
 
     CLI11_PARSE(app, argc, argv);
@@ -125,7 +127,10 @@ int main(int argc, char** argv) {
                 sequence(dir/"meas_sequence.csv"),event_summary(dir/"clock_event_summary.csv");
             for(auto* stream:{&segments,&windows,&uptime,&events,&models,&validation,&calibrated,&sequence,&event_summary})
                 if(!*stream)throw std::runtime_error("Cannot create clock assessment outputs");
-            const auto result=assess_clocks(input,clock_receiver,clock_input,{segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary},meas_reorder_ticks);
+            std::ofstream timebase;
+            if(export_timebase){timebase.open(dir/"timebase_observations.csv");if(!timebase)throw std::runtime_error("Cannot create timebase output");}
+            const auto result=assess_clocks(input,clock_receiver,clock_input,{segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary,export_timebase?&timebase:nullptr},meas_reorder_ticks);
+            if(export_timebase){timebase.close();if(!timebase)throw std::runtime_error("Cannot flush timebase output");}
             for(auto* stream:{&segments,&windows,&uptime,&events,&models,&validation,&calibrated,&sequence,&event_summary}) {
                 stream->close();if(!*stream)throw std::runtime_error("Cannot flush clock assessment outputs");
             }
@@ -140,7 +145,7 @@ int main(int argc, char** argv) {
                 result.raw_validated_models,result.meas_validated_models);
             fmt::print("Diagnostic output: {}. Sensor-to-GPST synchronization unresolved.\n",dir.string());
             if(!result.rawx_timed&&!result.sensor_streams&&!result.status_valid&&!result.calibrated_tags)return 2;
-            if(!result.basic_coverage||result.decode_failures||result.meas_late_dropped||result.meas_buffer_overflows||result.reader.discarded_bytes||
+            if(!result.basic_coverage||result.decode_failures||result.empty_esf_meas||result.meas_late_dropped||result.meas_buffer_overflows||result.reader.discarded_bytes||
                 result.reader.checksum_failures||result.reader.truncated_candidates||
                 result.reader.oversized_candidates||result.reader.invalid_nmea_candidates)return 3;
         } else {

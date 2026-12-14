@@ -41,3 +41,13 @@ jobs:
         run: ctest --preset ${{ matrix.preset }}
       - name: CLI smoke check
         run: ./build/${{ matrix.preset }}/navref --version
+
+  timebase-python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m venv .venv && .venv/bin/pip install -r tools/requirements-clock-analysis.txt
+      - run: .venv/bin/python -m unittest discover -s tests/tools -p 'test_*clock*.py'
+      - run: .venv/bin/python -m unittest discover -s tests/tools -p test_receiver_timebase.py

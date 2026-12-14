@@ -82,14 +82,14 @@ std::string meas(std::uint32_t tick,std::uint32_t calibrated,unsigned provider=7
     put(p,8,type<<24);put(p,12,calibrated);return wire(0x10,2,p);
 }
 struct Capture {
-    std::ostringstream segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary;
+    std::ostringstream segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary,timebase;
     /**
      * @brief Run assessment on a synthetic recording.
      * @param bytes Wire bytes.
      * @return Counts.
      */
-    ClockAssessmentResult run(const std::string& bytes,std::uint32_t horizon=0) {
-        std::istringstream in(bytes);return assess_clocks(in,"r","s",{segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary},horizon);
+    ClockAssessmentResult run(const std::string& bytes,std::uint32_t horizon=0,bool export_timebase=false) {
+        std::istringstream in(bytes);return assess_clocks(in,"r","s",{segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary,export_timebase?&timebase:nullptr},horizon);
     }
 };
 
@@ -417,6 +417,123 @@ TEST(ClockAssessment, DecodeFrameExcerpt) {
     Capture o;const auto r=o.run(wire(0x10,2,{0x12,0x34})+meas(100,100));
     EXPECT_EQ(r.decode_failures,1u);
     EXPECT_NE(o.events.str().find("payload_size=2;first_bytes=1234"),std::string::npos);
+}
+
+/**
+ * @brief Empty ESF-MEAS is observable but neither a measurement nor a reset.
+ */
+TEST(ClockAssessment, EmptyMeasNoBoundary) {
+    Capture o;const auto r=o.run(raw(1000)+meas(100,100)+wire(0x10,2,{})+raw(1384)+meas(118,118));
+    EXPECT_EQ(r.empty_esf_meas,1u);EXPECT_EQ(r.decode_failures,0u);EXPECT_EQ(r.global_boundaries,0u);
+    EXPECT_EQ(r.raw_frames,2u);EXPECT_EQ(r.meas_frames,2u);
+}
+
+/**
+ * @brief Learn nominal cadence and detect two missing RAW epochs, without hard-coding 384.
+ */
+TEST(ClockAssessment, LearnedRawEpochGap) {
+    std::string bytes;
+    for(unsigned i=0;i<12;++i)bytes+=raw(1000+400*i);
+    bytes+=raw(1000+400*14);
+    Capture o;const auto r=o.run(bytes);
+    EXPECT_EQ(r.raw_epoch_gaps,1u);EXPECT_EQ(r.raw_missing_epochs_candidate,2u);
+}
+
+/**
+ * @brief Late pre-wrap records must not advance high-water mark or double-count wraps.
+ */
+TEST(ClockAssessment, OrderAcrossWrap) {
+    Capture o;o.run(meas(0xfffffff0,0xfffffff0)+meas(4,4)+meas(0xfffffffa,0xfffffffa)+meas(14,14),12);
+    for(const auto& row:rows(o.sequence.str()))if(row.at("scope")=="MEAS:7:type:5"){
+        EXPECT_EQ(row.at("candidate_wraps"),"1");EXPECT_EQ(row.at("backwards"),"1");
+        EXPECT_EQ(row.at("highwater_lag_max"),"10");
+    }
+}
+
+/**
+ * @brief Export speed, calibrated tags, native status and integer RAWX time without calibration.
+ */
+TEST(ClockAssessment, ReceiverTimebaseExport) {
+    Capture o;const auto r=o.run(rawx(200)+status(200000,1000)+meas(1010,1010,0,10)+meas(1015,1015,0,16),0,true);
+    EXPECT_TRUE(r.timebase_exported);EXPECT_EQ(r.speed_tick_messages,1u);
+    const auto rs=rows(o.timebase.str());ASSERT_EQ(rs.size(),4u);
+    EXPECT_EQ(rs[0].at("kind"),"RAWX");EXPECT_FALSE(rs[0].at("gpst_ns").empty());
+    EXPECT_EQ(rs[1].at("kind"),"STATUS");EXPECT_EQ(rs[1].at("startup_ms"),"1000");
+    EXPECT_EQ(rs[2].at("kind"),"SPEED");EXPECT_EQ(rs[2].at("native_tag"),"1010");
+    EXPECT_EQ(rs[2].at("calib_ms"),"1010");EXPECT_FALSE(rs[2].at("speed_raw_word").empty());
+    EXPECT_EQ(rs[3].at("kind"),"MEAS");EXPECT_EQ(rs[3].at("mask"),"8");
+    EXPECT_TRUE(rs[2].at("gpst_ns").empty());
+    EXPECT_EQ(rs[0].at("rawx_clock_reset"),"0");
+    EXPECT_EQ(rs[2].at("record_index"),"0");
+    EXPECT_EQ(rs[2].at("native_acceptance"),"Accepted");
+    EXPECT_EQ(rs[2].at("calibrated_segment"),"0");
+    EXPECT_EQ(rs[2].at("native_unwrapped_tick"),"1010");
+}
+
+/**
+ * @brief Detect one shared RAW gap, not six axis-level missing-epoch counts.
+ */
+TEST(ClockAssessment, SharedRawGap) {
+    std::string bytes;
+    for(unsigned i=0;i<12;++i){
+        std::vector<std::uint8_t> p(4+6*8);
+        const unsigned types[]={14,13,5,16,17,18};
+        for(unsigned k=0;k<6;++k){put(p,4+8*k,types[k]<<24);put(p,8+8*k,1000+400*i);}
+        bytes+=wire(0x10,3,p);
+    }
+    std::vector<std::uint8_t> p(4+6*8);
+    const unsigned types[]={14,13,5,16,17,18};
+    for(unsigned k=0;k<6;++k){put(p,4+8*k,types[k]<<24);put(p,8+8*k,1000+400*14);}
+    Capture o;const auto r=o.run(bytes+wire(0x10,3,p));
+    EXPECT_EQ(r.raw_epoch_gaps,1u);EXPECT_EQ(r.raw_missing_epochs_candidate,2u);
+    EXPECT_NE(o.events.str().find("step=1200;candidate_missing=2"),std::string::npos);
+}
+
+/**
+ * @brief Preserve native RAW temperature and multiple distinct tags at one frame offset.
+ */
+TEST(ClockAssessment, RawTemperatureExport) {
+    std::vector<std::uint8_t> p(20);
+    put(p,4,5u<<24);put(p,8,1000);
+    put(p,12,(12u<<24)|2500);put(p,16,1001);
+    Capture o;o.run(wire(0x10,3,p)+meas(110,110,0,12),0,true);
+    const auto rs=rows(o.timebase.str());ASSERT_EQ(rs.size(),3u);
+    EXPECT_EQ(rs[0].at("native_tag"),"1000");
+    EXPECT_EQ(rs[1].at("native_tag"),"1001");
+    EXPECT_EQ(rs[1].at("record_index"),"1");
+    EXPECT_NEAR(std::stod(rs[1].at("temperature_c")),25,1e-9);
+    EXPECT_EQ(rs[0].at("byte_offset"),rs[1].at("byte_offset"));
+    EXPECT_FALSE(rs[2].at("temperature_raw_word").empty());
+}
+
+/**
+ * @brief Native timebase export must not use reordered segment metadata.
+ */
+TEST(ClockAssessment, TimebaseRejectsReorder) {
+    Capture o;
+    EXPECT_THROW(static_cast<void>(o.run(meas(100,100),10,true)),std::invalid_argument);
+}
+
+/**
+ * @brief Preserve but exclude rejected RAW tag from accepted timebase evidence.
+ */
+TEST(ClockAssessment, RejectedRawTimebaseTag) {
+    Capture o;o.run(raw(1000)+raw(1384)+raw(1300),0,true);
+    const auto rs=rows(o.timebase.str());ASSERT_EQ(rs.size(),3u);
+    EXPECT_EQ(rs[2].at("native_acceptance"),"Rejected");
+    EXPECT_TRUE(rs[2].at("native_unwrapped_tick").empty());
+}
+
+/**
+ * @brief One early missing interval must not bias nominal cadence initialization.
+ */
+TEST(ClockAssessment, RobustGapCadence) {
+    std::string bytes=raw(1000);
+    unsigned tick=1000;
+    for(unsigned i=0;i<8;++i){tick+=i==3?1152:384;bytes+=raw(tick);}
+    tick+=1152;bytes+=raw(tick);
+    Capture o;const auto r=o.run(bytes);
+    EXPECT_EQ(r.raw_epoch_gaps,1u);EXPECT_EQ(r.raw_missing_epochs_candidate,2u);
 }
 
 }

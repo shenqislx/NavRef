@@ -452,5 +452,16 @@ TEST(SensorAudit, LegacyTimeGpsOptional) {
     EXPECT_EQ(r.status,SensorAuditStatus::Success);EXPECT_EQ(r.legacy_timegps_frames,0u);
 }
 
+/**
+ * @brief An unsupported empty ESF-MEAS does not erase valid sensor continuity.
+ */
+TEST(SensorAudit, EmptyMeasDiagnostic) {
+    Capture o;const auto r=o.run(raw(10,1)+wire(0x10,2,{})+raw(20,2));
+    EXPECT_EQ(r.empty_esf_meas,1u);EXPECT_EQ(r.decode_failures,0u);
+    EXPECT_EQ(r.raw_frames,2u);EXPECT_NE(o.diagnostics.str().find("EMPTY_ESF_MEAS"),std::string::npos);
+    for(const auto& row:rows(o.segments.str()))if(row.at("stream")=="r:esf_raw_sensor:type:14")
+        EXPECT_EQ(row.at("samples"),"2");
+}
+
 }
 }
