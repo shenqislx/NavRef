@@ -263,7 +263,7 @@ void write_clock_assessment_summary(const std::filesystem::path& destination,con
     const bool clean=!r.decode_failures&&!s.discarded_bytes&&!s.checksum_failures&&!s.truncated_candidates&&
         !s.oversized_candidates&&!s.invalid_nmea_candidates;
     const Json value{{"schema_version",4},{"input",input_json(input,true)},{"build",build_identity()},
-        {"receiver_id",receiver_id},{"sync_status","Unresolved"},{"basic_coverage",r.basic_coverage},{"reader_clean",clean},{"meas_no_reported_reorder_loss",!r.meas_late_dropped&&!r.meas_buffer_overflows},
+        {"receiver_id",receiver_id},{"sync_status","Unresolved"},{"basic_coverage",r.basic_coverage},{"reader_clean",clean},{"semantic_coverage_clean",clean&&!r.empty_esf_meas},{"meas_no_reported_reorder_loss",!r.meas_late_dropped&&!r.meas_buffer_overflows},
         {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"status_frames",r.status_frames},
         {"status_valid",r.status_valid},{"nav_clock_frames",r.clock_frames},{"raw_frames",r.raw_frames},
         {"meas_frames",r.meas_frames},{"decode_failures",r.decode_failures},{"global_boundaries",r.global_boundaries},{"evidence_boundaries",r.evidence_boundaries},

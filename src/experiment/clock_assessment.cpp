@@ -804,7 +804,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                     a.calibration(*m,offset);a.meas_order(*m,offset);
                     unsigned mask=0;std::optional<std::uint32_t> speed;
                     for(const auto& v:m->measurements)if(v.compatibility==EsfTypeCompatibility::Supported){
-                        if(const auto k=axis(v.sensor_type))mask|=1u<<*k;
+                        if(out.timebase){if(const auto k=axis(v.sensor_type))mask|=1u<<*k;}
                         if(v.sensor_type==EsfSensorType::SpeedTick)speed=v.raw_word;
                     }
                     if(speed)++a.result.speed_tick_messages;

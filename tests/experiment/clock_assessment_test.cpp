@@ -82,14 +82,14 @@ std::string meas(std::uint32_t tick,std::uint32_t calibrated,unsigned provider=7
     put(p,8,type<<24);put(p,12,calibrated);return wire(0x10,2,p);
 }
 struct Capture {
-    std::ostringstream segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary;
+    std::ostringstream segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary,timebase;
     /**
      * @brief Run assessment on a synthetic recording.
      * @param bytes Wire bytes.
      * @return Counts.
      */
-    ClockAssessmentResult run(const std::string& bytes,std::uint32_t horizon=0) {
-        std::istringstream in(bytes);return assess_clocks(in,"r","s",{segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary},horizon);
+    ClockAssessmentResult run(const std::string& bytes,std::uint32_t horizon=0,bool export_timebase=false) {
+        std::istringstream in(bytes);return assess_clocks(in,"r","s",{segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary,export_timebase?&timebase:nullptr},horizon);
     }
 };
 
@@ -448,6 +448,40 @@ TEST(ClockAssessment, OrderAcrossWrap) {
         EXPECT_EQ(row.at("candidate_wraps"),"1");EXPECT_EQ(row.at("backwards"),"1");
         EXPECT_EQ(row.at("highwater_lag_max"),"10");
     }
+}
+
+/**
+ * @brief Export speed, calibrated tags, native status and integer RAWX time without calibration.
+ */
+TEST(ClockAssessment, ReceiverTimebaseExport) {
+    Capture o;const auto r=o.run(rawx(200)+status(200000,1000)+meas(1010,1010,0,10)+meas(1015,1015,0,16),0,true);
+    EXPECT_TRUE(r.timebase_exported);EXPECT_EQ(r.speed_tick_messages,1u);
+    const auto rs=rows(o.timebase.str());ASSERT_EQ(rs.size(),4u);
+    EXPECT_EQ(rs[0].at("kind"),"RAWX");EXPECT_FALSE(rs[0].at("gpst_ns").empty());
+    EXPECT_EQ(rs[1].at("kind"),"STATUS");EXPECT_EQ(rs[1].at("startup_ms"),"1000");
+    EXPECT_EQ(rs[2].at("kind"),"SPEED");EXPECT_EQ(rs[2].at("native_tag"),"1010");
+    EXPECT_EQ(rs[2].at("calib_ms"),"1010");EXPECT_FALSE(rs[2].at("speed_raw_word").empty());
+    EXPECT_EQ(rs[3].at("kind"),"MEAS");EXPECT_EQ(rs[3].at("mask"),"8");
+    EXPECT_TRUE(rs[2].at("gpst_ns").empty());
+}
+
+/**
+ * @brief Detect one shared RAW gap, not six axis-level missing-epoch counts.
+ */
+TEST(ClockAssessment, SharedRawGap) {
+    std::string bytes;
+    for(unsigned i=0;i<12;++i){
+        std::vector<std::uint8_t> p(4+6*8);
+        const unsigned types[]={14,13,5,16,17,18};
+        for(unsigned k=0;k<6;++k){put(p,4+8*k,types[k]<<24);put(p,8+8*k,1000+400*i);}
+        bytes+=wire(0x10,3,p);
+    }
+    std::vector<std::uint8_t> p(4+6*8);
+    const unsigned types[]={14,13,5,16,17,18};
+    for(unsigned k=0;k<6;++k){put(p,4+8*k,types[k]<<24);put(p,8+8*k,1000+400*14);}
+    Capture o;const auto r=o.run(bytes+wire(0x10,3,p));
+    EXPECT_EQ(r.raw_epoch_gaps,1u);EXPECT_EQ(r.raw_missing_epochs_candidate,2u);
+    EXPECT_NE(o.events.str().find("step=1200;candidate_missing=2"),std::string::npos);
 }
 
 }

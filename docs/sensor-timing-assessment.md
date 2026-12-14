@@ -150,3 +150,5 @@ Python tests (no additional dependencies):
     python -m unittest discover -s tests/tools -p test_receiver_timebase.py
 
 Previous PR #24 review improvements for optional reorder recovery/accounting and physical association quality remain separate follow-up work. No new real-log result is claimed until the test agent runs schema 4.
+
+The summary distinguishes reader/decode cleanliness from unsupported semantic coverage (`semantic_coverage_clean`). `meas_no_reported_reorder_loss` is only a narrow diagnostic, not proof of reconstruction completeness. The Python tool requires a consistent valid STATUS sequence for adequate candidate training/holdout; ambiguous/missing associations and edge truncation remain visible. Gap counting is conditional on cadence learned inside a native segment; gaps exceeding the counter step limit are represented by segment boundaries, not estimated missing counts.

@@ -187,12 +187,17 @@ def assess_block(rows, week, key, models, args):
     status_unique = unique_by(status_all, lambda r: int(r["itow_ms"]))
     statuses = {t:r for t,r in status_unique.items() if r["time_valid"]=="1"}
     match = nearest_unique_rawx(raw,statuses,args.rawx_status_tolerance_ms) if week is not None else {}
+    valid_status_sequence = len(status_all)==len(statuses) and all(
+        0 < int(b["itow_ms"])-int(a["itow_ms"]) and
+        abs((int(b["itow_ms"])-int(a["itow_ms"]))-signed_delta(int(b["startup_ms"]),int(a["startup_ms"])))<=args.increment_tolerance_ms
+        for a,b in zip(status_all,status_all[1:]))
     span = (int(raw[-1]["gpst_ns"])-int(raw[0]["gpst_ns"]))/1e9 if len(raw)>1 else 0
     providers = sorted({r["provider"] for r in rows if r["kind"]=="SPEED"})
     result = {"generation": key[0], "evidence_generation": key[1], "gps_week_candidate": week,
               "first_offset": int(rows[0]["byte_offset"]), "last_offset": int(rows[-1]["byte_offset"]),
               "rawx_span_s": span, "rawx_valid":len(raw),"status_valid_unique":len(statuses),
               "status_duplicate_rows":len(status_all)-len(status_unique),
+              "status_sequence_consistent":valid_status_sequence,
               "rawx_status_candidate_pairs":len(match),
               "rawx_status_difference_ms":stats([(int(raw[i]["gpst_ns"])%WEEK_NS-int(r["itow_ms"])*1000000)/1e6 for i,r in match.items()]),
               "closure":closure(rows,statuses,args.clock_gap_s,args.increment_tolerance_ms),
@@ -220,7 +225,7 @@ def assess_block(rows, week, key, models, args):
             b = [v[1] for v in pairs]
             d = [v[2] for v in pairs]
             k = (p,shift)
-            eligible = len(c)>=args.min_pairs and span>=args.block_seconds*.9 and len(c)>=.9*len(speed)
+            eligible = valid_status_sequence and len(c)>=args.min_pairs and span>=args.block_seconds*.9 and len(c)>=.9*len(speed)
             # Fixed offsets from first eligible block; do not use the same block for validation.
             mode = "InsufficientCoverage"
             holdout = {"n":0}
