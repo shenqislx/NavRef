@@ -258,7 +258,8 @@ struct OrderStats {
     std::uint64_t n{0},backwards{0},wraps{0},duplicates{0},first_offset{0},last_offset{0};
     std::uint64_t recovery_start{0},unrecovered{0};
     std::array<std::uint64_t,33> buckets{};
-    Moments depth,recovery;
+    Moments depth,recovery,highwater_lag;
+    std::array<std::uint64_t,33> highwater_buckets{};
     /**
      * @brief Record wire order independently of any reconstruction.
      * @param tick Native counter.
@@ -276,6 +277,11 @@ struct OrderStats {
             ++buckets[b];depth.add(double(d));
             if(!recovery_start)recovery_start=n;
         } else if(previous&&tick==*previous)++duplicates;
+        if(tick<*high) {
+            const auto lag=std::uint64_t(*high)-tick;
+            unsigned b=0;for(auto v=lag;v>1;v>>=1)++b;
+            ++highwater_buckets[b];highwater_lag.add(double(lag));
+        }
         if(tick>=*high) {
             if(recovery_start&&n>recovery_start){recovery.add(double(n-recovery_start));recovery_start=0;}
             high=tick;
@@ -315,7 +321,9 @@ struct Assessment {
         auto& count=event_counts[{kind,detail}];
         if(!count.n)count.first=offset;
         ++count.n;count.last=offset;
-        if(count.n>kEventExamples){++result.suppressed_events;return;}
+        if(count.n>kEventExamples&&kind!="boundary"&&kind!="evidence_boundary"&&kind!="decode_failure"){
+            ++result.suppressed_events;return;
+        }
         out.events<<offset<<','<<generation<<','<<evidence_generation<<',';quote(out.events,kind);
         out.events<<',';quote(out.events,detail);out.events<<'\n';
     }
@@ -459,6 +467,8 @@ struct Assessment {
             <<','<<s.duplicates<<','<<s.wraps<<','<<s.unrecovered+(s.recovery_start?1:0)<<',';
         s.depth.write(o);o<<',';s.recovery.write(o);
         for(auto n:s.buckets)o<<','<<n;
+        o<<',';s.highwater_lag.write(o);
+        for(auto n:s.highwater_buckets)o<<','<<n;
         o<<'\n';
     }
     /**
@@ -607,6 +617,8 @@ struct Assessment {
             mask|=1u<<*axis(v.sensor_type);order[name(p,v.data_type)].add(m.time_tag,offset);
         }
         order[p+":mask:"+std::to_string(mask)].add(m.time_tag,offset);
+        // Marginal flag-bit counts/order, not an unbounded map of arbitrary flag combinations.
+        for(unsigned bit=0;bit<16;++bit)if(m.flags&(1u<<bit))order[p+":flag_bit:"+std::to_string(bit)].add(m.time_tag,offset);
     }
     /**
      * @brief Emit one sorted pending sample into the native counter.
@@ -679,6 +691,8 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     out.calibrated<<"provider,record_kind,generation,window_index,first_offset,last_offset,pairs,equal,different,min_meas_tick,max_meas_tick,min_calib_ms,max_calib_ms,numeric_difference_count,numeric_difference_min,numeric_difference_max,numeric_difference_mean,numeric_difference_stddev\n";
     out.sequence<<"scope,generation,first_offset,last_offset,records,backwards,duplicates,candidate_wraps,unrecovered,depth_count,depth_min,depth_max,depth_mean,depth_stddev,recovery_count,recovery_min_records,recovery_max_records,recovery_mean_records,recovery_stddev_records";
     for(unsigned b=0;b<33;++b)out.sequence<<",backstep_log2_"<<b;
+    out.sequence<<",highwater_lag_count,highwater_lag_min,highwater_lag_max,highwater_lag_mean,highwater_lag_stddev";
+    for(unsigned b=0;b<33;++b)out.sequence<<",highwater_lag_log2_"<<b;
     out.sequence<<'\n';
     out.event_summary<<"event,detail,count,first_offset,last_offset\n";
     out.events<<"byte_offset,generation,evidence_generation,event,detail\n";
