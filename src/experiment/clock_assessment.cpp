@@ -187,6 +187,7 @@ struct Evidence {
 };
 struct GapCadence {
     std::uint64_t n{0};double nominal{0};
+    std::array<std::uint64_t,8> initial{};
     /**
      * @brief Estimate candidate missing slots from a learned native cadence.
      * @param step Positive interval in native ticks.
@@ -195,7 +196,7 @@ struct GapCadence {
      */
     std::uint64_t observe(std::uint64_t step,double tolerance) {
         if(!step)return 0;
-        if(n<8){++n;nominal+=(double(step)-nominal)/double(n);return 0;}
+        if(n<8){initial[n++]=step;if(n==8){auto v=initial;std::sort(v.begin(),v.end());nominal=(double(v[3])+double(v[4]))/2;}return 0;}
         if(nominal<=0)return 0;
         const double ratio=double(step)/nominal;
         const auto slots=std::uint64_t(std::llround(ratio));
@@ -551,12 +552,13 @@ struct Assessment {
      * @param tick Native tag.
      * @param offset Wire offset.
      * @param limit Maximum accepted forward increment.
+     * @return True if native counter accepted the sample.
      */
-    void sensor(const std::string& label,const EsfSensorWord& word,std::uint32_t tick,std::uint64_t offset,std::uint64_t limit) {
-        const auto k=axis(word.sensor_type);if(!k||word.compatibility!=EsfTypeCompatibility::Supported)return;
+    bool sensor(const std::string& label,const EsfSensorWord& word,std::uint32_t tick,std::uint64_t offset,std::uint64_t limit) {
+        const auto k=axis(word.sensor_type);if(!k||word.compatibility!=EsfTypeCompatibility::Supported)return false;
         auto& d=domains[label];const auto prior=d.counter.last?std::optional<std::uint64_t>(d.counter.unwrapped):std::nullopt;
         const auto step=d.counter.update(tick,kMod,limit,label=="RAW"?128:2);
-        if(step==Step::Reordered){++result.reordered_tags;if(label!="RAW")++result.meas_late_dropped;event(offset,"reordered_tag",label);return;}
+        if(step==Step::Reordered){++result.reordered_tags;if(label!="RAW")++result.meas_late_dropped;event(offset,"reordered_tag",label);return false;}
         if(boundary(step)) {
             const char* reason=step==Step::ForwardGap?"forward_gap":"backward_tag";
             close_domain(label,d,reason);d.counter.update(tick,kMod,limit);
@@ -580,6 +582,7 @@ struct Assessment {
             a.cadence.add(dt);
         }
         ++a.n;a.last_tick=u;a.last_offset=std::max(a.last_offset,offset);a.first_offset=std::min(a.first_offset,offset);
+        return true;
     }
     /**
      * @brief Pair fresh native tags with approximate RAWX time in file order only.
@@ -749,15 +752,24 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     out.events<<"byte_offset,generation,evidence_generation,event,detail\n";
     if(out.timebase){if(!outputs.insert(out.timebase).second)throw std::invalid_argument("Timebase output must be distinct");
         out.timebase->imbue(std::locale::classic());
-        *out.timebase<<"byte_offset,generation,evidence_generation,kind,provider,mask,native_tag,calib_ms,itow_ms,startup_ms,gpst_ns,time_valid,clock_bias_ns,clock_drift_nsps,speed_raw_word,record_index,temperature_raw_word,temperature_c,rawx_clock_reset,tacc_ns,facc_psps,native_segment\n";
+        *out.timebase<<"byte_offset,generation,evidence_generation,kind,provider,mask,native_tag,calib_ms,itow_ms,startup_ms,gpst_ns,time_valid,clock_bias_ns,clock_drift_nsps,speed_raw_word,record_index,temperature_raw_word,temperature_c,rawx_clock_reset,tacc_ns,facc_psps,native_segment,native_acceptance,native_unwrapped_tick,calibrated_segment,calibrated_acceptance,calibrated_unwrapped_tick\n";
     }
     Assessment a{out,{}, {}, {}, {}, {},0,0,0,0,{}, {}, {}, {}, {}};
     a.result.timebase_exported=out.timebase!=nullptr;
     a.result.meas_reorder_ticks=meas_reorder_ticks;UbxReader reader(input);std::uint64_t end=0;
     std::optional<std::uint32_t> startup;
     std::set<std::string> observed_streams;
+    struct ExportCounter {Counter counter;std::uint64_t segment{0},generation{0};};
+    std::map<std::string,ExportCounter> export_counters;
+    auto track=[&](const std::string& key,std::uint32_t tick){
+        auto& s=export_counters[key];
+        if(s.generation!=a.generation){s={};s.generation=a.generation;}
+        const auto step=s.counter.update(tick,kMod,10000,2);
+        if(boundary(step)){++s.segment;s.counter={};s.counter.update(tick,kMod,10000);}
+        return std::make_tuple(std::to_string(s.segment),step==Step::Reordered?std::string("Rejected"):std::string("Accepted"),std::to_string(s.counter.unwrapped));
+    };
     // Cells are kept separate so integer GPST is never converted to double.
-    auto time_row=[&](std::uint64_t offset,const char* kind,const std::array<std::string,11>& cells,const std::array<std::string,7>& extra={}){
+    auto time_row=[&](std::uint64_t offset,const char* kind,const std::array<std::string,11>& cells,const std::array<std::string,12>& extra={}){
         if(!out.timebase)return;
         *out.timebase<<offset<<','<<a.generation<<','<<a.evidence_generation<<','<<kind;
         for(const auto& cell:cells)*out.timebase<<','<<cell;
@@ -797,29 +809,30 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                 if(const auto* r=std::get_if<EsfRaw>(&x.payload)) {
                     ++a.result.raw_frames;
                     // Export distinct native tags, not a fabricated six-axis epoch. Preserve first wire appearance.
-                    struct RawTag {std::uint32_t tag;unsigned mask;std::optional<std::uint32_t> temperature;std::optional<double> celsius;std::uint64_t segment;};
+                    struct RawTag {std::uint32_t tag;unsigned mask;std::optional<std::uint32_t> temperature;std::optional<double> celsius;std::uint64_t segment;bool accepted;std::uint64_t unwrapped;};
                     std::vector<RawTag> tags;
                     for(const auto& v:r->measurements)if(v.measurement.compatibility==EsfTypeCompatibility::Supported){
                         const auto k=axis(v.measurement.sensor_type);
+                        bool accepted=true;
                         if(k){
                             observed_streams.insert(a.name("RAW",v.measurement.data_type));
-                            a.sensor("RAW",v.measurement,v.sensor_time_tag,offset,1000000);
+                            accepted=a.sensor("RAW",v.measurement,v.sensor_time_tag,offset,1000000);
                         }
                         if(out.timebase&&(k||v.measurement.sensor_type==EsfSensorType::Temperature)){
                             const auto it=a.domains.find("RAW");
                             const auto segment=it==a.domains.end()?0:it->second.segment;
                             // Consecutive same-tag words only; do not merge through a boundary.
                             if(tags.empty()||tags.back().tag!=v.sensor_time_tag||tags.back().segment!=segment)
-                                tags.push_back({v.sensor_time_tag,0,std::nullopt,std::nullopt,segment});
+                                tags.push_back({v.sensor_time_tag,0,std::nullopt,std::nullopt,segment,true,0});
                             auto& z=tags.back();
-                            if(k)z.mask|=1u<<*k;
+                            if(k){z.mask|=1u<<*k;z.accepted=z.accepted&&accepted;z.unwrapped=it->second.counter.unwrapped;}
                             else {z.temperature=v.measurement.raw_word;z.celsius=v.measurement.value;}
                         }
                     }
                     for(std::size_t k=0;k<tags.size();++k){
                         const auto& z=tags[k];
                         time_row(offset,"RAW",{"",std::to_string(z.mask),std::to_string(z.tag),"","","","","1","","",""},
-                            {std::to_string(k),z.temperature?std::to_string(*z.temperature):"",z.celsius?std::to_string(*z.celsius):"","","","",std::to_string(z.segment)});
+                            {std::to_string(k),z.temperature?std::to_string(*z.temperature):"",z.celsius?std::to_string(*z.celsius):"","","","",std::to_string(z.segment),z.accepted?"Accepted":"Rejected",z.mask?std::to_string(z.unwrapped):"","","",""});
                     }
                 } else if(const auto* m=std::get_if<EsfMeas>(&x.payload)) {
                     ++a.result.meas_frames;a.providers.insert(m->provider_id);
@@ -834,8 +847,11 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                     }
                     if(speed)++a.result.speed_tick_messages;
                     const auto label="MEAS:"+std::to_string(m->provider_id);
+                    bool accepted=true;
                     for(const auto& v:m->measurements)if(axis(v.sensor_type)&&v.compatibility==EsfTypeCompatibility::Supported){
-                        const auto stream=a.name(label,v.data_type);observed_streams.insert(stream);a.meas_sample(stream,v,m->time_tag,offset);
+                        const auto stream=a.name(label,v.data_type);observed_streams.insert(stream);
+                        if(out.timebase){const bool ok=a.sensor(stream,v,m->time_tag,offset,10000);accepted=accepted&&ok;}
+                        else a.meas_sample(stream,v,m->time_tag,offset);
                     }
                     if(out.timebase){
                         std::string segments;
@@ -843,7 +859,12 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                             const auto it=a.domains.find(a.name(label,v.data_type));
                             if(it!=a.domains.end())segments+=std::to_string(v.data_type)+":"+std::to_string(it->second.segment)+";";
                         }
-                        time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""},{"0",temperature?std::to_string(*temperature):"",celsius?std::to_string(*celsius):"","","","",segments});
+                        const auto group=label+":"+std::to_string(mask)+(speed?":speed":":meas");
+                        const auto [ns,na,nu]=track(group+":native",m->time_tag);
+                        std::string cs,ca,cu;
+                        if(m->calibrated_time_tag_ms)std::tie(cs,ca,cu)=track(group+":calib",*m->calibrated_time_tag_ms);
+                        segments+=ns;
+                        time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""},{"0",temperature?std::to_string(*temperature):"",celsius?std::to_string(*celsius):"","","","",segments,accepted?na:"Rejected",nu,cs,ca,cu});
                     }
                 }
             }
@@ -857,6 +878,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                 a.cut(offset,"decode_failure");startup.reset();
             }
             else if(is_rawx(f)||is_nav_status(f))a.cut_evidence(offset,"decode_failure",true);
+            else if(is_nav_clock(f))time_row(offset,"CLOCK_BOUNDARY",{});
         }
     }
     a.result.reader=reader.stats();

@@ -93,36 +93,67 @@ def nearest_unique_rawx(raw, statuses, tolerance_ms):
     return match
 
 
+def grid_indices(values, period, tolerance):
+    """Cumulative integer slots from adjacent increments, never array positions."""
+    if not values:
+        return []
+    slots=[0]
+    for a,b in zip(values,values[1:]):
+        d=b-a
+        n=round(d/period)
+        if n<1 or abs(d-n*period)>tolerance:
+            return None
+        slots.append(slots[-1]+n)
+    return slots
+
+
 def speed_candidates(speed, raw, match, shift, increment_tol):
-    """Wire-neighbor hypotheses, with one-to-one monotonic pairing and increment check."""
-    offsets = [int(r["byte_offset"]) for r in raw]
-    # A missing record must not silently shift subsequent epochs.
-    proposed = []
-    for r in speed:
-        idx = bisect_right(offsets, int(r["byte_offset"]))-1+shift
-        if idx in match:
-            proposed.append((idx, r, match[idx]))
-    counts = Counter(i for i, _, _ in proposed)
-    pairs, previous, rejected = [], None, 0
-    for i, s, u in proposed:
-        if counts[i] != 1:
-            rejected += 1
-            previous = None
+    """Candidate common grid, with gaps retained and no restart after an alias slip."""
+    if len(raw)<3 or len(speed)<3:
+        return [],0,"InsufficientGrid",None
+    offsets=[int(r["byte_offset"]) for r in raw]
+    rt=[(int(r["gpst_ns"])-int(raw[0]["gpst_ns"]))/1e6 for r in raw]
+    period=median(b-a for a,b in zip(rt,rt[1:]))
+    if period<=0 or increment_tol>=period/2:
+        return [],0,"UnresolvedGrid",None
+    st=[0]
+    for a,b in zip(speed,speed[1:]):
+        st.append(st[-1]+signed_delta(int(b["calib_ms"]),int(a["calib_ms"])))
+    rg=grid_indices(rt,period,increment_tol)
+    sg=grid_indices(st,period,increment_tol)
+    if rg is None or sg is None:
+        return [],0,"UnresolvedGrid",period
+    # Seed the integer alias once at first overlapping wire neighbor.
+    seed=next(((k,bisect_right(offsets,int(s["byte_offset"]))-1)
+               for k,s in enumerate(speed)
+               if 0<=bisect_right(offsets,int(s["byte_offset"]))-1<len(raw)),None)
+    if seed is None:
+        return [],0,"NoWireSeed",period
+    k,i=seed
+    base=rg[i]-sg[k]+shift
+    index={slot:i for i,slot in enumerate(rg)}
+    pairs=[]
+    previous=None
+    rejected=0
+    for k,s in enumerate(speed):
+        i=index.get(sg[k]+base)
+        if i is None or i not in match:
+            rejected+=1
             continue
-        tag, startup = int(s["calib_ms"]), int(u["startup_ms"])
-        itow = int(u["itow_ms"])
-        current = (i, tag, startup, itow)
+        u=match[i]
+        tag,startup=int(s["calib_ms"]),int(u["startup_ms"])
+        itow=int(u["itow_ms"])
+        current=(i,tag,startup,itow)
         if previous is not None:
-            p, a, b, g = previous
-            ds, du, dg = signed_delta(tag, a), signed_delta(startup, b), itow-g
-            if i <= p or min(ds, du, dg) <= 0 or abs(ds-du)>increment_tol or abs(du-dg)>increment_tol:
-                rejected += 1
-                previous = current
-                continue
-        previous = current
-        pairs.append((signed_delta(tag, startup), signed_delta(itow, tag),
-                      (int(raw[i]["gpst_ns"]) % WEEK_NS-itow*1000000)/1e6, startup, tag, int(s["native_tag"])))
-    return pairs, rejected
+            p,a,b,g=previous
+            ds,du,dg=signed_delta(tag,a),signed_delta(startup,b),itow-g
+            if i<=p or min(ds,du,dg)<=0 or abs(ds-du)>increment_tol or abs(du-dg)>increment_tol:
+                # Do not concatenate two offset regimes. Entire block ineligible.
+                return pairs,rejected+1,"AssociationDiscontinuity",period
+        previous=current
+        pairs.append((signed_delta(tag,startup),signed_delta(itow,tag),
+                      (int(raw[i]["gpst_ns"])%WEEK_NS-itow*1000000)/1e6,startup,tag,int(s["native_tag"])))
+    return pairs,rejected,"CandidateGrid",period
 
 
 def closure(rows, statuses, gap_s, increment_tol):
@@ -131,7 +162,29 @@ def closure(rows, statuses, gap_s, increment_tol):
     prev = None
     count = steps = breaks = 0
     span = bias_total = drift_total = offset_total = 0
-    residuals = {k: [] for k in ("no_step", "minus_step", "plus_step")}
+    hypotheses={(d,b):f"D{d:+d}_B{b:+d}" for d in (-1,1) for b in (-1,0,1)}
+    residuals = {k: [] for k in hypotheses.values()}
+    startup_residuals = {k: [] for k in residuals}
+    nonstep_residuals = {k: [] for k in residuals}
+    quality = defaultdict(list)
+    # STATUS boundaries are indexed by wire location, including unmatched invalid rows.
+    bad_offsets=[]
+    prev_status=None
+    for r in rows:
+        if r["kind"]=="CLOCK_BOUNDARY":
+            bad_offsets.append(int(r["byte_offset"]))
+        if r["kind"]!="STATUS":
+            continue
+        valid=r["time_valid"]=="1" and int(r["itow_ms"]) in statuses
+        if not valid:
+            bad_offsets.append(int(r["byte_offset"]));prev_status=None;continue
+        if prev_status is not None:
+            dg=int(r["itow_ms"])-int(prev_status["itow_ms"])
+            du=signed_delta(int(r["startup_ms"]),int(prev_status["startup_ms"]))
+            if dg<=0 or du<=0 or abs(dg-du)>increment_tol:
+                bad_offsets.append(int(r["byte_offset"]))
+        prev_status=r
+    bad_offsets.sort()
     step_residuals = {k: [] for k in residuals}
     # Traverse all clock messages in wire order, not a sorted subset that bridges invalid rows.
     for r in rows:
@@ -143,17 +196,26 @@ def closure(rows, statuses, gap_s, increment_tol):
             prev = None
             breaks += 1
             continue
-        cur = (t, int(u["startup_ms"]), int(r["clock_bias_ns"]), int(r["clock_drift_nsps"]))
+        cur = (t, int(u["startup_ms"]), int(r["clock_bias_ns"]), int(r["clock_drift_nsps"]),int(r["byte_offset"]),int(u["byte_offset"]),r.get("tacc_ns"),r.get("facc_psps"))
         if prev is not None:
             dt, du = cur[0]-prev[0], signed_delta(cur[1],prev[1])
-            if 0 < dt <= gap_s*1000 and du > 0 and abs(dt-du)<=increment_tol:
+            lo=min(prev[4],prev[5]);hi=max(cur[4],cur[5])
+            boundary_between=bisect_right(bad_offsets,hi)>bisect_left(bad_offsets,lo)
+            if not boundary_between and 0 < dt <= gap_s*1000 and du > 0 and abs(dt-du)<=increment_tol:
                 db = cur[2]-prev[2]
                 integ = (cur[3]+prev[3])*0.5*dt/1000
                 db0 = (dt-du)*1000000
-                for k,v in (("no_step",db-integ),("minus_step",db-integ-db0),("plus_step",db-integ+db0)):
+                iu=(cur[3]+prev[3])*0.5*du/1000
+                for (d,b),k in hypotheses.items():
+                    v=db-d*integ-b*db0
                     residuals[k].append(v)
-                    if db0:
-                        step_residuals[k].append(v)
+                    startup_residuals[k].append(db-d*iu-b*db0)
+                    (step_residuals if db0 else nonstep_residuals)[k].append(v)
+                # Descriptive precision strata only; no assumed inverse-variance weights.
+                q="unknown"
+                if all(v not in (None,"") for v in (cur[6],cur[7],prev[6],prev[7])):
+                    q="tAcc<=100ns_fAcc<=1000psps" if max(int(cur[6]),int(prev[6]))<=100 and max(int(cur[7]),int(prev[7]))<=1000 else "other_reported_accuracy"
+                quality[q].append(db-integ-db0)
                 count += 1
                 steps += int(db0 != 0)
                 span += dt/1000
@@ -167,10 +229,13 @@ def closure(rows, statuses, gap_s, increment_tol):
             "integer_offset_steps": steps, "bias_change_sum_ns": bias_total,
             "integrated_drift_sum_ns": drift_total, "offset_change_sum_ns": offset_total,
             "closure_sum_ns": bias_total-drift_total-offset_total,
-            "closure_residual_ns": stats(residuals["minus_step"]),
+            "closure_residual_ns": stats(residuals["D+1_B+1"]),
             "candidate_residual_ns": {k:stats(v) for k,v in residuals.items()},
+            "candidate_startup_integral_residual_ns": {k:stats(v) for k,v in startup_residuals.items()},
             "candidate_step_only_residual_ns": {k:stats(v) for k,v in step_residuals.items()},
-            "candidate_sum_ns": {"no_step":bias_total-drift_total,"minus_step":bias_total-drift_total-offset_total,"plus_step":bias_total-drift_total+offset_total},
+            "candidate_nonstep_residual_ns": {k:stats(v) for k,v in nonstep_residuals.items()},
+            "candidate_sum_ns": {k:sum(v) for k,v in residuals.items()},
+            "precision_strata_D+1_B+1":{k:stats(v) for k,v in quality.items()},
             "selection":"UnresolvedReportedClockConvention"}
 
 
@@ -191,7 +256,7 @@ def offset_affine(pairs):
     intercept=my-slope*mx
     residual=[b-intercept-slope*a for a,b in zip(x,y)]
     return {"origin_startup_ms":origin_u,"origin_C_ms":origin_c,
-            "intercept_relative_ms":intercept,"relative_drift_ppm":slope*1000,
+            "intercept_relative_ms":intercept,"calibrated_tag_relative_rate_ppm":slope*1000,
             "training_residual_ms":stats(residual)}
 
 
@@ -202,7 +267,7 @@ def affine_residual(pairs, model):
     if any(signed_delta(v[3],model["origin_startup_ms"])<0 for v in pairs):
         return {"n":0,"status":"CounterCycleUnresolved"}
     return stats([signed_delta(v[0],model["origin_C_ms"])-model["intercept_relative_ms"]-
-                  model["relative_drift_ppm"]*signed_delta(v[3],model["origin_startup_ms"])/1e6 for v in pairs])
+                  model["calibrated_tag_relative_rate_ppm"]*signed_delta(v[3],model["origin_startup_ms"])/1e6 for v in pairs])
 
 
 def group_relations(rows, speed):
@@ -223,7 +288,8 @@ def group_relations(rows, speed):
 
 
 def assess_block(rows, week, key, models, args):
-    raw = [r for r in rows if r["kind"]=="RAWX" and r["time_valid"]=="1"]
+    raw_all=[r for r in rows if r["kind"]=="RAWX"]
+    raw = [r for r in raw_all if r["time_valid"]=="1"]
     status_all = [r for r in rows if r["kind"]=="STATUS"]
     status_unique = unique_by(status_all, lambda r: int(r["itow_ms"]))
     statuses = {t:r for t,r in status_unique.items() if r["time_valid"]=="1"}
@@ -236,7 +302,7 @@ def assess_block(rows, week, key, models, args):
     providers = sorted({r["provider"] for r in rows if r["kind"]=="SPEED"})
     result = {"generation": key[0], "evidence_generation": key[1], "gps_week_candidate": week,
               "first_offset": int(rows[0]["byte_offset"]), "last_offset": int(rows[-1]["byte_offset"]),
-              "rawx_span_s": span,"rawx_reference":"ReceiverLocalApproximateGPST", "rawx_valid":len(raw),"status_valid_unique":len(statuses),
+              "rawx_span_s": span,"rawx_reference":"ReceiverLocalApproximateGPST", "rawx_valid":len(raw),"rawx_original":len(raw_all),"status_original":len(status_all),"status_valid_unique":len(statuses),
               "status_duplicate_rows":len(status_all)-len(status_unique),
               "status_sequence_consistent":valid_status_sequence,
               "rawx_status_candidate_pairs":len(match),
@@ -251,7 +317,7 @@ def assess_block(rows, week, key, models, args):
         models["scope"] = scope
     for p in providers:
         selected = [r for r in rows if r["provider"]==p and r["kind"]=="SPEED"]
-        speed = [r for r in selected if r["time_valid"]=="1"]
+        speed = [r for r in selected if r["time_valid"]=="1" and r.get("calibrated_acceptance","Accepted")=="Accepted"]
         # Native equal tags can belong to distinct messages; exclude ambiguous duplicate SPEED tags.
         uniq = unique_by(speed,lambda r:int(r["calib_ms"]))
         speed = [r for r in speed if int(r["calib_ms"]) in uniq]
@@ -260,13 +326,30 @@ def assess_block(rows, week, key, models, args):
                 "speed_step_ticks":stats([signed_delta(int(b["native_tag"]),int(a["native_tag"])) for a,b in zip(speed,speed[1:])]),
                 "groups_relative_to_speed":group_relations([r for r in rows if r["provider"]==p],speed),
                 "hypotheses":[]}
+        segments={r.get("calibrated_segment","") for r in speed}
+        segment=next(iter(segments)) if len(segments)==1 else None
         for shift in range(-args.epoch_search,args.epoch_search+1):
-            pairs,rejected = speed_candidates(speed,raw,match,shift,args.increment_tolerance_ms)
+            pairs,rejected,association,period = speed_candidates(speed,raw,match,shift,args.increment_tolerance_ms)
             c = [v[0] for v in pairs]
             b = [v[1] for v in pairs]
             d = [v[2] for v in pairs]
             k = (p,shift)
-            eligible = valid_status_sequence and len(c)>=args.min_pairs and span>=args.block_seconds*.9 and len(c)>=.9*len(speed) and len(c)>=.9*len(raw)
+            if models.get((p,"segment"))!=segment or segment is None:
+                for key0 in list(models):
+                    if isinstance(key0,tuple) and key0[0]==p: del models[key0]
+                models[(p,"segment")]=segment
+            eligible = segment is not None and association=="CandidateGrid" and valid_status_sequence and len(c)>=args.min_pairs and span>=args.block_seconds*.9 and len(c)>=.9*len(selected) and len(c)>=.9*len(raw_all) and len(statuses)>=.9*len(status_all)
+            # Adjacent-block alias changes are not drift. Retain an unresolved state
+            # rather than silently retraining the same hypothesis after a slip.
+            prior=models.get((p,shift,"last"))
+            if eligible and prior is not None:
+                elapsed=signed_delta(pairs[0][3],prior[0])/1000
+                jump=abs(signed_delta(pairs[0][0],prior[1]))
+                if elapsed<=0 or jump>min(period/4,args.increment_tolerance_ms+0.2*elapsed):
+                    association="CrossBlockAliasOrDriftUnresolved";eligible=False
+                    models[(p,shift,"invalid")]=True
+            if models.get((p,shift,"invalid")): eligible=False
+            if eligible: models[(p,shift,"last")]=(pairs[-1][3],pairs[-1][0])
             # Fixed offsets from first eligible block; do not use the same block for validation.
             mode = "InsufficientCoverage"
             holdout = {"n":0}
@@ -281,7 +364,8 @@ def assess_block(rows, week, key, models, args):
                 models[(p,shift,"affine")] = affine
                 mode = "TrainingCandidate"
             info["hypotheses"].append({"rawx_wire_index_shift":shift,"pairs":len(c),
-                "increment_or_duplicate_rejections":rejected,"coverage_fraction":len(c)/max(1,len(speed)),
+                "increment_or_duplicate_rejections":rejected,"coverage_fraction":len(c)/max(1,len(selected)),
+                "rawx_coverage_fraction":len(c)/max(1,len(raw_all)),"association_status":association,"candidate_period_ms":period,"calibrated_segment":segment,
                 "mode":mode,"C_calib_minus_startup_ms":stats(c),"itow_minus_calib_mod32_ms":stats(b),
                 "rawx_minus_status_ms":stats(d),"frozen_C_ms":models.get(k),
                 "holdout_C_residual_ms":holdout,"block_affine":affine,
