@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"tools"))
-from analyze_receiver_timebase import assess_block, blocks, closure, signed_delta, unique_by
+from analyze_receiver_timebase import assess_block, blocks, closure, signed_delta, unique_by, speed_candidates, nearest_unique_rawx
 
 
 def row(offset,kind,**kw):
@@ -57,6 +57,38 @@ class ReceiverTimebaseTest(unittest.TestCase):
         out=list(blocks(rs,600,1000))
         self.assertEqual(len(out),2)
         self.assertEqual(out[1][0],(0,1))
+
+    def test_missing_rawx_keeps_native_slot(self):
+        rows=fixture()
+        raw=[r for r in rows if r["kind"]=="RAWX"]
+        raw.pop(50)
+        statuses={int(r["itow_ms"]):r for r in rows if r["kind"]=="STATUS"}
+        speed=[r for r in rows if r["kind"]=="SPEED"]
+        match=nearest_unique_rawx(raw,statuses,20)
+        pairs,_,status,_=speed_candidates(speed,raw,match,0,10)
+        self.assertEqual(status,"CandidateGrid")
+        self.assertEqual(set(v[0] for v in pairs),{50})
+
+    def test_integer_slip_rejected(self):
+        rows=fixture()
+        # A persistent 100 ms jump appears in startup and iTOW associations;
+        # the grid cannot silently concatenate it.
+        raw=[r for r in rows if r["kind"]=="RAWX"]
+        statuses={int(r["itow_ms"]):r for r in rows if r["kind"]=="STATUS"}
+        for r in list(statuses.values())[55:]:
+            r["startup_ms"]=str(int(r["startup_ms"])+100)
+        speed=[r for r in rows if r["kind"]=="SPEED"]
+        _,_,status,_=speed_candidates(speed,raw,nearest_unique_rawx(raw,statuses,20),0,10)
+        self.assertEqual(status,"AssociationDiscontinuity")
+
+    def test_invalid_status_between_clocks(self):
+        rs=[row(0,"STATUS",itow_ms=1000,startup_ms=100),
+            row(1,"CLOCK",itow_ms=1000,clock_bias_ns=0,clock_drift_nsps=-600),
+            row(2,"STATUS",itow_ms=1500,startup_ms=600,time_valid=0),
+            row(3,"STATUS",itow_ms=2000,startup_ms=1100),
+            row(4,"CLOCK",itow_ms=2000,clock_bias_ns=-600,clock_drift_nsps=-600)]
+        out=closure(rs,{1000:rs[0],2000:rs[3]},2,10)
+        self.assertEqual(out["intervals"],0)
 
 
 if __name__=="__main__":

@@ -305,6 +305,7 @@ def assess_block(rows, week, key, models, args):
               "rawx_span_s": span,"rawx_reference":"ReceiverLocalApproximateGPST", "rawx_valid":len(raw),"rawx_original":len(raw_all),"status_original":len(status_all),"status_valid_unique":len(statuses),
               "status_duplicate_rows":len(status_all)-len(status_unique),
               "status_sequence_consistent":valid_status_sequence,
+              "max_rawx_gap_s":max(((int(b["gpst_ns"])-int(a["gpst_ns"]))/1e9 for a,b in zip(raw,raw[1:])),default=None),
               "rawx_status_candidate_pairs":len(match),
               "rawx_status_difference_ms":stats([(int(raw[i]["gpst_ns"])%WEEK_NS-int(r["itow_ms"])*1000000)/1e6 for i,r in match.items()]),
               "closure":closure(rows,statuses,args.clock_gap_s,args.increment_tolerance_ms),

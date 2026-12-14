@@ -11,6 +11,7 @@ import csv
 import json
 import math
 from collections import defaultdict
+from bisect import bisect_left
 from pathlib import Path
 
 import numpy as np
@@ -18,14 +19,39 @@ import numpy as np
 from analyze_receiver_timebase import blocks, signed_delta, stats, unique_by
 
 
-def series(rows, proxy_provider, max_gap, receiver_proxy_provider=None):
-    """Build fresh wire-order anchors at valid STATUS rows within one block.
+def interpolate_temperature(observations, targets, rate, max_age):
+    """Candidate same-label-domain temperature interpolation, no crossing boundaries.
 
-    Keep independent RAW axes, MEAS native/calibrated tags by provider/mask,
-    SPEED native/calibrated tags, and same-message STATUS iTOW. No reuse of
-    samples, no pairing across invalid or inconsistent status sequences.
+    Tags are modular, relative to the first target, with a bounded age in seconds.
+    Never assume a proxy from a different time domain has the same native counter.
     """
+    if not observations or not targets or rate<=0:
+        return [None]*len(targets)
+    origin=targets[0]
+    ts=[signed_delta(tag,origin)/rate for tag,_ in observations]
+    if any(b<=a for a,b in zip(ts,ts[1:])):
+        return [None]*len(targets)
+    result=[]
+    for tag in targets:
+        x=signed_delta(tag,origin)/rate
+        k=bisect_left(ts,x)
+        if k<len(ts) and ts[k]==x:
+            result.append(observations[k][1])
+        elif 0<k<len(ts) and x-ts[k-1]<=max_age and ts[k]-x<=max_age:
+            a,b=observations[k-1][1],observations[k][1]
+            result.append(a+(b-a)*(x-ts[k-1])/(ts[k]-ts[k-1]))
+        elif k>0 and x-ts[k-1]<=max_age:
+            result.append(observations[k-1][1])
+        else:
+            result.append(None)
+    return result
+
+
+def series(rows, proxy_provider, max_gap, receiver_proxy_provider=None, temperature_age=2.0):
+    """Fresh anchors plus bounded native-tag interpolation; proxies on STATUS time only."""
     latest, temps, result = {}, {}, defaultdict(list)
+    native_temperatures=defaultdict(list)
+    proxy_temperatures=defaultdict(list)
     previous = None
     status_rows = [r for r in rows if r["kind"] == "STATUS"]
     status_unique = unique_by(status_rows, lambda r: int(r["itow_ms"]))
@@ -33,46 +59,79 @@ def series(rows, proxy_provider, max_gap, receiver_proxy_provider=None):
         return {}, "AmbiguousOrInvalidStatus"
     for r in rows:
         k = r["kind"]
+        if k=="CLOCK_BOUNDARY":
+            # Does not invalidate sensor rate data by itself.
+            continue
         if k in ("RAW", "MEAS", "SPEED"):
             provider = r["provider"]
             tag = int(r["native_tag"])
             mask = int(r["mask"])
-            tc = r.get("temperature_c")
-            if tc:
-                v = float(tc)
-                if math.isfinite(v):
-                    temps["RAW" if k=="RAW" else "MEAS:"+provider] = v
-            if k == "RAW":
-                for axis in range(6):
-                    if mask & (1 << axis):
-                        latest["RAW:"+str(axis)] = (tag, r.get("native_segment") or "0", "RAW")
+            accepted=r.get("native_acceptance","Accepted")=="Accepted"
+            ca=r.get("calibrated_acceptance","Accepted")=="Accepted"
+            ns=r.get("native_segment") or "0"
+            cs=r.get("calibrated_segment") or "0"
+            tc=r.get("temperature_c")
+            if tc and accepted and math.isfinite(float(tc)):
+                v=float(tc)
+                source="RAW" if k=="RAW" else "MEAS:"+provider
+                temps[source]=v
+                # RAW tags use the RAW native segment. For MEAS, temperature
+                # shares a candidate provider label domain, not proven hardware.
+                native_temperatures[(source+":native",ns if k=="RAW" else "provider")].append((tag,v,ns))
+                if k!="RAW" and ca and r["time_valid"]=="1" and r["calib_ms"]:
+                    native_temperatures[(source+":calib","provider")].append((int(r["calib_ms"]),v,cs))
+            if k=="RAW":
+                if accepted:
+                    for axis in range(6):
+                        if mask & (1<<axis):
+                            latest["RAW:"+str(axis)]=(tag,ns,"RAW")
             else:
-                group = k+":"+provider+":"+str(mask)
-                latest[group+":native"] = (tag, r.get("native_segment") or "", "MEAS:"+provider)
-                if r["time_valid"]=="1" and r["calib_ms"]:
-                    latest[group+":calib"] = (int(r["calib_ms"]), r.get("native_segment") or "", "MEAS:"+provider)
-        if k != "STATUS":
+                group=k+":"+provider+":"+str(mask)
+                if accepted:
+                    latest[group+":native"]=(tag,ns,"MEAS:"+provider)
+                if ca and accepted and r["time_valid"]=="1" and r["calib_ms"]:
+                    latest[group+":calib"]=(int(r["calib_ms"]),cs+"|"+ns,"MEAS:"+provider)
+        if k!="STATUS":
             continue
-        u, g = int(r["startup_ms"]), int(r["itow_ms"])
+        u,g=int(r["startup_ms"]),int(r["itow_ms"])
         if previous is not None:
-            du, dg = signed_delta(u, previous[0]), g-previous[1]
-            if not (0 < du <= max_gap*1000 and dg>0 and abs(du-dg)<=10):
+            du,dg=signed_delta(u,previous[0]),g-previous[1]
+            if not (0<du<=max_gap*1000 and dg>0 and abs(du-dg)<=10):
                 return {}, "StatusDiscontinuity"
-        previous = (u,g)
-        # Only temperature observed in this STATUS interval is used. Never carry
-        # a stale value across an arbitrarily long gap. A proxy must be opt-in.
+        previous=(u,g)
+        for source,value in temps.items():
+            proxy_temperatures[source].append((u,value))
         for name,(tag,segment,source) in latest.items():
-            temperature = temps.get(source)
-            provenance = source
-            if temperature is None and source=="RAW" and proxy_provider is not None:
-                provenance = "MEAS:"+str(proxy_provider)
-                temperature = temps.get(provenance)
-            result[name].append((u,tag,temperature,segment,provenance))
-        proxy_source="MEAS:"+str(receiver_proxy_provider) if receiver_proxy_provider is not None else ""
-        result["STATUS:itow"].append((u,g,temps.get(proxy_source),"",proxy_source))
+            result[name].append((u,tag,None,segment,source))
+        result["STATUS:itow"].append((u,g,None,"",""))
         latest.clear()
         temps.clear()
-    return result, "Candidate"
+    for name,points in result.items():
+        source=points[0][4]
+        segments={p[3] for p in points}
+        values=[None]*len(points)
+        provenance=source
+        if name=="STATUS:itow":
+            if receiver_proxy_provider is not None:
+                provenance="MEAS:"+str(receiver_proxy_provider)+":STATUS_proxy"
+                values=interpolate_temperature(proxy_temperatures["MEAS:"+str(receiver_proxy_provider)],
+                    [p[0] for p in points],1000.,temperature_age)
+        elif len(segments)==1:
+            domain="calib" if name.endswith(":calib") else "native"
+            obs=native_temperatures.get((source+":"+domain,points[0][3] if source=="RAW" else "provider"),[])
+            # Refuse a temperature stream with multiple candidate segments.
+            if len({v[2] for v in obs})==1 and len(points)>1:
+                dt=signed_delta(points[-1][0],points[0][0])/1000
+                ds=signed_delta(points[-1][1],points[0][1])
+                if dt>0 and ds>0:
+                    provenance=source+":"+domain+":candidate_tag"
+                    values=interpolate_temperature([(a,b) for a,b,_ in obs],[p[1] for p in points],ds/dt,temperature_age)
+            if source=="RAW" and not any(v is not None for v in values) and proxy_provider is not None:
+                provenance="MEAS:"+str(proxy_provider)+":STATUS_proxy"
+                values=interpolate_temperature(proxy_temperatures["MEAS:"+str(proxy_provider)],
+                    [p[0] for p in points],1000.,temperature_age)
+        result[name]=[(a,b,v,d,provenance) for (a,b,_,d,_),v in zip(points,values)]
+    return result,"Candidate"
 
 
 def prepare(points, min_pairs, min_span, max_gap):
@@ -93,9 +152,11 @@ def prepare(points, min_pairs, min_span, max_gap):
     return x,y
 
 
-def temperature_design(points, x, tref, degree):
+def temperature_design(points, x, tref, degree, trend=False, elapsed=0.):
     """Integrated temperature features, trapezoidal over receiver-clock seconds."""
     columns=[x]
+    if trend:
+        columns.append(elapsed*x+0.5*x*x)
     if degree:
         if any(p[2] is None or p[4]!=points[0][4] for p in points):
             return None
@@ -106,7 +167,7 @@ def temperature_design(points, x, tref, degree):
     return np.column_stack(columns)
 
 
-def fit_blocks(block_data, degree, tref, max_condition):
+def fit_blocks(block_data, degree, tref, max_condition, trend=False, jackknife=True):
     """Independent nuisance intercept per training block; solve with scaled SVD.
 
     Centering each block removes its arbitrary phase origin. This identifies
@@ -114,8 +175,10 @@ def fit_blocks(block_data, degree, tref, max_condition):
     to the column-normalized, block-centered design; also export feature norms.
     """
     matrices, values = [], []
-    for points,x,y in block_data:
-        a=temperature_design(points,x,tref,degree)
+    for block in block_data:
+        points,x,y=block[:3]
+        elapsed=block[3] if len(block)>3 else 0.
+        a=temperature_design(points,x,tref,degree,trend,elapsed)
         if a is None:
             return {"status":"MissingTemperature"}
         matrices.append(a-a.mean(axis=0))
@@ -127,18 +190,43 @@ def fit_blocks(block_data, degree, tref, max_condition):
     z=a/norms
     coef,_,rank,singular=np.linalg.lstsq(z,b,rcond=1e-10)
     cond=float(singular[0]/singular[-1]) if singular[-1]>0 else None
-    if rank!=degree+1 or cond is None or cond>max_condition:
+    k=degree+1+int(trend)
+    if rank!=k or cond is None or cond>max_condition:
         return {"status":"RankDeficientOrIllConditioned","rank":int(rank),"condition":cond}
     coef=coef/norms
     if coef[0]<=0:
         return {"status":"NonpositiveReferenceRate"}
-    return {"status":"Fitted","reference_temperature_c":tref,"degree":degree,
+    err=a@coef-b
+    dof=len(b)-len(block_data)-k
+    result={"status":"Fitted","reference_temperature_c":tref,"degree":degree,"time_trend":trend,
             "coefficients_ticks_per_s":coef.tolist(),"rank":int(rank),"condition":cond,
-            "feature_norms":norms.tolist(),"training_points":len(b),
-            "training_centered_rms_ticks":float(np.sqrt(np.mean((a@coef-b)**2)))}
+            "feature_norms":norms.tolist(),"normalized_singular_values":singular.tolist(),"training_points":len(b),
+            "training_centered_rms_ticks":float(np.sqrt(np.mean(err**2)))}
+    if dof>0:
+        _,sv,vh=np.linalg.svd(z,full_matrices=False)
+        q=(vh.T/sv)/norms[:,None]
+        cov=(float(err@err)/dof)*(q@q.T)
+        se=np.sqrt(np.maximum(np.diag(cov),0))
+        denom=np.outer(se,se)
+        corr=np.divide(cov,denom,out=np.zeros_like(cov),where=denom>0)
+        result.update(iid_standard_error=se.tolist(),iid_parameter_correlation=corr.tolist(),
+                      uncertainty_assumption="IID_only_not_correlated_wire_phase")
+    if degree:
+        start=1+int(trend)
+        result["temperature_sensitivity_at_reference_ppm_per_c"]=float(coef[start]/coef[0]*1e6)
+    if jackknife and len(block_data)>=3:
+        fits=[fit_blocks(block_data[:i]+block_data[i+1:],degree,tref,max_condition,trend,False)
+              for i in range(len(block_data))]
+        valid=[f["coefficients_ticks_per_s"] for f in fits if f["status"]=="Fitted"]
+        result["leave_one_block_out_valid"]=len(valid)
+        if len(valid)==len(fits):
+            v=np.asarray(valid)
+            result["leave_one_block_out_min"]=v.min(axis=0).tolist()
+            result["leave_one_block_out_max"]=v.max(axis=0).tolist()
+    return result
 
 
-def validate_block(model, points, x, y):
+def validate_block(model, points, x, y, elapsed=0.):
     """Frozen rate coefficients; anchor only to first held-out native tag.
 
     This validates conditional phase *changes* inside a held-out block, not
@@ -146,7 +234,7 @@ def validate_block(model, points, x, y):
     """
     if model["status"]!="Fitted":
         return {"status":model["status"]}
-    a=temperature_design(points,x,model["reference_temperature_c"],model["degree"])
+    a=temperature_design(points,x,model["reference_temperature_c"],model["degree"],model.get("time_trend",False),elapsed)
     if a is None:
         return {"status":"MissingTemperature"}
     coef=np.asarray(model["coefficients_ticks_per_s"])
@@ -155,7 +243,10 @@ def validate_block(model, points, x, y):
         return {"status":"NonpositivePredictedIncrement"}
     residual=y-prediction
     return {"status":"HeldOutCandidate","phase_change_ticks":stats(residual.tolist()),
-            "phase_change_equivalent_ms":stats((1000*residual/coef[0]).tolist())}
+            "centered_residual_ticks":stats((residual-residual.mean()).tolist()),
+            "end_of_block_error_ticks":float(residual[-1]),
+            "phase_change_equivalent_ms":stats((1000*residual/coef[0]).tolist()),
+            "end_of_block_error_ms":float(1000*residual[-1]/coef[0])}
 
 
 def block_rate(x,y):
@@ -237,7 +328,7 @@ def analyze(rows, args, state, scope):
     if state.get("scope")!=scope:
         state.clear()
         state["scope"]=scope
-    streams, status=series(rows,args.raw_temperature_provider,args.max_anchor_gap_s,args.receiver_temperature_provider)
+    streams, status=series(rows,args.raw_temperature_provider,args.max_anchor_gap_s,args.receiver_temperature_provider,args.temperature_max_age_s)
     reported=[int(r["clock_drift_nsps"])/1000 for r in rows
               if r["kind"]=="CLOCK" and r["time_valid"]=="1"]
     out={"status":status,"reported_clkD_ppm":stats(reported),
@@ -245,27 +336,40 @@ def analyze(rows, args, state, scope):
          "streams":{}}
     if args.receiver_temperature_provider is not None and status=="Candidate":
         out["reported_clkD_proxy_model"]=reported_drift_proxy(rows,streams.get("STATUS:itow",[]),state,args)
+    for old in list(state):
+        if old not in ("scope","reported_clkD_proxy") and old not in streams: state.pop(old)
+    if status!="Candidate": state.pop("reported_clkD_proxy",None)
     for name,points in streams.items():
         data=prepare(points,args.min_pairs,args.block_seconds*.9,args.max_anchor_gap_s)
-        info={"pairs":len(points),"status":"InsufficientCoverage"}
+        original_status=sum(r["kind"]=="STATUS" for r in rows)
+        info={"pairs":len(points),"original_status_rows":original_status,"pair_coverage":len(points)/max(1,original_status),"status":"InsufficientCoverage"}
         out["streams"][name]=info
-        if data is None:
+        if data is None or info["pair_coverage"]<args.min_coverage:
+            # Do not silently preserve state across an unresolved native segment.
+            state.pop(name,None)
             continue
         x,y=data
         local=block_rate(x,y)
         nominal=nominal_for(name,args)
         if nominal is not None:
             local["relative_rate_ppm"]=(local["ticks_per_startup_s"]/nominal-1)*1e6
-        info.update(status="CandidateRate",span_s=float(x[-1]),local_rate=local)
+        info.update(status="CandidateRate",span_s=float(x[-1]),local_rate=local,
+                    max_anchor_gap_s=float(np.max(np.diff(x))),native_segment=points[0][3])
         thermal=[p[2] for p in points if p[2] is not None]
         info["temperature_coverage"]=len(thermal)/len(points)
         info["temperature_c"]=stats(thermal)
         info["temperature_source"]=points[0][4]
         # Separate all-available constant-rate baseline from thermal comparison.
         # Thermal M0/M1/M2 are trained on exactly the same complete blocks.
-        s=state.setdefault(name,{"baseline_train":[],"baseline":None,"train":[],"models":None,"provenance":None})
+        identity=(points[0][3],)
+        if name in state and state[name]["identity"]!=identity:
+            state.pop(name)
+        s=state.setdefault(name,{"identity":identity,"origin":points[0][0],"baseline_train":[],"baseline":None,"train":[],"models":None,"provenance":None})
+        elapsed=signed_delta(points[0][0],s["origin"])/1000
+        if elapsed<0:
+            state.pop(name);info["status"]="CounterCycleUnresolved";continue
         if s["baseline"] is None:
-            s["baseline_train"].append((points,x,y))
+            s["baseline_train"].append((points,x,y,elapsed))
             if len(s["baseline_train"])>=args.train_blocks:
                 s["baseline"]=fit_blocks(s["baseline_train"],0,0.,args.max_condition)
                 s["baseline_train"].clear()
@@ -281,28 +385,28 @@ def analyze(rows, args, state, scope):
             info["thermal_status"]="TemperatureSourceChanged"
             continue
         if s["models"] is None:
-            s["train"].append((points,x,y))
+            s["train"].append((points,x,y,elapsed))
             info["thermal_status"]="TrainingCandidate"
             if len(s["train"])>=args.train_blocks:
-                all_t=[p[2] for ps,_,_ in s["train"] for p in ps]
+                all_t=[p[2] for ps,_,_,_ in s["train"] for p in ps]
                 tref=float(np.median(all_t))
                 spread=max(all_t)-min(all_t)
                 s["models"]={}
-                for degree in range(3):
+                for label,degree,trend in (("0",0,False),("1",1,False),("2",2,False),("time",0,True),("joint",1,True)):
                     if degree and spread<args.min_temperature_span_c:
                         model={"status":"InsufficientTemperatureExcitation"}
                     else:
-                        model=fit_blocks(s["train"],degree,tref,args.max_condition)
+                        model=fit_blocks(s["train"],degree,tref,args.max_condition,trend)
                     model["training_temperature_span_c"]=spread
                     model["training_temperature_range_c"]=[min(all_t),max(all_t)]
-                    s["models"][str(degree)]=model
+                    s["models"][label]=model
                 s["train"].clear()
                 info["frozen_models"]=s["models"]
         else:
             info["thermal_status"]="HeldOutCandidate"
             info["models"]={}
             for degree,model in s["models"].items():
-                v=validate_block(model,points,x,y)
+                v=validate_block(model,points,x,y,elapsed)
                 ran=model.get("training_temperature_range_c")
                 v["temperature_outside_training_range"]=bool(ran and
                     (min(thermal)<ran[0] or max(thermal)>ran[1]))
@@ -321,6 +425,8 @@ def main():
     p.add_argument("--max-anchor-gap-s",type=float,default=2)
     p.add_argument("--min-temperature-span-c",type=float,default=1)
     p.add_argument("--max-condition",type=float,default=1e6)
+    p.add_argument("--temperature-max-age-s",type=float,default=2.)
+    p.add_argument("--min-coverage",type=float,default=.9)
     p.add_argument("--raw-nominal-hz",type=float)
     p.add_argument("--meas-nominal-hz",type=float)
     p.add_argument("--raw-temperature-provider",type=int)
@@ -329,7 +435,7 @@ def main():
     if not (10<=args.block_seconds<=3600 and 100<=args.max_rows<=1000000 and
             1<=args.train_blocks<=5 and args.min_pairs>=3 and
             0<args.max_anchor_gap_s<=10 and 0<args.min_temperature_span_c<100 and
-            1<args.max_condition<=1e10):
+            1<args.max_condition<=1e10 and 0<args.temperature_max_age_s<=60 and 0<args.min_coverage<=1):
         p.error("invalid thermal analysis policy")
     for v in (args.raw_nominal_hz,args.meas_nominal_hz):
         if v is not None and (not math.isfinite(v) or v<=0):
@@ -342,8 +448,8 @@ def main():
     count=0
     with args.input.open(newline="",encoding="utf-8") as src, (args.output/"thermal_blocks.jsonl").open("w") as dst:
         reader=csv.DictReader(src)
-        if not {"temperature_c","record_index","native_segment","rawx_clock_reset","tacc_ns","facc_psps"}<=set(reader.fieldnames or []):
-            raise ValueError("requires timebase schema 2 (clock-assess schema 5)")
+        if not {"temperature_c","record_index","native_segment","rawx_clock_reset","tacc_ns","facc_psps","native_acceptance","calibrated_acceptance","calibrated_segment"}<=set(reader.fieldnames or []):
+            raise ValueError("requires timebase schema 3 (clock-assess schema 5)")
         for key,week,rows in blocks(reader,args.block_seconds,args.max_rows):
             record=analyze(rows,args,state,(key,week))
             record.update(generation=key[0],evidence_generation=key[1],gps_week_candidate=week,

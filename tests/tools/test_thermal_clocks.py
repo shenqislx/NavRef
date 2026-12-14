@@ -40,7 +40,7 @@ class ThermalClockTest(unittest.TestCase):
         # same conditional observations. The fit cannot distinguish them.
         pairs=[(int(round(50+0.02*k)),0,0,k*1000,0,0) for k in range(1000)]
         model=offset_affine(pairs)
-        self.assertAlmostEqual(model["relative_drift_ppm"],20,delta=.2)
+        self.assertAlmostEqual(model["calibrated_tag_relative_rate_ppm"],20,delta=.2)
         self.assertLess(affine_residual(pairs,model)["rms"],.4)
 
     def test_wrap_and_segment_boundary(self):
@@ -57,7 +57,7 @@ class ThermalClockTest(unittest.TestCase):
             row(2,"RAW",mask=1,native_tag=2000,native_segment=0),
             row(3,"STATUS",itow_ms=1100,startup_ms=200),
             row(4,"STATUS",itow_ms=1200,startup_ms=300)]
-        streams,status=series(rs,None,2)
+        streams,status=series(rs,None,2,temperature_age=.01)
         self.assertEqual(status,"Candidate")
         self.assertEqual(len(streams["RAW:0"]),2)
         self.assertEqual(streams["RAW:0"][0][2],25)
@@ -70,9 +70,9 @@ class ThermalClockTest(unittest.TestCase):
             row(3,"CLOCK",itow_ms=2001,clock_bias_ns=999399,clock_drift_nsps=-600)]
         out=closure(rs,unique_by([rs[0],rs[2]],lambda r:int(r["itow_ms"])),2,10)
         v=out["candidate_step_only_residual_ns"]
-        self.assertLess(v["minus_step"]["rms"],1)
-        self.assertGreater(v["no_step"]["rms"],999999)
-        self.assertGreater(v["plus_step"]["rms"],1999999)
+        self.assertLess(v["D+1_B+1"]["rms"],1)
+        self.assertGreater(v["D+1_B+0"]["rms"],999999)
+        self.assertGreater(v["D+1_B-1"]["rms"],1999999)
 
     def test_reported_drift_proxy_not_physical_receiver_temperature(self):
         a=SimpleNamespace(min_pairs=3,train_blocks=1,min_temperature_span_c=1,max_condition=1e6,receiver_temperature_provider=0)
