@@ -17,11 +17,14 @@ struct ClockAssessmentResult {
     std::uint64_t raw_cadence_segments{0},meas_cadence_segments{0},raw_rate_models{0},meas_rate_models{0};
     std::uint64_t raw_validated_models{0},meas_validated_models{0};
     std::uint64_t meas_late_dropped{0},meas_buffer_overflows{0},suppressed_short_segments{0},suppressed_short_models{0},suppressed_short_windows{0},suppressed_events{0};
+    std::uint64_t empty_esf_meas{0},raw_epoch_gaps{0},raw_missing_epochs_candidate{0},meas_axis_gaps{0},meas_missing_samples_candidate{0},speed_tick_messages{0};
+    bool timebase_exported{false};
     std::uint32_t meas_reorder_ticks{0};
     bool basic_coverage{false}; // At least one independent diagnostic capability; never sync readiness.
 };
 struct ClockAssessmentOutputs {
     std::ostream &segments,&windows,&uptime,&events,&models,&validation,&calibrated,&sequence,&event_summary;
+    std::ostream* timebase{nullptr}; // Optional raw diagnostic anchors, never calibrated timestamps.
 };
 
 /**

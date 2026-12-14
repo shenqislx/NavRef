@@ -185,15 +185,36 @@ struct Evidence {
     bool frozen{false};
     Moments phase,holdout_ppm;
 };
+struct GapCadence {
+    std::uint64_t n{0};double nominal{0};
+    /**
+     * @brief Estimate candidate missing slots from a learned native cadence.
+     * @param step Positive interval in native ticks.
+     * @param tolerance Absolute allowed native-tick residual.
+     * @return Missing slots, or zero if not identifiable.
+     */
+    std::uint64_t observe(std::uint64_t step,double tolerance) {
+        if(!step)return 0;
+        if(n<8){++n;nominal+=(double(step)-nominal)/double(n);return 0;}
+        if(nominal<=0)return 0;
+        const double ratio=double(step)/nominal;
+        const auto slots=std::uint64_t(std::llround(ratio));
+        if(slots>=2&&std::abs(double(step)-double(slots)*nominal)<=tolerance)return slots-1;
+        if(std::abs(double(step)-nominal)<=tolerance){++n;nominal+=(double(step)-nominal)/double(n);}
+        return 0;
+    }
+};
 struct Axis {
     std::uint64_t n{0},duplicates{0},first_tick{0},last_tick{0},first_offset{0},last_offset{0};
     std::uint64_t last_paired_offset{0};
     bool paired{false};
     Moments cadence;
+    GapCadence gap;
     Evidence evidence;
 };
 struct Domain {
     Counter counter;
+    GapCadence epoch_gap;
     std::array<Axis,6> axes;
     std::array<unsigned,6> types{};
     std::uint64_t segment{0},wraps{0};
@@ -254,7 +275,7 @@ struct TagStats {
 };
 struct CalibrationState {TagStats total,window;std::uint64_t index{0};};
 struct OrderStats {
-    std::optional<std::uint32_t> previous,high;
+    std::optional<std::int64_t> previous,high;
     std::uint64_t n{0},backwards{0},wraps{0},duplicates{0},first_offset{0},last_offset{0};
     std::uint64_t recovery_start{0},unrecovered{0};
     std::array<std::uint64_t,33> buckets{};
@@ -268,25 +289,27 @@ struct OrderStats {
     void add(std::uint32_t tick,std::uint64_t offset) {
         if(!n){first_offset=offset;high=tick;}
         ++n;last_offset=offset;
-        // A small modular forward step near endpoints is a candidate wrap, not a reset.
-        if(previous&&tick<*previous&&kMod-*previous+tick<=10000) {
-            ++wraps;if(recovery_start){++unrecovered;recovery_start=0;}high=tick;
-        } else if(previous&&tick<*previous) {
-            ++backwards;const auto d=std::uint64_t(*previous)-tick;
+        const auto high_raw=std::uint64_t(*high)%kMod;
+        const auto mod=(std::uint64_t(tick)+kMod-high_raw)%kMod;
+        const auto delta=mod<kMod/2?std::int64_t(mod):std::int64_t(mod)-std::int64_t(kMod);
+        const auto value=*high+delta;
+        if(previous&&value<*previous) {
+            ++backwards;const auto d=std::uint64_t(*previous-value);
             unsigned b=0;for(auto v=d;v>1;v>>=1)++b;
             ++buckets[b];depth.add(double(d));
             if(!recovery_start)recovery_start=n;
-        } else if(previous&&tick==*previous)++duplicates;
-        if(tick<*high) {
-            const auto lag=std::uint64_t(*high)-tick;
+        } else if(previous&&value==*previous)++duplicates;
+        if(value<*high) {
+            const auto lag=std::uint64_t(*high-value);
             unsigned b=0;for(auto v=lag;v>1;v>>=1)++b;
             ++highwater_buckets[b];highwater_lag.add(double(lag));
         }
-        if(tick>=*high) {
+        if(value>=*high) {
+            if(delta>0&&delta<=10000&&std::uint64_t(tick)<high_raw)++wraps;
             if(recovery_start&&n>recovery_start){recovery.add(double(n-recovery_start));recovery_start=0;}
-            high=tick;
+            high=value;
         }
-        previous=tick;
+        previous=value;
     }
 };
 struct EventCount {std::uint64_t n{0},first{0},last{0};};
@@ -530,7 +553,8 @@ struct Assessment {
      */
     void sensor(const std::string& label,const EsfSensorWord& word,std::uint32_t tick,std::uint64_t offset,std::uint64_t limit) {
         const auto k=axis(word.sensor_type);if(!k||word.compatibility!=EsfTypeCompatibility::Supported)return;
-        auto& d=domains[label];const auto step=d.counter.update(tick,kMod,limit,label=="RAW"?128:2);
+        auto& d=domains[label];const auto prior=d.counter.last?std::optional<std::uint64_t>(d.counter.unwrapped):std::nullopt;
+        const auto step=d.counter.update(tick,kMod,limit,label=="RAW"?128:2);
         if(step==Step::Reordered){++result.reordered_tags;if(label!="RAW")++result.meas_late_dropped;event(offset,"reordered_tag",label);return;}
         if(boundary(step)) {
             const char* reason=step==Step::ForwardGap?"forward_gap":"backward_tag";
@@ -539,10 +563,18 @@ struct Assessment {
             event(offset,"sensor_boundary",label+":"+reason);
         } else if(step==Step::Wrap){++d.wraps;++result.sensor_wraps;event(offset,"candidate_wrap",label);}
         auto& a=d.axes[*k];d.types[*k]=word.data_type;const auto u=d.counter.unwrapped;
+        if(label=="RAW"&&prior&&!boundary(step)&&u>*prior) {
+            const auto missing=d.epoch_gap.observe(u-*prior,0.0);
+            if(missing){++result.raw_epoch_gaps;result.raw_missing_epochs_candidate+=missing;event(offset,"raw_epoch_gap","RAW");}
+        }
         if(!a.n){a.first_tick=u;a.first_offset=offset;}
         else if(u==a.last_tick)++a.duplicates;
         else {
             const double dt=double(u-a.last_tick);
+            if(label!="RAW") {
+                const auto missing=a.gap.observe(u-a.last_tick,2.0);
+                if(missing){++result.meas_axis_gaps;result.meas_missing_samples_candidate+=missing;event(offset,"meas_axis_gap",name(label,word.data_type));}
+            }
             if(a.cadence.n>=8&&dt>5*a.cadence.mean){++result.forward_gaps;event(offset,"axis_long_interval",name(label,word.data_type));}
             a.cadence.add(dt);
         }
@@ -713,10 +745,22 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     out.sequence<<'\n';
     out.event_summary<<"event,detail,count,first_offset,last_offset\n";
     out.events<<"byte_offset,generation,evidence_generation,event,detail\n";
+    if(out.timebase){if(!outputs.insert(out.timebase).second)throw std::invalid_argument("Timebase output must be distinct");
+        out.timebase->imbue(std::locale::classic());
+        *out.timebase<<"byte_offset,generation,evidence_generation,kind,provider,mask,native_tag,calib_ms,itow_ms,startup_ms,gpst_ns,time_valid,clock_bias_ns,clock_drift_nsps,speed_raw_word\n";
+    }
     Assessment a{out,{}, {}, {}, {}, {},0,0,0,0,{}, {}, {}, {}, {}};
+    a.result.timebase_exported=out.timebase!=nullptr;
     a.result.meas_reorder_ticks=meas_reorder_ticks;UbxReader reader(input);std::uint64_t end=0;
     std::optional<std::uint32_t> startup;
     std::set<std::string> observed_streams;
+    // Cells are kept separate so integer GPST is never converted to double.
+    auto time_row=[&](std::uint64_t offset,const char* kind,const std::array<std::string,11>& cells){
+        if(!out.timebase)return;
+        *out.timebase<<offset<<','<<a.generation<<','<<a.evidence_generation<<','<<kind;
+        for(const auto& cell:cells)*out.timebase<<','<<cell;
+        *out.timebase<<'\n';
+    };
     while(const auto record=reader.next_record()) {
         const auto offset=std::visit([](const auto& x){return x.byte_offset;},*record);
         if(offset!=end){a.cut(offset,"wire_gap");startup.reset();}
@@ -724,6 +768,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
         const auto& f=std::get<UbxFrame>(*record);end=offset+f.payload.size()+8;
         try {
             if(is_navigation_poll(f))continue;
+            if(is_empty_esf_meas(f)){++a.result.empty_esf_meas;a.event(offset,"empty_esf_meas","Unsupported empty control-shaped frame");continue;}
             if(is_rawx(f)) {
                 const auto x=decode_rawx(f,receiver_id,source_id);++a.result.rawx_frames;
                 const auto& t=x.epoch.measurement_time.gpst;
@@ -734,13 +779,16 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                     if(a.gpst&&t->gpst_ns()-*a.gpst>10*kNs)a.cut_evidence(offset,"rawx_outage",false);
                     ++a.result.rawx_timed;a.anchor(t->gpst_ns(),offset);
                 }
+                if(out.timebase)time_row(offset,"RAWX",{"","","","","","",t?std::to_string(t->gpst_ns()):"",t?"1":"0","","",""});
             } else if(is_nav_status(f)) {
                 const auto x=decode_nav_status(f,receiver_id,source_id);
                 if(startup&&x.milliseconds_since_startup<*startup&&
                    kMod-*startup+x.milliseconds_since_startup>10000)a.cut(offset,"startup_backward");
                 startup=x.milliseconds_since_startup;a.status(x,offset);
+                if(out.timebase)time_row(offset,"STATUS",{"","","","",std::to_string(x.itow_ms),std::to_string(x.milliseconds_since_startup),"",x.week_set&&x.tow_set&&x.measurement_time.native_tick?"1":"0","","",""});
             } else if(is_nav_clock(f)) {
-                static_cast<void>(decode_nav_clock(f,receiver_id,source_id));++a.result.clock_frames;
+                const auto x=decode_nav_clock(f,receiver_id,source_id);++a.result.clock_frames;
+                if(out.timebase)time_row(offset,"CLOCK",{"","","","",std::to_string(x.itow_ms),"","",x.measurement_time.native_tick?"1":"0",std::to_string(x.clock_bias_ns),std::to_string(x.clock_drift_nsps),""});
             } else if(is_esf(f)) {
                 const auto x=decode_esf(f,receiver_id,source_id);
                 if(const auto* r=std::get_if<EsfRaw>(&x.payload)) {
@@ -753,6 +801,13 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                     ++a.result.meas_frames;a.providers.insert(m->provider_id);
                     if(a.providers.size()>32)throw std::runtime_error("Clock assessment supports at most 32 MEAS providers");
                     a.calibration(*m,offset);a.meas_order(*m,offset);
+                    unsigned mask=0;std::optional<std::uint32_t> speed;
+                    for(const auto& v:m->measurements)if(v.compatibility==EsfTypeCompatibility::Supported){
+                        if(const auto k=axis(v.sensor_type))mask|=1u<<*k;
+                        if(v.sensor_type==EsfSensorType::SpeedTick)speed=v.raw_word;
+                    }
+                    if(speed)++a.result.speed_tick_messages;
+                    if(out.timebase)time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""});
                     const auto label="MEAS:"+std::to_string(m->provider_id);
                     for(const auto& v:m->measurements)if(axis(v.sensor_type)&&v.compatibility==EsfTypeCompatibility::Supported){
                         const auto stream=a.name(label,v.data_type);observed_streams.insert(stream);a.meas_sample(stream,v,m->time_tag,offset);

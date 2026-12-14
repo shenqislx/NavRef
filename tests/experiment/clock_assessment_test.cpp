@@ -419,5 +419,36 @@ TEST(ClockAssessment, DecodeFrameExcerpt) {
     EXPECT_NE(o.events.str().find("payload_size=2;first_bytes=1234"),std::string::npos);
 }
 
+/**
+ * @brief Empty ESF-MEAS is observable but neither a measurement nor a reset.
+ */
+TEST(ClockAssessment, EmptyMeasNoBoundary) {
+    Capture o;const auto r=o.run(raw(1000)+meas(100,100)+wire(0x10,2,{})+raw(1384)+meas(118,118));
+    EXPECT_EQ(r.empty_esf_meas,1u);EXPECT_EQ(r.decode_failures,0u);EXPECT_EQ(r.global_boundaries,0u);
+    EXPECT_EQ(r.raw_frames,2u);EXPECT_EQ(r.meas_frames,2u);
+}
+
+/**
+ * @brief Learn nominal cadence and detect two missing RAW epochs, without hard-coding 384.
+ */
+TEST(ClockAssessment, LearnedRawEpochGap) {
+    std::string bytes;
+    for(unsigned i=0;i<12;++i)bytes+=raw(1000+400*i);
+    bytes+=raw(1000+400*14);
+    Capture o;const auto r=o.run(bytes);
+    EXPECT_EQ(r.raw_epoch_gaps,1u);EXPECT_EQ(r.raw_missing_epochs_candidate,2u);
+}
+
+/**
+ * @brief Late pre-wrap records must not advance high-water mark or double-count wraps.
+ */
+TEST(ClockAssessment, OrderAcrossWrap) {
+    Capture o;o.run(meas(0xfffffff0,0xfffffff0)+meas(4,4)+meas(0xfffffffa,0xfffffffa)+meas(14,14),12);
+    for(const auto& row:rows(o.sequence.str()))if(row.at("scope")=="MEAS:7:type:5"){
+        EXPECT_EQ(row.at("candidate_wraps"),"1");EXPECT_EQ(row.at("backwards"),"1");
+        EXPECT_EQ(row.at("highwater_lag_max"),"10");
+    }
+}
+
 }
 }

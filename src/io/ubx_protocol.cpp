@@ -679,6 +679,13 @@ bool is_esf(const UbxFrame& frame) noexcept {
 }
 
 /**
+ * @brief Identify an empty ESF-MEAS control-shaped frame.
+ */
+bool is_empty_esf_meas(const UbxFrame& frame) noexcept {
+    return frame.id.message_class==0x10&&frame.id.message_id==0x02&&frame.payload.empty();
+}
+
+/**
  * @brief Decode a supported ESF message.
  * @param frame Validated frame.
  * @param receiver_id Receiver identity.

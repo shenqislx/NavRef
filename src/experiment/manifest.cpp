@@ -240,7 +240,7 @@ void write_sensor_audit_summary(const std::filesystem::path& destination,const I
     const Json value{{"schema_version",4},{"audit_status",sensor_audit_status_name(r.status)},
         {"sync_status","Unresolved"},{"input",input_json(input,true)},{"build",build_identity()},
         {"receiver_id",receiver_id},{"capture_configuration",capture},{"capture_configuration_input",capture_identity},
-        {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"clock_frames",r.clock_frames},{"clock_native_time_valid",r.clock_timed},{"clock_gnss_time_confirmed",r.clock_gnss_time_confirmed},{"clock_confirmed_intervals",r.clock_confirmed_intervals},{"clock_consistency_intervals",r.clock_consistency_intervals},{"navigation_polls",r.navigation_polls},{"configuration_failures",r.configuration_failures},{"nmea_auxiliary_invalid",r.nmea_auxiliary_invalid},{"legacy_timegps_frames",r.legacy_timegps_frames},
+        {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"clock_frames",r.clock_frames},{"clock_native_time_valid",r.clock_timed},{"clock_gnss_time_confirmed",r.clock_gnss_time_confirmed},{"clock_confirmed_intervals",r.clock_confirmed_intervals},{"clock_consistency_intervals",r.clock_consistency_intervals},{"navigation_polls",r.navigation_polls},{"empty_esf_meas",r.empty_esf_meas},{"configuration_failures",r.configuration_failures},{"nmea_auxiliary_invalid",r.nmea_auxiliary_invalid},{"legacy_timegps_frames",r.legacy_timegps_frames},
         {"nmea_fix_frames",r.nmea_fix_frames},{"mon_ver_frames",r.mon_ver_frames},{"ack_frames",r.ack_frames},{"valget_frames",r.valget_frames},{"raw_frames",r.raw_frames},{"meas_frames",r.meas_frames},
         {"axis_order",Json::array({"gx","gy","gz","ax","ay","az"})},{"raw_axis_counts",r.raw_axes},
         {"meas_axis_counts",r.meas_axes},{"raw_complete_unique_tag_groups",r.raw_complete},
@@ -262,12 +262,12 @@ void write_clock_assessment_summary(const std::filesystem::path& destination,con
     const auto& s=r.reader;
     const bool clean=!r.decode_failures&&!s.discarded_bytes&&!s.checksum_failures&&!s.truncated_candidates&&
         !s.oversized_candidates&&!s.invalid_nmea_candidates;
-    const Json value{{"schema_version",3},{"input",input_json(input,true)},{"build",build_identity()},
-        {"receiver_id",receiver_id},{"sync_status","Unresolved"},{"basic_coverage",r.basic_coverage},{"reader_clean",clean},{"meas_reconstruction_complete",!r.meas_late_dropped&&!r.meas_buffer_overflows},
+    const Json value{{"schema_version",4},{"input",input_json(input,true)},{"build",build_identity()},
+        {"receiver_id",receiver_id},{"sync_status","Unresolved"},{"basic_coverage",r.basic_coverage},{"reader_clean",clean},{"meas_no_reported_reorder_loss",!r.meas_late_dropped&&!r.meas_buffer_overflows},
         {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"status_frames",r.status_frames},
         {"status_valid",r.status_valid},{"nav_clock_frames",r.clock_frames},{"raw_frames",r.raw_frames},
         {"meas_frames",r.meas_frames},{"decode_failures",r.decode_failures},{"global_boundaries",r.global_boundaries},{"evidence_boundaries",r.evidence_boundaries},
-        {"reordered_tags",r.reordered_tags},{"forward_gap_events",r.forward_gaps},
+        {"reordered_tags",r.reordered_tags},{"forward_gap_events",r.forward_gaps},{"empty_esf_meas",r.empty_esf_meas},{"raw_epoch_gaps",r.raw_epoch_gaps},{"raw_missing_epochs_candidate",r.raw_missing_epochs_candidate},{"meas_axis_gaps",r.meas_axis_gaps},{"meas_missing_samples_candidate",r.meas_missing_samples_candidate},{"speed_tick_messages",r.speed_tick_messages},{"timebase_exported",r.timebase_exported},
         {"capabilities",{{"raw_cadence_segments",r.raw_cadence_segments},{"meas_cadence_segments",r.meas_cadence_segments},
             {"raw_rate_models",r.raw_rate_models},{"meas_rate_models",r.meas_rate_models},
             {"raw_validated_models",r.raw_validated_models},{"meas_validated_models",r.meas_validated_models},

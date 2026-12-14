@@ -569,6 +569,11 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
                 event(out.diagnostics,offset,"NAV_POLL",std::to_string(f->id.message_class)+":"+std::to_string(f->id.message_id));
                 continue;
             }
+            if(is_empty_esf_meas(*f)) {
+                ++a.result.empty_esf_meas;
+                event(out.diagnostics,offset,"EMPTY_ESF_MEAS","Unsupported empty control-shaped frame; no sensor observation or reset inferred");
+                continue;
+            }
             if(is_rawx(*f)) {
                 const auto x=decode_rawx(*f,receiver_id,source_id);++a.result.rawx_frames;
                 const auto& e=x.epoch;const auto t=gpst(e.measurement_time);
@@ -742,7 +747,7 @@ SensorAuditResult audit_sensor_timing(std::istream& input,const std::string& rec
     export_epochs(a);export_statistics(a);
     const auto imu=std::accumulate(a.result.raw_axes.begin(),a.result.raw_axes.end(),std::uint64_t{0})+
         std::accumulate(a.result.meas_axes.begin(),a.result.meas_axes.end(),std::uint64_t{0});
-    const bool integrity=a.result.decode_failures==0 && a.result.reader.discarded_bytes==0 &&
+    const bool integrity=a.result.decode_failures==0 && a.result.empty_esf_meas==0 && a.result.reader.discarded_bytes==0 &&
         a.result.reader.checksum_failures==0 && a.result.reader.truncated_candidates==0 && a.result.reader.oversized_candidates==0 && a.result.reader.invalid_nmea_candidates==0;
     auto has_interval=[&](const std::string& name) {
         const auto it=a.series.find(name);

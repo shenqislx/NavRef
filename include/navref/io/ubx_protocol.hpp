@@ -363,6 +363,13 @@ struct EsfResult {
 [[nodiscard]] bool is_esf(const UbxFrame& frame) noexcept;
 
 /**
+ * @brief Identify a checksum-valid empty ESF-MEAS frame, not a documented poll.
+ * @param frame Validated UBX frame.
+ * @return True for class 0x10, ID 0x02 and empty payload.
+ */
+[[nodiscard]] bool is_empty_esf_meas(const UbxFrame& frame) noexcept;
+
+/**
  * @brief Decode ESF data or captured RESETALG command from a checksum-validated frame.
  * @param frame UBX frame.
  * @param receiver_id Receiver identity.
