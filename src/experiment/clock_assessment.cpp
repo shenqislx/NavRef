@@ -729,6 +729,7 @@ struct Assessment {
 ClockAssessmentResult assess_clocks(std::istream& input,const std::string& receiver_id,
     const std::string& source_id,ClockAssessmentOutputs out,std::uint32_t meas_reorder_ticks) {
     if(meas_reorder_ticks>10000)throw std::invalid_argument("MEAS reorder horizon exceeds 10000 native ticks");
+    if(meas_reorder_ticks&&out.timebase)throw std::invalid_argument("Timebase export requires native wire-order mode (no MEAS reorder)");
     if(receiver_id.empty()||source_id.empty())throw std::invalid_argument("Empty clock assessment identity");
     std::set<std::ostream*> outputs{&out.segments,&out.windows,&out.uptime,&out.events,&out.models,&out.validation,&out.calibrated,&out.sequence,&out.event_summary};
     if(outputs.size()!=9)throw std::invalid_argument("Clock assessment outputs must be distinct");
@@ -832,10 +833,17 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                         if(v.sensor_type==EsfSensorType::Temperature){temperature=v.raw_word;celsius=v.value;}
                     }
                     if(speed)++a.result.speed_tick_messages;
-                    if(out.timebase)time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""},{"0",temperature?std::to_string(*temperature):"",celsius?std::to_string(*celsius):"","","","",""});
                     const auto label="MEAS:"+std::to_string(m->provider_id);
                     for(const auto& v:m->measurements)if(axis(v.sensor_type)&&v.compatibility==EsfTypeCompatibility::Supported){
                         const auto stream=a.name(label,v.data_type);observed_streams.insert(stream);a.meas_sample(stream,v,m->time_tag,offset);
+                    }
+                    if(out.timebase){
+                        std::string segments;
+                        for(const auto& v:m->measurements)if(axis(v.sensor_type)&&v.compatibility==EsfTypeCompatibility::Supported){
+                            const auto it=a.domains.find(a.name(label,v.data_type));
+                            if(it!=a.domains.end())segments+=std::to_string(v.data_type)+":"+std::to_string(it->second.segment)+";";
+                        }
+                        time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""},{"0",temperature?std::to_string(*temperature):"",celsius?std::to_string(*celsius):"","","","",segments});
                     }
                 }
             }

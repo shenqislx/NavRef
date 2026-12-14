@@ -503,5 +503,13 @@ TEST(ClockAssessment, RawTemperatureExport) {
     EXPECT_FALSE(rs[2].at("temperature_raw_word").empty());
 }
 
+/**
+ * @brief Native timebase export must not use reordered segment metadata.
+ */
+TEST(ClockAssessment, TimebaseRejectsReorder) {
+    Capture o;
+    EXPECT_THROW(static_cast<void>(o.run(meas(100,100),10,true)),std::invalid_argument);
+}
+
 }
 }

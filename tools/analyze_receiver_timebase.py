@@ -52,6 +52,7 @@ def blocks(rows, span_s, cap):
         cut = bool(block) and (k != key or len(block) >= cap or
                               (w is not None and week is not None and w != week) or
                               (t is not None and start is not None and t-start >= span_s*1e9))
+        # Keep all same-frame RAW subrecords together unless the hard row cap is reached.
         if cut:
             yield key, week, block
             block, start, week = [], None, None
@@ -265,7 +266,7 @@ def assess_block(rows, week, key, models, args):
             b = [v[1] for v in pairs]
             d = [v[2] for v in pairs]
             k = (p,shift)
-            eligible = valid_status_sequence and len(c)>=args.min_pairs and span>=args.block_seconds*.9 and len(c)>=.9*len(speed)
+            eligible = valid_status_sequence and len(c)>=args.min_pairs and span>=args.block_seconds*.9 and len(c)>=.9*len(speed) and len(c)>=.9*len(raw)
             # Fixed offsets from first eligible block; do not use the same block for validation.
             mode = "InsufficientCoverage"
             holdout = {"n":0}

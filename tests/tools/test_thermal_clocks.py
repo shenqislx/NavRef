@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"tools"))
-from analyze_thermal_clocks import fit_blocks, validate_block, prepare, series, temperature_design
+from analyze_thermal_clocks import fit_blocks, validate_block, prepare, series, temperature_design, reported_drift_proxy
 from test_receiver_timebase import row
 from analyze_receiver_timebase import offset_affine, affine_residual, closure, unique_by
 
@@ -73,6 +73,17 @@ class ThermalClockTest(unittest.TestCase):
         self.assertLess(v["minus_step"]["rms"],1)
         self.assertGreater(v["no_step"]["rms"],999999)
         self.assertGreater(v["plus_step"]["rms"],1999999)
+
+    def test_reported_drift_proxy_not_physical_receiver_temperature(self):
+        a=SimpleNamespace(min_pairs=3,train_blocks=1,min_temperature_span_c=1,max_condition=1e6,receiver_temperature_provider=0)
+        points=[(i*1000,i*1000,20.+i,"","MEAS:0") for i in range(6)]
+        rs=[row(i,"CLOCK",itow_ms=i*1000,clock_drift_nsps=-1000+100*i) for i in range(6)]
+        state={}
+        first=reported_drift_proxy(rs,points,state,a)
+        self.assertEqual(first["frozen_models"]["1"]["status"],"Fitted")
+        second=reported_drift_proxy(rs,points,state,a)
+        self.assertLess(second["models"]["1"]["validation"]["residual_ppm"]["rms"],1e-10)
+        self.assertEqual(second["reference"],"ReportedClkD_not_independent_receiver_temperature")
 
 
 if __name__=="__main__":
