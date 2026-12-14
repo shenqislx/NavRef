@@ -68,7 +68,10 @@ A model unavailable at origin is omitted, not fabricated. Origin every
 600 s by default. Evaluate at 10,60,300,600,1800,3600 s with actual elapsed
 duration; no reanchor and no coefficient update during a forecast.
 Report endpoint, max absolute and RMS error in equivalent ms, origin and
-end STATUS offsets, eligible forecast counts and cancellations. Compare
+end STATUS offsets, eligible forecast counts and cancellations. Blocks require
+at least 30 anchors and 90% of original STATUS rows by default; rejected or
+missing blocks cancel unfinished forecasts. EOF cancellations count remaining
+model/horizon combinations, not completed predictions. Compare
 models only on shared stream/scope/origin/horizon. No claim of absolute
 GPST accuracy or true GNSS outage accuracy. Prediction continuity is
 conditional on native and STATUS evidence; IMU measurement gaps are a

@@ -123,10 +123,10 @@ class Prediction:
             self.maximum[m]=max(self.maximum[m],abs(e))
             # Report actual duration, never pretend an irregular anchor is exact.
             for h in reached:
-                    out.append({"model":m,"horizon_s":h,"actual_span_s":elapsed,
-                                "origin_offset":self.offset,"samples":self.n,"frozen_rate_ticks_per_startup_s":rate,
-                                "endpoint_error_ms":e,"rms_ms":(self.ss[m]/self.n)**.5,
-                                "max_abs_ms":self.maximum[m]})
+                out.append({"model":m,"horizon_s":h,"actual_span_s":elapsed,
+                            "origin_offset":self.offset,"samples":self.n,"frozen_rate_ticks_per_startup_s":rate,
+                            "endpoint_error_ms":e,"rms_ms":(self.ss[m]/self.n)**.5,
+                            "max_abs_ms":self.maximum[m]})
         return out
 
     def complete(self):
@@ -145,9 +145,14 @@ class PhaseTrack:
         self.active=[]
         self.last_origin=None
         self.cancelled=0
+        self.cancelled_horizons=Counter()
+        self.origins=0
 
     def reset(self,identity):
         self.cancelled+=sum(not p.complete() for p in self.active)
+        for pred in self.active:
+            for h in pred.horizons[pred.next_horizon:]:
+                for m in pred.rates:self.cancelled_horizons[m+':'+str(h)]+=1
         self.identity=identity
         self.last=None;self.x=0.;self.y=0
         self.history.clear();self.global_rate=None;self.active.clear();self.last_origin=None
@@ -180,6 +185,7 @@ class PhaseTrack:
         if self.last_origin is not None and self.x-self.last_origin<self.a.origin_spacing_s:
             return out
         history=list(self.history)
+        if len(history)<getattr(self.a,"min_pairs",30):return out
         local=line_rate(history)
         if local is None or local<=0:
             return out
@@ -202,6 +208,7 @@ class PhaseTrack:
         if thermal is not None:
             rates["temperature_hold_last"]=thermal[0]
         self.active.append(Prediction(self.x,self.y,rates,self.a.horizons,offset))
+        self.origins+=1
         self.last_origin=self.x
         return out
 
@@ -294,17 +301,19 @@ def main():
     p.add_argument("--origin-spacing-s",type=int,default=600)
     p.add_argument("--max-anchor-gap-s",type=float,default=2)
     p.add_argument("--max-history",type=int,default=20000)
+    p.add_argument("--min-coverage",type=float,default=.9)
+    p.add_argument("--min-pairs",type=int,default=30)
     p.add_argument("--horizons",type=int,nargs="+",default=list(HORIZONS))
     a=p.parse_args()
     if not (10<=a.block_seconds<=3600 and 100<=a.max_rows<=1000000 and
             60<=a.training_seconds<=3600 and 5<=a.rolling_seconds<=a.training_seconds and
             60<=a.origin_spacing_s<=3600 and 0<a.max_anchor_gap_s<=10 and
-            100<=a.max_history<=100000 and
+            100<=a.max_history<=100000 and 0<a.min_coverage<=1 and a.min_pairs>=3 and
             a.horizons and all(1<=v<=3600 for v in a.horizons)):
         p.error("invalid policy")
     a.horizons=sorted(set(a.horizons))
     a.output.mkdir(parents=True,exist_ok=False)
-    tracks={};availability={};counts=Counter();gap_counts=Counter()
+    tracks={};availability={};counts=Counter();gap_counts=Counter();coverage_rejections=Counter()
     with a.input.open(newline="") as src,(a.output/"phase_predictions.jsonl").open("w") as pred,(a.output/"imu_availability.jsonl").open("w") as avail:
         reader=csv.DictReader(src)
         if not {"native_acceptance","calibrated_acceptance","native_segment","calibrated_segment","record_index"}<=set(reader.fieldnames or []):
@@ -317,8 +326,11 @@ def main():
             for name,t in tracks.items():
                 if name not in streams:t.reset(None)
             status_id=tuple(sorted({r["native_segment"] for r in rows if r["kind"]=="STATUS"}))
+            status_count=sum(r["kind"]=="STATUS" for r in rows)
             for name,points in streams.items():
                 t=tracks.setdefault(name,PhaseTrack(a))
+                if len(points)<a.min_pairs or len(points)/max(1,status_count)<a.min_coverage:
+                    coverage_rejections[name]+=1;t.reset(None);continue
                 # Invalid/mixed native segment is not a single forecast interval.
                 if len({v[3] for v in points})!=1:
                     t.reset(None);continue
@@ -331,8 +343,13 @@ def main():
         for t in availability.values():
             r=t.close("EOF")
             if r:avail.write(json.dumps(r,allow_nan=False)+"\n")
+    # Count unfinished horizons at EOF using the same cancellation accounting.
+    for t in tracks.values():t.reset(None)
     summary={"sync_status":"Unresolved","completed_prediction_counts":dict(counts),
-             "cancelled_or_incomplete_forecasts":{k:t.cancelled+len(t.active) for k,t in tracks.items()},
+             "forecast_origins":{k:t.origins for k,t in tracks.items()},
+             "coverage_rejected_blocks":dict(coverage_rejections),
+             "cancelled_or_incomplete_forecasts":{k:t.cancelled for k,t in tracks.items()},
+             "cancelled_model_horizons":{k:dict(t.cancelled_horizons) for k,t in tracks.items()},
              "measurement_gap_counts":dict(gap_counts),"policy":{k:v for k,v in vars(a).items() if k not in ("input","output")},
              "note":"Conditional phase changes vs STATUS, no physical GPST. Forecasts frozen at origin; temperature uses only preceding wire intervals and is held at last observed value. Forecast validity is separate from IMU availability; first eight intervals learn cadence."}
     (a.output/"summary.json").write_text(json.dumps(summary,indent=2,allow_nan=False)+"\n")

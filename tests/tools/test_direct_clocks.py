@@ -31,7 +31,7 @@ def grid_block(begin,end,missing_status=(),drift=0):
 class DirectClockTest(unittest.TestCase):
     def test_direct_sparse_status_and_rawx_departure(self):
         a=DirectAssociation(100,10,1)
-        first=a.process(grid_block(0,100,(20,30,40),-10),((0,0),0,("0",)))
+        first=a.process(grid_block(0,100,(20,30,40),-19),((0,0),0,("0",)))
         second=a.process(grid_block(100,200,(120,130),-25),((0,0),0,("0",)))
         speed=second["streams"]["SPEED:0"]["hypotheses"][1]
         raw=second["streams"]["RAWX"]["hypotheses"][1]
@@ -39,7 +39,7 @@ class DirectClockTest(unittest.TestCase):
         self.assertEqual(speed["pairs"],98)
         self.assertEqual(speed["status_coverage"],1)
         self.assertEqual(raw["rawx_local_minus_status_ms"]["median"],-25)
-        self.assertEqual(raw["change_from_first_adequate_median_ms"],-15)
+        self.assertEqual(raw["change_from_first_adequate_median_ms"],-6)
 
     def test_grid_break_no_silent_reseed(self):
         a=DirectAssociation(100,10,1)

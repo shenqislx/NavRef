@@ -180,12 +180,15 @@ class DirectAssociation:
                     # not the intentionally unpaired higher-rate SPEED stream.
                     h["conditional_affine"]=offset_affine(pairs) if count>=30 and status_coverage>=.9 else None
                     if count>=30 and status_coverage>=.9:
-                        anchor=self.references.setdefault((name,shift),(pairs[0][3],int(round(median(v[0] for v in pairs)))))
-                        elapsed=signed_delta(pairs[-1][3],anchor[0])/1000
+                        mid=pairs[len(pairs)//2][3]
+                        anchor=self.references.setdefault((name,shift),(mid,int(round(median(v[0] for v in pairs)))))
+                        elapsed=signed_delta(mid,anchor[0])/1000
                         h["first_adequate_reference_startup_ms"]=anchor[0]
                         h["first_adequate_reference_C_ms"]=anchor[1]
                         h["C_change_from_reference_ms"]=signed_delta(int(round(median(v[0] for v in pairs))),anchor[1])
-                        h["elapsed_to_last_pair_s"]=elapsed
+                        h["elapsed_between_block_reference_midpoints_s"]=elapsed
+                        if elapsed>0:
+                            h["conditional_long_term_relative_rate_ppm"]=h["C_change_from_reference_ms"]*1000/elapsed
                 hypotheses.append(h)
             output[name]={"status":"UnresolvedEpochAlias","original":original[name],
                           "valid":len(values),"seed_slot_difference":self.seeds[name],
