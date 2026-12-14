@@ -748,7 +748,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     out.events<<"byte_offset,generation,evidence_generation,event,detail\n";
     if(out.timebase){if(!outputs.insert(out.timebase).second)throw std::invalid_argument("Timebase output must be distinct");
         out.timebase->imbue(std::locale::classic());
-        *out.timebase<<"byte_offset,generation,evidence_generation,kind,provider,mask,native_tag,calib_ms,itow_ms,startup_ms,gpst_ns,time_valid,clock_bias_ns,clock_drift_nsps,speed_raw_word\n";
+        *out.timebase<<"byte_offset,generation,evidence_generation,kind,provider,mask,native_tag,calib_ms,itow_ms,startup_ms,gpst_ns,time_valid,clock_bias_ns,clock_drift_nsps,speed_raw_word,record_index,temperature_raw_word,temperature_c,rawx_clock_reset,tacc_ns,facc_psps,native_segment\n";
     }
     Assessment a{out,{}, {}, {}, {}, {},0,0,0,0,{}, {}, {}, {}, {}};
     a.result.timebase_exported=out.timebase!=nullptr;
@@ -756,10 +756,11 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
     std::optional<std::uint32_t> startup;
     std::set<std::string> observed_streams;
     // Cells are kept separate so integer GPST is never converted to double.
-    auto time_row=[&](std::uint64_t offset,const char* kind,const std::array<std::string,11>& cells){
+    auto time_row=[&](std::uint64_t offset,const char* kind,const std::array<std::string,11>& cells,const std::array<std::string,7>& extra={}){
         if(!out.timebase)return;
         *out.timebase<<offset<<','<<a.generation<<','<<a.evidence_generation<<','<<kind;
         for(const auto& cell:cells)*out.timebase<<','<<cell;
+        for(const auto& cell:extra)*out.timebase<<','<<cell;
         *out.timebase<<'\n';
     };
     while(const auto record=reader.next_record()) {
@@ -780,7 +781,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                     if(a.gpst&&t->gpst_ns()-*a.gpst>10*kNs)a.cut_evidence(offset,"rawx_outage",false);
                     ++a.result.rawx_timed;a.anchor(t->gpst_ns(),offset);
                 }
-                if(out.timebase)time_row(offset,"RAWX",{"","","","","","",t?std::to_string(t->gpst_ns()):"",t?"1":"0","","",""});
+                if(out.timebase)time_row(offset,"RAWX",{"","","","","","",t?std::to_string(t->gpst_ns()):"",t?"1":"0","","",""},{"0","","",reset?"1":"0","","",""});
             } else if(is_nav_status(f)) {
                 const auto x=decode_nav_status(f,receiver_id,source_id);
                 if(startup&&x.milliseconds_since_startup<*startup&&
@@ -789,26 +790,49 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                 if(out.timebase)time_row(offset,"STATUS",{"","","","",std::to_string(x.itow_ms),std::to_string(x.milliseconds_since_startup),"",x.week_set&&x.tow_set&&x.measurement_time.native_tick?"1":"0","","",""});
             } else if(is_nav_clock(f)) {
                 const auto x=decode_nav_clock(f,receiver_id,source_id);++a.result.clock_frames;
-                if(out.timebase)time_row(offset,"CLOCK",{"","","","",std::to_string(x.itow_ms),"","",x.measurement_time.native_tick?"1":"0",std::to_string(x.clock_bias_ns),std::to_string(x.clock_drift_nsps),""});
+                if(out.timebase)time_row(offset,"CLOCK",{"","","","",std::to_string(x.itow_ms),"","",x.measurement_time.native_tick?"1":"0",std::to_string(x.clock_bias_ns),std::to_string(x.clock_drift_nsps),""},{"0","","","",std::to_string(x.time_accuracy_ns),std::to_string(x.frequency_accuracy_psps),""});
             } else if(is_esf(f)) {
                 const auto x=decode_esf(f,receiver_id,source_id);
                 if(const auto* r=std::get_if<EsfRaw>(&x.payload)) {
                     ++a.result.raw_frames;
-                    for(const auto& v:r->measurements)if(axis(v.measurement.sensor_type)&&v.measurement.compatibility==EsfTypeCompatibility::Supported){
-                        observed_streams.insert(a.name("RAW",v.measurement.data_type));
-                        a.sensor("RAW",v.measurement,v.sensor_time_tag,offset,1000000);
+                    // Export distinct native tags, not a fabricated six-axis epoch. Preserve first wire appearance.
+                    struct RawTag {std::uint32_t tag;unsigned mask;std::optional<std::uint32_t> temperature;std::optional<double> celsius;std::uint64_t segment;};
+                    std::vector<RawTag> tags;
+                    for(const auto& v:r->measurements)if(v.measurement.compatibility==EsfTypeCompatibility::Supported){
+                        const auto k=axis(v.measurement.sensor_type);
+                        if(k){
+                            observed_streams.insert(a.name("RAW",v.measurement.data_type));
+                            a.sensor("RAW",v.measurement,v.sensor_time_tag,offset,1000000);
+                        }
+                        if(out.timebase&&(k||v.measurement.sensor_type==EsfSensorType::Temperature)){
+                            const auto it=a.domains.find("RAW");
+                            const auto segment=it==a.domains.end()?0:it->second.segment;
+                            // Consecutive same-tag words only; do not merge through a boundary.
+                            if(tags.empty()||tags.back().tag!=v.sensor_time_tag||tags.back().segment!=segment)
+                                tags.push_back({v.sensor_time_tag,0,std::nullopt,std::nullopt,segment});
+                            auto& z=tags.back();
+                            if(k)z.mask|=1u<<*k;
+                            else {z.temperature=v.measurement.raw_word;z.celsius=v.measurement.value;}
+                        }
+                    }
+                    for(std::size_t k=0;k<tags.size();++k){
+                        const auto& z=tags[k];
+                        time_row(offset,"RAW",{"",std::to_string(z.mask),std::to_string(z.tag),"","","","","1","","",""},
+                            {std::to_string(k),z.temperature?std::to_string(*z.temperature):"",z.celsius?std::to_string(*z.celsius):"","","","",std::to_string(z.segment)});
                     }
                 } else if(const auto* m=std::get_if<EsfMeas>(&x.payload)) {
                     ++a.result.meas_frames;a.providers.insert(m->provider_id);
                     if(a.providers.size()>32)throw std::runtime_error("Clock assessment supports at most 32 MEAS providers");
                     a.calibration(*m,offset);a.meas_order(*m,offset);
-                    unsigned mask=0;std::optional<std::uint32_t> speed;
+                    unsigned mask=0;std::optional<std::uint32_t> speed,temperature;
+                    std::optional<double> celsius;
                     for(const auto& v:m->measurements)if(v.compatibility==EsfTypeCompatibility::Supported){
                         if(out.timebase){if(const auto k=axis(v.sensor_type))mask|=1u<<*k;}
                         if(v.sensor_type==EsfSensorType::SpeedTick)speed=v.raw_word;
+                        if(v.sensor_type==EsfSensorType::Temperature){temperature=v.raw_word;celsius=v.value;}
                     }
                     if(speed)++a.result.speed_tick_messages;
-                    if(out.timebase)time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""});
+                    if(out.timebase)time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""},{"0",temperature?std::to_string(*temperature):"",celsius?std::to_string(*celsius):"","","","",""});
                     const auto label="MEAS:"+std::to_string(m->provider_id);
                     for(const auto& v:m->measurements)if(axis(v.sensor_type)&&v.compatibility==EsfTypeCompatibility::Supported){
                         const auto stream=a.name(label,v.data_type);observed_streams.insert(stream);a.meas_sample(stream,v,m->time_tag,offset);

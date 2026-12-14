@@ -463,6 +463,8 @@ TEST(ClockAssessment, ReceiverTimebaseExport) {
     EXPECT_EQ(rs[2].at("calib_ms"),"1010");EXPECT_FALSE(rs[2].at("speed_raw_word").empty());
     EXPECT_EQ(rs[3].at("kind"),"MEAS");EXPECT_EQ(rs[3].at("mask"),"8");
     EXPECT_TRUE(rs[2].at("gpst_ns").empty());
+    EXPECT_EQ(rs[0].at("rawx_clock_reset"),"0");
+    EXPECT_EQ(rs[2].at("record_index"),"0");
 }
 
 /**
@@ -482,6 +484,23 @@ TEST(ClockAssessment, SharedRawGap) {
     Capture o;const auto r=o.run(bytes+wire(0x10,3,p));
     EXPECT_EQ(r.raw_epoch_gaps,1u);EXPECT_EQ(r.raw_missing_epochs_candidate,2u);
     EXPECT_NE(o.events.str().find("step=1200;candidate_missing=2"),std::string::npos);
+}
+
+/**
+ * @brief Preserve native RAW temperature and multiple distinct tags at one frame offset.
+ */
+TEST(ClockAssessment, RawTemperatureExport) {
+    std::vector<std::uint8_t> p(20);
+    put(p,4,5u<<24);put(p,8,1000);
+    put(p,12,(12u<<24)|2500);put(p,16,1001);
+    Capture o;o.run(wire(0x10,3,p)+meas(110,110,0,12),0,true);
+    const auto rs=rows(o.timebase.str());ASSERT_EQ(rs.size(),3u);
+    EXPECT_EQ(rs[0].at("native_tag"),"1000");
+    EXPECT_EQ(rs[1].at("native_tag"),"1001");
+    EXPECT_EQ(rs[1].at("record_index"),"1");
+    EXPECT_NEAR(std::stod(rs[1].at("temperature_c")),25,1e-9);
+    EXPECT_EQ(rs[0].at("byte_offset"),rs[1].at("byte_offset"));
+    EXPECT_FALSE(rs[2].at("temperature_raw_word").empty());
 }
 
 }

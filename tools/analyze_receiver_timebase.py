@@ -39,12 +39,13 @@ def unique_by(rows, key):
 def blocks(rows, span_s, cap):
     """Bound memory by row cap; cut on receiver evidence boundary or GPS week change."""
     block, key, start, week = [], None, None, None
-    last_offset = -1
+    last_key = (-1, -1)
     for r in rows:
         offset = int(r["byte_offset"])
-        if offset <= last_offset:
-            raise ValueError("timebase observations must have strictly increasing offsets")
-        last_offset = offset
+        record_key = (offset, int(r.get("record_index") or 0))
+        if record_key <= last_key:
+            raise ValueError("timebase observations must have strictly increasing (offset, record_index)")
+        last_key = record_key
         k = (int(r["generation"]), int(r["evidence_generation"]))
         t = int(r["gpst_ns"]) if r["kind"] == "RAWX" and r["time_valid"] == "1" else None
         w = t // WEEK_NS if t is not None else None
@@ -119,7 +120,7 @@ def speed_candidates(speed, raw, match, shift, increment_tol):
                 continue
         previous = current
         pairs.append((signed_delta(tag, startup), signed_delta(itow, tag),
-                      (int(raw[i]["gpst_ns"]) % WEEK_NS-itow*1000000)/1e6))
+                      (int(raw[i]["gpst_ns"]) % WEEK_NS-itow*1000000)/1e6, startup, tag, int(s["native_tag"])))
     return pairs, rejected
 
 
@@ -129,7 +130,8 @@ def closure(rows, statuses, gap_s, increment_tol):
     prev = None
     count = steps = breaks = 0
     span = bias_total = drift_total = offset_total = 0
-    residuals = []
+    residuals = {k: [] for k in ("no_step", "minus_step", "plus_step")}
+    step_residuals = {k: [] for k in residuals}
     # Traverse all clock messages in wire order, not a sorted subset that bridges invalid rows.
     for r in rows:
         if r["kind"] != "CLOCK":
@@ -147,7 +149,10 @@ def closure(rows, statuses, gap_s, increment_tol):
                 db = cur[2]-prev[2]
                 integ = (cur[3]+prev[3])*0.5*dt/1000
                 db0 = (dt-du)*1000000
-                residuals.append(db-integ-db0)
+                for k,v in (("no_step",db-integ),("minus_step",db-integ-db0),("plus_step",db-integ+db0)):
+                    residuals[k].append(v)
+                    if db0:
+                        step_residuals[k].append(v)
                 count += 1
                 steps += int(db0 != 0)
                 span += dt/1000
@@ -161,7 +166,40 @@ def closure(rows, statuses, gap_s, increment_tol):
             "integer_offset_steps": steps, "bias_change_sum_ns": bias_total,
             "integrated_drift_sum_ns": drift_total, "offset_change_sum_ns": offset_total,
             "closure_sum_ns": bias_total-drift_total-offset_total,
-            "closure_residual_ns": stats(residuals)}
+            "closure_residual_ns": stats(residuals["minus_step"]),
+            "candidate_residual_ns": {k:stats(v) for k,v in residuals.items()},
+            "candidate_step_only_residual_ns": {k:stats(v) for k,v in step_residuals.items()},
+            "candidate_sum_ns": {"no_step":bias_total-drift_total,"minus_step":bias_total-drift_total-offset_total,"plus_step":bias_total-drift_total+offset_total},
+            "selection":"UnresolvedReportedClockConvention"}
+
+
+def offset_affine(pairs):
+    """Candidate C(t) in ms versus unwrapped startup seconds; no physical drift claim."""
+    if len(pairs)<3:
+        return None
+    origin_u, origin_c = pairs[0][3], pairs[0][0]
+    x = [signed_delta(v[3],origin_u)/1000 for v in pairs]
+    y = [signed_delta(v[0],origin_c) for v in pairs]
+    if any(b<=a for a,b in zip(x,x[1:])):
+        return None
+    mx,my=sum(x)/len(x),sum(y)/len(y)
+    xx=sum((v-mx)**2 for v in x)
+    if xx<=0:
+        return None
+    slope=sum((a-mx)*(b-my) for a,b in zip(x,y))/xx
+    intercept=my-slope*mx
+    residual=[b-intercept-slope*a for a,b in zip(x,y)]
+    return {"origin_startup_ms":origin_u,"origin_C_ms":origin_c,
+            "intercept_relative_ms":intercept,"relative_drift_ppm":slope*1000,
+            "training_residual_ms":stats(residual)}
+
+
+def affine_residual(pairs, model):
+    """Evaluate frozen model only within its candidate counter cycle."""
+    if not model:
+        return {"n":0}
+    return stats([signed_delta(v[0],model["origin_C_ms"])-model["intercept_relative_ms"]-
+                  model["relative_drift_ppm"]*signed_delta(v[3],model["origin_startup_ms"])/1e6 for v in pairs])
 
 
 def group_relations(rows, speed):
@@ -195,7 +233,7 @@ def assess_block(rows, week, key, models, args):
     providers = sorted({r["provider"] for r in rows if r["kind"]=="SPEED"})
     result = {"generation": key[0], "evidence_generation": key[1], "gps_week_candidate": week,
               "first_offset": int(rows[0]["byte_offset"]), "last_offset": int(rows[-1]["byte_offset"]),
-              "rawx_span_s": span, "rawx_valid":len(raw),"status_valid_unique":len(statuses),
+              "rawx_span_s": span,"rawx_reference":"ReceiverLocalApproximateGPST", "rawx_valid":len(raw),"status_valid_unique":len(statuses),
               "status_duplicate_rows":len(status_all)-len(status_unique),
               "status_sequence_consistent":valid_status_sequence,
               "rawx_status_candidate_pairs":len(match),
@@ -229,17 +267,22 @@ def assess_block(rows, week, key, models, args):
             # Fixed offsets from first eligible block; do not use the same block for validation.
             mode = "InsufficientCoverage"
             holdout = {"n":0}
+            affine_holdout = {"n":0}
+            affine = offset_affine(pairs)
             if k in models and eligible:
                 mode = "HeldOutCandidate"
                 holdout = stats([signed_delta(v,models[k]) for v in c])
+                affine_holdout = affine_residual(pairs,models.get((p,shift,"affine")))
             elif eligible:
                 models[k] = int(round(median(c)))
+                models[(p,shift,"affine")] = affine
                 mode = "TrainingCandidate"
             info["hypotheses"].append({"rawx_wire_index_shift":shift,"pairs":len(c),
                 "increment_or_duplicate_rejections":rejected,"coverage_fraction":len(c)/max(1,len(speed)),
                 "mode":mode,"C_calib_minus_startup_ms":stats(c),"itow_minus_calib_mod32_ms":stats(b),
                 "rawx_minus_status_ms":stats(d),"frozen_C_ms":models.get(k),
-                "holdout_C_residual_ms":holdout})
+                "holdout_C_residual_ms":holdout,"block_affine":affine,
+                "frozen_affine":models.get((p,shift,"affine")),"holdout_affine_residual_ms":affine_holdout})
         # A candidate with small scatter can still be shifted by an entire epoch.
         info["adequate_candidate_count"] = sum(h["mode"]!="InsufficientCoverage" for h in info["hypotheses"])
         info["selection"] = "UnresolvedEpochAlias"
