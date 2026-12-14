@@ -31,7 +31,7 @@ For candidate tag pairs, z=C(t)+relative marking latency+nP+quantization/error. 
 delay and relative drift are confounded. The periodic speed grid has integer epoch aliases.
 A stable fit, even with small holdout errors, is not physical sample alignment.
 
-## Implemented diagnostics (clock summary schema 5, timebase CSV schema 2)
+## Implemented diagnostics (clock summary schema 5, timebase CSV schema 3)
 
 C++ --export-timebase streams RAW tags with axis mask, native segment and per-frame
 record_index (consecutive same-tag records grouped), MEAS/SPEED native/calibrated tag,
@@ -99,3 +99,46 @@ blocks, and no-step versus step-only closure. If a model is unidentifiable or la
 coverage, do not replace it with a numerical answer. Repeat on separate warm-up/cool-down
 or dynamic datasets and seek independent timing references (e.g. external timestamped
 motion/clock signal) before inferring hardware latency or a true GPST mapping.
+
+## Review follow-up (F01–F14)
+
+- Native-grid slot numbering preserves missing epochs; seed only an integer alias, never
+  renumber later samples by array position. An inconsistent increment rejects the entire
+  candidate block; do not fit the partial prefix. Cross-block offset continuity is
+  checked using a conservative diagnostic bound of 10 ms (configured increment tolerance)
+  plus 0.2 ms/s elapsed, capped at one quarter epoch. An ambiguous jump invalidates that
+  hypothesis for the segment. This is a rejection policy, not a physical drift bound.
+- Report calibrated_tag_relative_rate_ppm = 1e6(ds/dr-1), exactly (d_s-d_r)/(1+d_r)
+  under a verified physical clock relation; the observed label rate remains conditional.
+- Export native acceptance and unwrapped ticks for accepted groups, independent native
+  and calibrated group counters including SPEED, canonical axis segment signature,
+  STATUS pair segment and explicit CLOCK_BOUNDARY on malformed clock message. Raw
+  rejected tags are retained but excluded from fitting. Thermal state is scoped to
+  evidence generation, week, status segment and stream native segment. Unresolved
+  coverage/gaps reset candidate state; no silent cross-segment training.
+- Temperature is interpolated in a candidate native label domain within a bounded age
+  (default 2 seconds, configurable); no cross-segment interpolation. MEAS provider label
+  relation and RAW temperature counter association remain hypotheses. Explicit cross-domain
+  proxies are interpolated on STATUS wire-order time, not identified physical time.
+- Compare constant, time trend, linear/quadratic temperature and joint time/temperature
+  on common complete-temperature blocks. Time trend integral is elapsed*x+x^2/2 with
+  elapsed relative to the first training anchor. All-available constant and time baselines
+  separately retained. Export normalized singular values, IID standard errors/correlation
+  (not calibrated uncertainty under correlated noise), reference temperature sensitivity,
+  leave-one-training-block-out parameter ranges, centered RMS, first-anchor RMS, endpoint
+  error. No automatic model selection or independent thermal causality claim.
+- Closure enumerates D sign +/-1 and B coefficient -1/0/+1, separately on step and
+  nonstep intervals, compares startup and iTOW integration time, rejects intervening
+  invalid STATUS/CLOCK markers; descriptive accuracy strata (100 ns, 1000 ps/s) are
+  diagnostic only, not weights. Legacy closure_sum_ns refers to D+1_B+1.
+- Coverage denominators include original raw/STATUS/SPEED records; thermal anchors
+  require configured coverage (default 90%). RAW cadence initialization uses median
+  of eight positive steps, early missing slots remain uncounted. MEAS quantization
+  tolerance is still a candidate rule, not verified missing-sample truth.
+- Independent analytic synthetic oscillator fixture includes temperature, quantization,
+  independent receiver rate, native wrap, segment reset and time/temperature collinearity;
+  separate fixtures exercise missing slots, alias slip and malformed clock boundary.
+- Run C++ compact and export separately; record RSS, elapsed and disk output for each
+  Python command independently. No full-log performance result is claimed. The Python
+  block row cap and training-block count bound work; do not extrapolate the prior 5 MB
+  C++ RSS to Python or to export size.

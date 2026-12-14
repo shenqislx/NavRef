@@ -52,10 +52,11 @@ def series(rows, proxy_provider, max_gap, receiver_proxy_provider=None, temperat
     latest, temps, result = {}, {}, defaultdict(list)
     native_temperatures=defaultdict(list)
     proxy_temperatures=defaultdict(list)
+    proxy_segments=defaultdict(set)
     previous = None
     status_rows = [r for r in rows if r["kind"] == "STATUS"]
     status_unique = unique_by(status_rows, lambda r: int(r["itow_ms"]))
-    if len(status_unique) != len(status_rows) or any(r["time_valid"] != "1" for r in status_rows):
+    if len({r.get("native_segment","") for r in status_rows})!=1 or len(status_unique) != len(status_rows) or any(r["time_valid"] != "1" for r in status_rows):
         return {}, "AmbiguousOrInvalidStatus"
     for r in rows:
         k = r["kind"]
@@ -75,6 +76,7 @@ def series(rows, proxy_provider, max_gap, receiver_proxy_provider=None, temperat
                 v=float(tc)
                 source="RAW" if k=="RAW" else "MEAS:"+provider
                 temps[source]=v
+                proxy_segments[source].add(ns)
                 # RAW tags use the RAW native segment. For MEAS, temperature
                 # shares a candidate provider label domain, not proven hardware.
                 native_temperatures[(source+":native",ns if k=="RAW" else "provider")].append((tag,v,ns))
@@ -103,9 +105,11 @@ def series(rows, proxy_provider, max_gap, receiver_proxy_provider=None, temperat
             proxy_temperatures[source].append((u,value))
         for name,(tag,segment,source) in latest.items():
             result[name].append((u,tag,None,segment,source))
-        result["STATUS:itow"].append((u,g,None,"",""))
+        result["STATUS:itow"].append((u,g,None,r.get("native_segment",""),""))
         latest.clear()
         temps.clear()
+    for source,segments in proxy_segments.items():
+        if len(segments)!=1: proxy_temperatures[source]=[]
     for name,points in result.items():
         source=points[0][4]
         segments={p[3] for p in points}
@@ -124,7 +128,7 @@ def series(rows, proxy_provider, max_gap, receiver_proxy_provider=None, temperat
                 dt=signed_delta(points[-1][0],points[0][0])/1000
                 ds=signed_delta(points[-1][1],points[0][1])
                 if dt>0 and ds>0:
-                    provenance=source+":"+domain+":candidate_tag"
+                    provenance=source+":"+domain+":candidate_tag:"+obs[0][2]
                     values=interpolate_temperature([(a,b) for a,b,_ in obs],[p[1] for p in points],ds/dt,temperature_age)
             if source=="RAW" and not any(v is not None for v in values) and proxy_provider is not None:
                 provenance="MEAS:"+str(proxy_provider)+":STATUS_proxy"
@@ -325,6 +329,7 @@ def reported_drift_proxy(rows, status_points, state, args):
 
 
 def analyze(rows, args, state, scope):
+    scope=(scope,tuple(sorted({r.get("native_segment","") for r in rows if r["kind"]=="STATUS"})))
     if state.get("scope")!=scope:
         state.clear()
         state["scope"]=scope
@@ -365,6 +370,11 @@ def analyze(rows, args, state, scope):
         if name in state and state[name]["identity"]!=identity:
             state.pop(name)
         s=state.setdefault(name,{"identity":identity,"origin":points[0][0],"baseline_train":[],"baseline":None,"train":[],"models":None,"provenance":None})
+        if "last_anchor" in s:
+            gap=signed_delta(points[0][0],s["last_anchor"])/1000
+            if gap<=0 or gap>args.max_anchor_gap_s:
+                state.pop(name);info["status"]="CrossBlockAnchorGap";continue
+        s["last_anchor"]=points[-1][0]
         elapsed=signed_delta(points[0][0],s["origin"])/1000
         if elapsed<0:
             state.pop(name);info["status"]="CounterCycleUnresolved";continue
@@ -372,10 +382,13 @@ def analyze(rows, args, state, scope):
             s["baseline_train"].append((points,x,y,elapsed))
             if len(s["baseline_train"])>=args.train_blocks:
                 s["baseline"]=fit_blocks(s["baseline_train"],0,0.,args.max_condition)
+                s["time_baseline"]=fit_blocks(s["baseline_train"],0,0.,args.max_condition,True)
                 s["baseline_train"].clear()
                 info["frozen_all_available_constant"]=s["baseline"]
+                info["frozen_all_available_time"]=s["time_baseline"]
         else:
             info["all_available_constant_validation"]=validate_block(s["baseline"],points,x,y)
+            info["all_available_time_validation"]=validate_block(s["time_baseline"],points,x,y,elapsed)
         if len(thermal)!=len(points) or len({p[4] for p in points})!=1:
             info["thermal_status"]="MissingOrMixedTemperature"
             continue
@@ -383,6 +396,7 @@ def analyze(rows, args, state, scope):
             s["provenance"]=points[0][4]
         if s["provenance"]!=points[0][4]:
             info["thermal_status"]="TemperatureSourceChanged"
+            s["provenance"]=points[0][4];s["train"]=[];s["models"]=None
             continue
         if s["models"] is None:
             s["train"].append((points,x,y,elapsed))

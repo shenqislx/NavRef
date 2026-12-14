@@ -465,6 +465,9 @@ TEST(ClockAssessment, ReceiverTimebaseExport) {
     EXPECT_TRUE(rs[2].at("gpst_ns").empty());
     EXPECT_EQ(rs[0].at("rawx_clock_reset"),"0");
     EXPECT_EQ(rs[2].at("record_index"),"0");
+    EXPECT_EQ(rs[2].at("native_acceptance"),"Accepted");
+    EXPECT_EQ(rs[2].at("calibrated_segment"),"0");
+    EXPECT_EQ(rs[2].at("native_unwrapped_tick"),"1010");
 }
 
 /**
@@ -509,6 +512,28 @@ TEST(ClockAssessment, RawTemperatureExport) {
 TEST(ClockAssessment, TimebaseRejectsReorder) {
     Capture o;
     EXPECT_THROW(static_cast<void>(o.run(meas(100,100),10,true)),std::invalid_argument);
+}
+
+/**
+ * @brief Preserve but exclude rejected RAW tag from accepted timebase evidence.
+ */
+TEST(ClockAssessment, RejectedRawTimebaseTag) {
+    Capture o;o.run(raw(1000)+raw(1384)+raw(1300),0,true);
+    const auto rs=rows(o.timebase.str());ASSERT_EQ(rs.size(),3u);
+    EXPECT_EQ(rs[2].at("native_acceptance"),"Rejected");
+    EXPECT_TRUE(rs[2].at("native_unwrapped_tick").empty());
+}
+
+/**
+ * @brief One early missing interval must not bias nominal cadence initialization.
+ */
+TEST(ClockAssessment, RobustGapCadence) {
+    std::string bytes=raw(1000);
+    unsigned tick=1000;
+    for(unsigned i=0;i<8;++i){tick+=i==3?1152:384;bytes+=raw(tick);}
+    tick+=1152;bytes+=raw(tick);
+    Capture o;const auto r=o.run(bytes);
+    EXPECT_EQ(r.raw_epoch_gaps,1u);EXPECT_EQ(r.raw_missing_epochs_candidate,2u);
 }
 
 }

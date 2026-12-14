@@ -157,3 +157,5 @@ The summary distinguishes reader/decode cleanliness from unsupported semantic co
 ## Multi-clock model revision (schema 5)
 
 The schema 4 timebase proposal above is superseded by [multi-clock system identification](multi-clock-identification.md). Independent relative drift, thermal features, RAW temperature/tags and multiple closure hypotheses are now explicit. Use the schema 5 commands and do not assume common oscillator drift.
+
+Review follow-up uses timebase CSV schema 3 with native acceptance, independent calibrated/SPEED counter segments and six closure hypotheses. See the model document for grid alias rejection, temperature interpolation and time-trend comparison.

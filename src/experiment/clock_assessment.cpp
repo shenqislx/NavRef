@@ -800,7 +800,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                 if(startup&&x.milliseconds_since_startup<*startup&&
                    kMod-*startup+x.milliseconds_since_startup>10000)a.cut(offset,"startup_backward");
                 startup=x.milliseconds_since_startup;a.status(x,offset);
-                if(out.timebase)time_row(offset,"STATUS",{"","","","",std::to_string(x.itow_ms),std::to_string(x.milliseconds_since_startup),"",x.week_set&&x.tow_set&&x.measurement_time.native_tick?"1":"0","","",""});
+                if(out.timebase)time_row(offset,"STATUS",{"","","","",std::to_string(x.itow_ms),std::to_string(x.milliseconds_since_startup),"",x.week_set&&x.tow_set&&x.measurement_time.native_tick?"1":"0","","",""},{"0","","","","","",std::to_string(a.uptime.segment)});
             } else if(is_nav_clock(f)) {
                 const auto x=decode_nav_clock(f,receiver_id,source_id);++a.result.clock_frames;
                 if(out.timebase)time_row(offset,"CLOCK",{"","","","",std::to_string(x.itow_ms),"","",x.measurement_time.native_tick?"1":"0",std::to_string(x.clock_bias_ns),std::to_string(x.clock_drift_nsps),""},{"0","","","",std::to_string(x.time_accuracy_ns),std::to_string(x.frequency_accuracy_psps),""});
@@ -832,7 +832,7 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                     for(std::size_t k=0;k<tags.size();++k){
                         const auto& z=tags[k];
                         time_row(offset,"RAW",{"",std::to_string(z.mask),std::to_string(z.tag),"","","","","1","","",""},
-                            {std::to_string(k),z.temperature?std::to_string(*z.temperature):"",z.celsius?std::to_string(*z.celsius):"","","","",std::to_string(z.segment),z.accepted?"Accepted":"Rejected",z.mask?std::to_string(z.unwrapped):"","","",""});
+                            {std::to_string(k),z.temperature?std::to_string(*z.temperature):"",z.celsius?std::to_string(*z.celsius):"","","","",std::to_string(z.segment),z.accepted?"Accepted":"Rejected",z.mask&&z.accepted?std::to_string(z.unwrapped):"","","",""});
                     }
                 } else if(const auto* m=std::get_if<EsfMeas>(&x.payload)) {
                     ++a.result.meas_frames;a.providers.insert(m->provider_id);
@@ -855,16 +855,18 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                     }
                     if(out.timebase){
                         std::string segments;
+                        std::map<unsigned,std::uint64_t> axis_segments;
                         for(const auto& v:m->measurements)if(axis(v.sensor_type)&&v.compatibility==EsfTypeCompatibility::Supported){
                             const auto it=a.domains.find(a.name(label,v.data_type));
-                            if(it!=a.domains.end())segments+=std::to_string(v.data_type)+":"+std::to_string(it->second.segment)+";";
+                            if(it!=a.domains.end())axis_segments[v.data_type]=it->second.segment;
                         }
+                        for(const auto& [type,seg]:axis_segments)segments+=std::to_string(type)+":"+std::to_string(seg)+";";
                         const auto group=label+":"+std::to_string(mask)+(speed?":speed":":meas");
                         const auto [ns,na,nu]=track(group+":native",m->time_tag);
                         std::string cs,ca,cu;
                         if(m->calibrated_time_tag_ms)std::tie(cs,ca,cu)=track(group+":calib",*m->calibrated_time_tag_ms);
                         segments+=ns;
-                        time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""},{"0",temperature?std::to_string(*temperature):"",celsius?std::to_string(*celsius):"","","","",segments,accepted?na:"Rejected",nu,cs,ca,cu});
+                        time_row(offset,speed?"SPEED":"MEAS",{std::to_string(m->provider_id),std::to_string(mask),std::to_string(m->time_tag),m->calibrated_time_tag_ms?std::to_string(*m->calibrated_time_tag_ms):"","","","",m->calibrated_time_tag_ms?"1":"0","","",speed?std::to_string(*speed):""},{"0",temperature?std::to_string(*temperature):"",celsius?std::to_string(*celsius):"","","","",segments,accepted?na:"Rejected",accepted&&na=="Accepted"?nu:"",cs,ca,ca=="Accepted"?cu:""});
                     }
                 }
             }

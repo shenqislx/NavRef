@@ -181,7 +181,7 @@ def closure(rows, statuses, gap_s, increment_tol):
         if prev_status is not None:
             dg=int(r["itow_ms"])-int(prev_status["itow_ms"])
             du=signed_delta(int(r["startup_ms"]),int(prev_status["startup_ms"]))
-            if dg<=0 or du<=0 or abs(dg-du)>increment_tol:
+            if dg<=0 or du<=0 or abs(dg-du)>increment_tol or r.get("native_segment","")!=prev_status.get("native_segment",""):
                 bad_offsets.append(int(r["byte_offset"]))
         prev_status=r
     bad_offsets.sort()
@@ -275,7 +275,7 @@ def group_relations(rows, speed):
     offsets = [int(r["byte_offset"]) for r in speed]
     groups = defaultdict(lambda: {"previous": [], "next": []})
     for r in rows:
-        if r["kind"]!="MEAS" or r["time_valid"]!="1":
+        if r["kind"]!="MEAS" or r["time_valid"]!="1" or r.get("native_acceptance","Accepted")!="Accepted" or r.get("calibrated_acceptance","Accepted")!="Accepted":
             continue
         i = bisect_right(offsets, int(r["byte_offset"]))
         tag = int(r["calib_ms"])
@@ -294,7 +294,8 @@ def assess_block(rows, week, key, models, args):
     status_unique = unique_by(status_all, lambda r: int(r["itow_ms"]))
     statuses = {t:r for t,r in status_unique.items() if r["time_valid"]=="1"}
     match = nearest_unique_rawx(raw,statuses,args.rawx_status_tolerance_ms) if week is not None else {}
-    valid_status_sequence = len(status_all)==len(statuses) and all(
+    status_segments={r.get("native_segment","") for r in status_all}
+    valid_status_sequence = len(status_segments)==1 and len(status_all)==len(statuses) and all(
         0 < int(b["itow_ms"])-int(a["itow_ms"]) and
         abs((int(b["itow_ms"])-int(a["itow_ms"]))-signed_delta(int(b["startup_ms"]),int(a["startup_ms"])))<=args.increment_tolerance_ms
         for a,b in zip(status_all,status_all[1:]))
@@ -312,13 +313,13 @@ def assess_block(rows, week, key, models, args):
               "providers":[]}
     # Scope model references to one evidence segment and inferred GPS week, no reuse across reset.
     # Keep only current segment models in memory.
-    scope = (key,week)
+    scope = (key,week,tuple(sorted(status_segments)))
     if models.get("scope") != scope:
         models.clear()
         models["scope"] = scope
     for p in providers:
         selected = [r for r in rows if r["provider"]==p and r["kind"]=="SPEED"]
-        speed = [r for r in selected if r["time_valid"]=="1" and r.get("calibrated_acceptance","Accepted")=="Accepted"]
+        speed = [r for r in selected if r["time_valid"]=="1" and r.get("native_acceptance","Accepted")=="Accepted" and r.get("calibrated_acceptance","Accepted")=="Accepted"]
         # Native equal tags can belong to distinct messages; exclude ambiguous duplicate SPEED tags.
         uniq = unique_by(speed,lambda r:int(r["calib_ms"]))
         speed = [r for r in speed if int(r["calib_ms"]) in uniq]
@@ -327,7 +328,7 @@ def assess_block(rows, week, key, models, args):
                 "speed_step_ticks":stats([signed_delta(int(b["native_tag"]),int(a["native_tag"])) for a,b in zip(speed,speed[1:])]),
                 "groups_relative_to_speed":group_relations([r for r in rows if r["provider"]==p],speed),
                 "hypotheses":[]}
-        segments={r.get("calibrated_segment","") for r in speed}
+        segments={(r.get("calibrated_segment",""),r.get("native_segment","")) for r in speed}
         segment=next(iter(segments)) if len(segments)==1 else None
         for shift in range(-args.epoch_search,args.epoch_search+1):
             pairs,rejected,association,period = speed_candidates(speed,raw,match,shift,args.increment_tolerance_ms)
@@ -349,13 +350,15 @@ def assess_block(rows, week, key, models, args):
                 if elapsed<=0 or jump>min(period/4,args.increment_tolerance_ms+0.2*elapsed):
                     association="CrossBlockAliasOrDriftUnresolved";eligible=False
                     models[(p,shift,"invalid")]=True
-            if models.get((p,shift,"invalid")): eligible=False
+            if models.get((p,shift,"invalid")):
+                eligible=False
+                association="CrossBlockAliasOrDriftUnresolved"
             if eligible: models[(p,shift,"last")]=(pairs[-1][3],pairs[-1][0])
             # Fixed offsets from first eligible block; do not use the same block for validation.
             mode = "InsufficientCoverage"
             holdout = {"n":0}
             affine_holdout = {"n":0}
-            affine = offset_affine(pairs)
+            affine = offset_affine(pairs) if eligible else None
             if k in models and eligible:
                 mode = "HeldOutCandidate"
                 holdout = stats([signed_delta(v,models[k]) for v in c])
@@ -398,7 +401,10 @@ def main():
     models={}
     count=0
     with a.input.open(newline="",encoding="utf-8") as src, (a.output/"timebase_blocks.jsonl").open("w") as dst:
-        for key,week,rows in blocks(csv.DictReader(src),a.block_seconds,a.max_rows):
+        reader=csv.DictReader(src)
+        if not {"native_acceptance","calibrated_acceptance","calibrated_segment","native_segment"}<=set(reader.fieldnames or []):
+            raise ValueError("requires timebase schema 3")
+        for key,week,rows in blocks(reader,a.block_seconds,a.max_rows):
             row=assess_block(rows,week,key,models,a)
             dst.write(json.dumps(row,allow_nan=False)+"\n")
             count+=1
