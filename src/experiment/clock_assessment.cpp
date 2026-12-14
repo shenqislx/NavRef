@@ -335,6 +335,21 @@ struct Assessment {
      */
     std::string name(const std::string& domain,unsigned type) const {return domain.find(":type:")!=std::string::npos?domain:domain+":type:"+std::to_string(type);}
     /**
+     * @brief Retain bounded examples of repetitive short MEAS details, but count every row.
+     * @param kind Detail category.
+     * @param label Stream.
+     * @param samples Sample or pair count.
+     * @param offset Original first offset.
+     * @return Whether to export this detail row.
+     */
+    bool detail_allowed(const char* kind,const std::string& label,std::uint64_t samples,std::uint64_t offset) {
+        if(label.rfind("MEAS:",0)!=0||samples>=30)return true;
+        auto& count=event_counts[{kind,label}];
+        if(!count.n)count.first=offset;
+        ++count.n;count.last=offset;
+        return samples>=2&&count.n<=kEventExamples;
+    }
+    /**
      * @brief Flush one window and independent phase residual statistics.
      * @param label Stream.
      * @param d Domain.
@@ -344,7 +359,7 @@ struct Assessment {
      */
     void flush_window(const std::string& label,const Domain& d,Evidence& e,Window& w,unsigned seconds) {
         if(!w.first)return;
-        if(label.rfind("MEAS:",0)==0&&w.reg.n<2){++result.suppressed_short_windows;w={};return;}
+        const bool export_detail=detail_allowed("short_window",label,w.reg.n,w.first->offset);
         const auto& f=*w.first;const auto& l=*w.last;
         const double span=double(l.gpst-f.gpst)/kNs;
         const bool rate=w.reg.usable()&&w.reg.slope()>0;
@@ -352,10 +367,12 @@ struct Assessment {
         auto prefix=[&](std::ostream& o) {
             quote(o,label);o<<','<<generation<<','<<d.segment<<','<<evidence_generation<<','<<seconds<<','<<w.bucket;
         };
+        if(export_detail){
         auto& o=out.windows;prefix(o);
         o<<','<<w.reg.n<<','<<f.gpst<<','<<l.gpst<<','<<f.tick<<','<<l.tick<<','<<f.offset<<','<<l.offset<<','<<span<<',';
         if(span>0&&l.tick>f.tick)o<<double(l.tick-f.tick)/span;
         o<<',';w.reg.write(o);o<<','<<w.reg.max_gap<<','<<w.coverage()<<','<<adequate<<'\n';
+        } else ++result.suppressed_short_windows;
         if(rate)++result.rate_windows;
         if(w.phase.n) {
             auto& v=out.validation;prefix(v);v<<','<<f.gpst<<','<<l.gpst<<','<<span<<',';w.phase.write(v);
@@ -376,7 +393,7 @@ struct Assessment {
     void close_evidence(const std::string& label,const Domain& d,Axis& a,const std::string& reason) {
         auto& e=a.evidence;
         for(std::size_t i=0;i<kWindows.size();++i)flush_window(label,d,e,e.windows[i],kWindows[i]);
-        if(e.origin&&label.rfind("MEAS:",0)==0&&e.training.reg.n<2)++result.suppressed_short_models;
+        if(e.origin&&!detail_allowed("short_model",label,e.training.reg.n,e.origin->offset))++result.suppressed_short_models;
         else if(e.origin) {
             const auto& t=e.training;
             const bool sufficient=t.reg.dense()&&t.coverage()>=kMinCoverage&&t.reg.slope()>0;
@@ -406,11 +423,11 @@ struct Assessment {
         for(std::size_t i=0;i<6;++i) {
             auto& a=d.axes[i];if(!a.n)continue;
             const auto stream=name(label,d.types[i]);close_evidence(stream,d,a,reason);
-            if(label!="RAW"&&a.n<2){++result.suppressed_short_segments;continue;}
+            if(a.cadence.n)++(label=="RAW"?result.raw_cadence_segments:result.meas_cadence_segments);
+            if(!detail_allowed("short_segment",stream,a.n,a.first_offset)){++result.suppressed_short_segments;continue;}
             auto& o=out.segments;quote(o,stream);o<<','<<generation<<','<<d.segment<<',';quote(o,d.reason);
             o<<','<<a.first_offset<<','<<a.last_offset<<','<<a.first_tick<<','<<a.last_tick<<','<<a.n<<','<<a.duplicates<<','<<d.wraps<<',';
             a.cadence.write(o);o<<'\n';
-            if(a.cadence.n)++(label=="RAW"?result.raw_cadence_segments:result.meas_cadence_segments);
         }
         const auto next=d.segment+(d.counter.last?1:0);d={};d.segment=next;d.reason=reason;
     }

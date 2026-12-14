@@ -263,7 +263,7 @@ void write_clock_assessment_summary(const std::filesystem::path& destination,con
     const bool clean=!r.decode_failures&&!s.discarded_bytes&&!s.checksum_failures&&!s.truncated_candidates&&
         !s.oversized_candidates&&!s.invalid_nmea_candidates;
     const Json value{{"schema_version",3},{"input",input_json(input,true)},{"build",build_identity()},
-        {"receiver_id",receiver_id},{"sync_status","Unresolved"},{"basic_coverage",r.basic_coverage},{"reader_clean",clean},
+        {"receiver_id",receiver_id},{"sync_status","Unresolved"},{"basic_coverage",r.basic_coverage},{"reader_clean",clean},{"meas_reconstruction_complete",!r.meas_late_dropped&&!r.meas_buffer_overflows},
         {"rawx_frames",r.rawx_frames},{"rawx_timed",r.rawx_timed},{"status_frames",r.status_frames},
         {"status_valid",r.status_valid},{"nav_clock_frames",r.clock_frames},{"raw_frames",r.raw_frames},
         {"meas_frames",r.meas_frames},{"decode_failures",r.decode_failures},{"global_boundaries",r.global_boundaries},{"evidence_boundaries",r.evidence_boundaries},
@@ -286,7 +286,7 @@ void write_clock_assessment_summary(const std::filesystem::path& destination,con
             {"raw_wrap_max_step_ticks",1000000},{"meas_and_status_wrap_max_step_ticks",10000},
             {"max_meas_providers",32},{"minimum_heldout_window_span_s",540},
             {"minimum_training_span_s",540},{"minimum_pairs",30},{"maximum_anchor_gap_s",10},
-            {"minimum_anchor_coverage",0.9},{"raw_reorder_ticks",128},{"meas_strict_reject_ticks",2},{"meas_reorder_ticks",r.meas_reorder_ticks},{"meas_buffer_cap_per_axis",1024},{"calibrated_window_messages",65536},{"event_examples_per_key",16},
+            {"minimum_anchor_coverage",0.9},{"raw_reorder_ticks",128},{"meas_strict_reject_ticks",2},{"meas_reorder_ticks",r.meas_reorder_ticks},{"meas_buffer_cap_per_axis",1024},{"calibrated_window_messages",65536},{"event_examples_per_key",16},{"short_meas_detail_threshold",30},
             {"uptime_increment_difference_limit_ms",10}}},
         {"notes","NAV-CLOCK optional. Basic coverage means at least one independent diagnostic capability, not overlapping evidence or sync readiness. ValidatedCoverage means sufficient held-out sample coverage, not residual accuracy. File-order regression and phase residuals are not physical sample alignment. IID slope errors are conditional estimates. MEAS per-axis counters are not a shared unwrapped timebase. Optional reorder is native cadence only. Calibration comparisons use raw numeric tag differences, no fit across resets. No calibrated mapping."}};
     write_json(destination,value);

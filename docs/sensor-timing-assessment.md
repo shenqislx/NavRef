@@ -94,3 +94,31 @@ Linux/WSL (GNU time):
     du -sh clock-full
 
 Record elapsed time, maximum RSS, input size and output size; throughput = input bytes / elapsed seconds (including hashing). On macOS use /usr/bin/time -l. Compare equivalent short and long slices and a full log on the same machine; no RSS or throughput measurement is claimed by the generated-stream unit test. The real 3.1 GB recording remains local to the user. Do not optimize the reader or parallelize without measurements.
+
+## Phase 1.8b2a refinement: sequence reconstruction (schema 3)
+
+The full-log run on `655fbc2` read 3,252,092,326 bytes in 151.50 s, peak RSS 5.4 MB. The user reported 10,427,429 equal MEAS/calibTtag pairs, millions of discontinuity rows, 5.5 GB output and one checksum-valid ESF-MEAS length error at byte 145358540. These are the previous run's measurements, not results of schema 3.
+
+Run the same file to a new directory first, with no reordering:
+
+    navref clock-assess --input recording.ubx --output-dir clock-full-v3 --receiver-id f9k
+
+MEAS continuity is now per provider/type, independently unwrapped (not a common absolute cycle). RAW retains its candidate shared counter. The new `meas_sequence.csv` reports wire-order counters, backward-step and high-water-lag log2 histograms, candidate wraps, duplicates, and recovery distance in selected-stream record counts. Scope ALL mixes providers, provider scope mixes axes, type and six-axis mask scopes separate channels; flag-bit scopes are marginal counts. Recovery and wraps are candidate diagnostics, particularly when clocks are mixed. Use same-axis high-water lag and recovery to choose a reorder horizon; do not choose from aggregate mixed-axis depth alone. The former 2-tick rejection policy is retained in default mode. All same-axis boundary and rejected-tag counts remain visible.
+
+Optional `--meas-reorder-ticks N` (1–10000 native ticks) enables a bounded per-axis watermark queue, at most 1024 pending records/axis. It replays sorted tags for native cadence only and disables MEAS/RAWX regression evidence because delayed processing does not establish a simultaneous epoch. Late arrivals beyond the horizon are counted/rejected, overflow emits the oldest pending sample and marks reconstruction incomplete; receiver restart/integrity cuts drain and reset queues. Exit 3 if rejected samples or buffer overflow occur. A backward jump beyond the horizon is not silently interpreted as a physical reset. With no opt-in, strict per-axis segmentation remains the baseline. Never compare independently unwrapped axes as a verified common timebase.
+
+`calibrated_tag_fit.csv` now contains raw numeric comparison aggregates, not discontinuity fits. Per-provider totals per integrity generation and fixed windows of 65,536 paired messages report counts/equal/different, min/max raw tags and numeric difference statistics; subtracting raw numeric tags does not assume common units or resolve wraps. No slope is claimed by this aggregate. A nonzero difference warrants targeted short-slice analysis. The legacy file name is kept, schema changed. `clock_event_summary.csv` counts every event/detail key and reports first/last reported offsets. High-frequency detail events retain at most 16 examples per key; integrity/evidence boundaries and decode failures remain individually logged. MEAS detail rows with fewer than 30 samples/pairs keep at most 16 examples per stream/category (singletons omitted); omissions counted in summary, so output reduction does not imply better continuity. ESF decode failures retain up to 16 bounded payload excerpts (first 64 bytes) plus actual offset and payload length; no relaxation of the strict decoder. The summary separates reader integrity from incomplete reconstruction.
+
+### Exploratory short-slice association
+
+Use sensor-audit on a short, continuous byte slice (offsets below are relative to the audited input). Inspect sensor_samples.csv for the actual clock domain names and choose a single provider and axis. With NumPy/SciPy installed, for example:
+
+    python tools/analyze_clock_slice.py sensor --audit audit-slice --output axis-z --start-offset 0 --end-offset 20000000 --raw-domain f9k:esf_raw_sensor --meas-domain f9k:esf_meas_provider:7 --axis 5 --raw-rate 42726 --meas-rate 1000
+
+Example rates/provider must be replaced with observed values. The script rejects same-axis backward tags/conflicting duplicates and excessive sample counts; each series uses its own first tag as origin. It computes windowed normalized correlation over candidate lags on a common grid, with no interpolation across >3 nominal intervals, and a candidate nearest-axis exact-bit comparison, scale/bias and PSD/coherence on the longest contiguous overlap. A grid-resampled PSD is exploratory (interpolation and aliasing may affect it); correlation and the selected lag cannot establish physical sample identity, common clock zero, or absolute time offset. The best peak is selected on the same data, not independent validation. Use separate slices and dynamic excitation to validate a candidate.
+
+On a slice with NAV-CLOCK, use the audit's exact-iTOW NAV-STATUS associations:
+
+    python tools/analyze_clock_slice.py clock --audit audit-slice --output clock-relation --start-offset 0 --end-offset 20000000
+
+The script compares the change in iTOW-startup_ms, integrated NAV-CLOCK drift and reported bias change within contiguous confirmed segments. It exports both possible drift sign comparisons without choosing a correction sign. Gaps, week rollover, restart and missing/ambiguous status associations split the comparison. No RAWX or sensor GPST mapping is produced. Short-slice tools are separate from the bounded-memory C++ command; sample cap is explicit.
