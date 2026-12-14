@@ -198,6 +198,8 @@ def affine_residual(pairs, model):
     """Evaluate frozen model only within its candidate counter cycle."""
     if not model:
         return {"n":0}
+    if any(signed_delta(v[3],model["origin_startup_ms"])<0 for v in pairs):
+        return {"n":0,"status":"CounterCycleUnresolved"}
     return stats([signed_delta(v[0],model["origin_C_ms"])-model["intercept_relative_ms"]-
                   model["relative_drift_ppm"]*signed_delta(v[3],model["origin_startup_ms"])/1e6 for v in pairs])
 
