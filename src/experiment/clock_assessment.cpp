@@ -12,6 +12,8 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <sstream>
+#include <vector>
 
 namespace navref::experiment {
 namespace {
@@ -229,9 +231,71 @@ struct PairFit {
         }
     }
 };
-struct CalibrationState {
-    PairFit segment,window;
-    std::uint64_t bucket{0};
+constexpr std::uint64_t kTagWindow=65536;
+constexpr std::size_t kBufferCap=1024;
+constexpr std::uint64_t kEventExamples=16;
+struct TagStats {
+    std::uint64_t n{0},equal{0},different{0},first_offset{0},last_offset{0};
+    Moments difference;
+    std::optional<std::uint32_t> min_x,max_x,min_y,max_y;
+    /**
+     * @brief Compare raw paired tags without an ordering or unit assumption.
+     * @param x Native timeTag.
+     * @param y Calibrated tag.
+     * @param offset Wire location.
+     */
+    void add(std::uint32_t x,std::uint32_t y,std::uint64_t offset) {
+        if(!n){first_offset=offset;min_x=max_x=x;min_y=max_y=y;}
+        ++n;last_offset=offset;equal+=x==y;different+=x!=y;
+        min_x=std::min(*min_x,x);max_x=std::max(*max_x,x);
+        min_y=std::min(*min_y,y);max_y=std::max(*max_y,y);
+        difference.add(double(y)-double(x));
+    }
+};
+struct CalibrationState {TagStats total,window;std::uint64_t index{0};};
+struct OrderStats {
+    std::optional<std::uint32_t> previous,high;
+    std::uint64_t n{0},backwards{0},wraps{0},duplicates{0},first_offset{0},last_offset{0};
+    std::uint64_t recovery_start{0},unrecovered{0};
+    std::array<std::uint64_t,33> buckets{};
+    Moments depth,recovery,highwater_lag;
+    std::array<std::uint64_t,33> highwater_buckets{};
+    /**
+     * @brief Record wire order independently of any reconstruction.
+     * @param tick Native counter.
+     * @param offset Wire location.
+     */
+    void add(std::uint32_t tick,std::uint64_t offset) {
+        if(!n){first_offset=offset;high=tick;}
+        ++n;last_offset=offset;
+        // A small modular forward step near endpoints is a candidate wrap, not a reset.
+        if(previous&&tick<*previous&&kMod-*previous+tick<=10000) {
+            ++wraps;if(recovery_start){++unrecovered;recovery_start=0;}high=tick;
+        } else if(previous&&tick<*previous) {
+            ++backwards;const auto d=std::uint64_t(*previous)-tick;
+            unsigned b=0;for(auto v=d;v>1;v>>=1)++b;
+            ++buckets[b];depth.add(double(d));
+            if(!recovery_start)recovery_start=n;
+        } else if(previous&&tick==*previous)++duplicates;
+        if(tick<*high) {
+            const auto lag=std::uint64_t(*high)-tick;
+            unsigned b=0;for(auto v=lag;v>1;v>>=1)++b;
+            ++highwater_buckets[b];highwater_lag.add(double(lag));
+        }
+        if(tick>=*high) {
+            if(recovery_start&&n>recovery_start){recovery.add(double(n-recovery_start));recovery_start=0;}
+            high=tick;
+        }
+        previous=tick;
+    }
+};
+struct EventCount {std::uint64_t n{0},first{0},last{0};};
+struct Pending {EsfSensorWord word;std::uint32_t raw;std::uint64_t offset;};
+struct Reorder {
+    std::optional<std::uint32_t> high_raw;
+    std::uint64_t high{0};
+    std::optional<std::uint64_t> emitted;
+    std::multimap<std::uint64_t,Pending> pending;
 };
 struct Assessment {
     ClockAssessmentOutputs out;
@@ -242,6 +306,10 @@ struct Assessment {
     std::optional<std::int64_t> gpst;
     std::uint64_t last_rawx_offset{0},seq{0},generation{0},evidence_generation{0};
     PairFit uptime;
+    OrderStats all_meas;
+    std::map<std::string,OrderStats> order;
+    std::map<std::pair<std::string,std::string>,EventCount> event_counts;
+    std::map<std::string,Reorder> reorder;
 
     /**
      * @brief Emit event provenance.
@@ -250,6 +318,12 @@ struct Assessment {
      * @param detail Detail.
      */
     void event(std::uint64_t offset,const std::string& kind,const std::string& detail) {
+        auto& count=event_counts[{kind,detail}];
+        if(!count.n)count.first=offset;
+        ++count.n;count.last=offset;
+        if(count.n>kEventExamples&&kind!="boundary"&&kind!="evidence_boundary"&&kind!="decode_failure"){
+            ++result.suppressed_events;return;
+        }
         out.events<<offset<<','<<generation<<','<<evidence_generation<<',';quote(out.events,kind);
         out.events<<',';quote(out.events,detail);out.events<<'\n';
     }
@@ -259,7 +333,22 @@ struct Assessment {
      * @param type Original type ID.
      * @return Stream label.
      */
-    std::string name(const std::string& domain,unsigned type) const {return domain+":type:"+std::to_string(type);}
+    std::string name(const std::string& domain,unsigned type) const {return domain.find(":type:")!=std::string::npos?domain:domain+":type:"+std::to_string(type);}
+    /**
+     * @brief Retain bounded examples of repetitive short MEAS details, but count every row.
+     * @param kind Detail category.
+     * @param label Stream.
+     * @param samples Sample or pair count.
+     * @param offset Original first offset.
+     * @return Whether to export this detail row.
+     */
+    bool detail_allowed(const char* kind,const std::string& label,std::uint64_t samples,std::uint64_t offset) {
+        if(label.rfind("MEAS:",0)!=0||samples>=30)return true;
+        auto& count=event_counts[{kind,label}];
+        if(!count.n)count.first=offset;
+        ++count.n;count.last=offset;
+        return samples>=2&&count.n<=kEventExamples;
+    }
     /**
      * @brief Flush one window and independent phase residual statistics.
      * @param label Stream.
@@ -270,6 +359,7 @@ struct Assessment {
      */
     void flush_window(const std::string& label,const Domain& d,Evidence& e,Window& w,unsigned seconds) {
         if(!w.first)return;
+        const bool export_detail=detail_allowed("short_window",label,w.reg.n,w.first->offset);
         const auto& f=*w.first;const auto& l=*w.last;
         const double span=double(l.gpst-f.gpst)/kNs;
         const bool rate=w.reg.usable()&&w.reg.slope()>0;
@@ -277,10 +367,12 @@ struct Assessment {
         auto prefix=[&](std::ostream& o) {
             quote(o,label);o<<','<<generation<<','<<d.segment<<','<<evidence_generation<<','<<seconds<<','<<w.bucket;
         };
+        if(export_detail){
         auto& o=out.windows;prefix(o);
         o<<','<<w.reg.n<<','<<f.gpst<<','<<l.gpst<<','<<f.tick<<','<<l.tick<<','<<f.offset<<','<<l.offset<<','<<span<<',';
         if(span>0&&l.tick>f.tick)o<<double(l.tick-f.tick)/span;
         o<<',';w.reg.write(o);o<<','<<w.reg.max_gap<<','<<w.coverage()<<','<<adequate<<'\n';
+        } else ++result.suppressed_short_windows;
         if(rate)++result.rate_windows;
         if(w.phase.n) {
             auto& v=out.validation;prefix(v);v<<','<<f.gpst<<','<<l.gpst<<','<<span<<',';w.phase.write(v);
@@ -301,7 +393,8 @@ struct Assessment {
     void close_evidence(const std::string& label,const Domain& d,Axis& a,const std::string& reason) {
         auto& e=a.evidence;
         for(std::size_t i=0;i<kWindows.size();++i)flush_window(label,d,e,e.windows[i],kWindows[i]);
-        if(e.origin) {
+        if(e.origin&&!detail_allowed("short_model",label,e.training.reg.n,e.origin->offset))++result.suppressed_short_models;
+        else if(e.origin) {
             const auto& t=e.training;
             const bool sufficient=t.reg.dense()&&t.coverage()>=kMinCoverage&&t.reg.slope()>0;
             const bool validated=sufficient&&e.holdout_ppm.n>0;
@@ -330,10 +423,11 @@ struct Assessment {
         for(std::size_t i=0;i<6;++i) {
             auto& a=d.axes[i];if(!a.n)continue;
             const auto stream=name(label,d.types[i]);close_evidence(stream,d,a,reason);
+            if(a.cadence.n)++(label=="RAW"?result.raw_cadence_segments:result.meas_cadence_segments);
+            if(!detail_allowed("short_segment",stream,a.n,a.first_offset)){++result.suppressed_short_segments;continue;}
             auto& o=out.segments;quote(o,stream);o<<','<<generation<<','<<d.segment<<',';quote(o,d.reason);
             o<<','<<a.first_offset<<','<<a.last_offset<<','<<a.first_tick<<','<<a.last_tick<<','<<a.n<<','<<a.duplicates<<','<<d.wraps<<',';
             a.cadence.write(o);o<<'\n';
-            if(a.cadence.n)++(label=="RAW"?result.raw_cadence_segments:result.meas_cadence_segments);
         }
         const auto next=d.segment+(d.counter.last?1:0);d={};d.segment=next;d.reason=reason;
     }
@@ -341,32 +435,65 @@ struct Assessment {
      * @brief Close same-message pair fit.
      * @param f Pair state.
      * @param reason Next boundary.
-     * @param provider Optional MEAS provider, absent for uptime.
-     * @param window True for a local calibrated-tag window rather than a segment.
-     * @param parent Owning calibrated candidate segment ID for window rows.
      */
-    void close_pair(PairFit& f,const std::string& reason,std::optional<std::uint16_t> provider={},bool window=false,std::optional<std::uint64_t> parent={}) {
+    void close_pair(PairFit& f,const std::string& reason) {
         if(f.training.n) {
-            auto& o=provider?out.calibrated:out.uptime;
-            if(provider)o<<*provider<<','<<(window?"window":"segment")<<','<<parent.value_or(f.segment)<<',';
+            auto& o=out.uptime;
             o<<generation<<','<<f.segment<<',';quote(o,f.reason);
             o<<','<<f.first_offset<<','<<f.last_offset<<','<<f.x0<<','<<f.y0<<','<<f.training.n<<','<<f.training.last-f.training.first<<','<<f.training.max_gap<<',';
-            if(provider) {
-                f.training.write(o);o<<',';
-                if(f.training.usable()){o<<double(f.y0)+f.training.predict(0)-f.training.slope()*double(f.x0);if(!window)++result.calibrated_fits;}
-                o<<',';f.difference.write(o);o<<','<<f.x.unwrapped<<','<<f.y.unwrapped;
-            } else {
-                if(f.training.usable()){o<<double(f.y0)-double(f.x0)+f.training.predict(0)*1e-6;++result.uptime_fits;}
-                const bool validated=f.training.dense()&&f.holdout_trend.dense();
-                o<<',';f.training.write(o);o<<','<<(validated?"ValidatedCoverage":f.training.dense()?"TrainingOnly":"InsufficientCoverage")<<',';
-                f.holdout.write(o);o<<','<<f.holdout_trend.last-f.holdout_trend.first<<','<<f.holdout_trend.max_gap<<',';
-                if(f.holdout.n)o<<f.holdout.rms();
-                o<<',';f.holdout_trend.write(o);
-                if(validated)++result.uptime_validated;
-            }
+            if(f.training.usable()){o<<double(f.y0)-double(f.x0)+f.training.predict(0)*1e-6;++result.uptime_fits;}
+            const bool validated=f.training.dense()&&f.holdout_trend.dense();
+            o<<',';f.training.write(o);o<<','<<(validated?"ValidatedCoverage":f.training.dense()?"TrainingOnly":"InsufficientCoverage")<<',';
+            f.holdout.write(o);o<<','<<f.holdout_trend.last-f.holdout_trend.first<<','<<f.holdout_trend.max_gap<<',';
+            if(f.holdout.n)o<<f.holdout.rms();
+            o<<',';f.holdout_trend.write(o);
+            if(validated)++result.uptime_validated;
             o<<'\n';
         }
         const auto next=f.segment+(f.training.n?1:0);f={};f.segment=next;f.reason=reason;
+    }
+    /**
+     * @brief Emit an ordering-independent tag comparison aggregate.
+     * @param p Provider ID.
+     * @param s Aggregate.
+     * @param kind Segment or fixed-count window.
+     * @param index Window index.
+     */
+    void tag_row(unsigned p,const TagStats& s,const char* kind,std::uint64_t index) {
+        if(!s.n)return;
+        auto& o=out.calibrated;o<<p<<','<<kind<<','<<generation<<','<<index<<','<<s.first_offset<<','<<s.last_offset
+            <<','<<s.n<<','<<s.equal<<','<<s.different<<','<<*s.min_x<<','<<*s.max_x<<','<<*s.min_y<<','<<*s.max_y<<',';
+        s.difference.write(o);o<<'\n';
+    }
+    /**
+     * @brief Flush aggregate tag comparison windows at an integrity boundary.
+     */
+    void close_tags() {
+        for(auto& [p,s]:calibrated) {
+            tag_row(p,s.window,"window",s.index);tag_row(p,s.total,"generation",0);s={};
+        }
+    }
+    /**
+     * @brief Emit wire-order distributions and recovery statistics.
+     * @param label Scope identity.
+     * @param s Order statistics.
+     */
+    void order_row(const std::string& label,const OrderStats& s) {
+        if(!s.n)return;
+        auto& o=out.sequence;quote(o,label);o<<','<<generation<<','<<s.first_offset<<','<<s.last_offset<<','<<s.n<<','<<s.backwards
+            <<','<<s.duplicates<<','<<s.wraps<<','<<s.unrecovered+(s.recovery_start?1:0)<<',';
+        s.depth.write(o);o<<',';s.recovery.write(o);
+        for(auto n:s.buckets)o<<','<<n;
+        o<<',';s.highwater_lag.write(o);
+        for(auto n:s.highwater_buckets)o<<','<<n;
+        o<<'\n';
+    }
+    /**
+     * @brief Flush sequence diagnostics before an integrity generation change.
+     */
+    void close_order() {
+        order_row("ALL",all_meas);all_meas={};
+        for(auto& [label,s]:order){order_row(label,s);s={};}
     }
     /**
      * @brief Cut cross-clock evidence but retain native sensor counters and cadence.
@@ -388,9 +515,9 @@ struct Assessment {
      */
     void cut(std::uint64_t offset,const std::string& reason) {
         event(offset,"boundary",reason);
+        flush_reorder();
         for(auto& [label,d]:domains)close_domain(label,d,reason);
-        close_pair(uptime,reason);
-        for(auto& [p,s]:calibrated){close_pair(s.window,reason,p,true,s.segment.segment);close_pair(s.segment,reason,p);s.bucket=0;}
+        close_pair(uptime,reason);close_tags();close_order();reorder.clear();
         gpst.reset();last_rawx_offset=offset;++generation;++evidence_generation;++result.global_boundaries;
     }
     /**
@@ -404,7 +531,7 @@ struct Assessment {
     void sensor(const std::string& label,const EsfSensorWord& word,std::uint32_t tick,std::uint64_t offset,std::uint64_t limit) {
         const auto k=axis(word.sensor_type);if(!k||word.compatibility!=EsfTypeCompatibility::Supported)return;
         auto& d=domains[label];const auto step=d.counter.update(tick,kMod,limit,label=="RAW"?128:2);
-        if(step==Step::Reordered){++result.reordered_tags;event(offset,"reordered_tag",label);return;}
+        if(step==Step::Reordered){++result.reordered_tags;if(label!="RAW")++result.meas_late_dropped;event(offset,"reordered_tag",label);return;}
         if(boundary(step)) {
             const char* reason=step==Step::ForwardGap?"forward_gap":"backward_tag";
             close_domain(label,d,reason);d.counter.update(tick,kMod,limit);
@@ -419,7 +546,7 @@ struct Assessment {
             if(a.cadence.n>=8&&dt>5*a.cadence.mean){++result.forward_gaps;event(offset,"axis_long_interval",name(label,word.data_type));}
             a.cadence.add(dt);
         }
-        ++a.n;a.last_tick=u;a.last_offset=offset;
+        ++a.n;a.last_tick=u;a.last_offset=std::max(a.last_offset,offset);a.first_offset=std::min(a.first_offset,offset);
     }
     /**
      * @brief Pair fresh native tags with approximate RAWX time in file order only.
@@ -431,6 +558,8 @@ struct Assessment {
         ++seq;
         for(auto& [label,d]:domains)for(std::size_t k=0;k<6;++k) {
             auto& a=d.axes[k];
+            // Delayed replay is only for native cadence, never RAWX file-order pairing.
+            if(result.meas_reorder_ticks&&label.rfind("MEAS:",0)==0)continue;
             if(!a.n||a.last_offset<last_rawx_offset||(a.paired&&a.last_offset<=a.last_paired_offset))continue;
             a.paired=true;a.last_paired_offset=a.last_offset;
             auto& e=a.evidence;const Endpoint p{t,a.last_tick,a.last_offset,seq};
@@ -485,22 +614,79 @@ struct Assessment {
         if(!m.calibrated_time_tag_ms)return;
         ++result.calibrated_tags;
         if(*m.calibrated_time_tag_ms==m.time_tag)++result.calibrated_equal;else ++result.calibrated_different;
-        auto& state=calibrated[m.provider_id];auto& f=state.segment;
-        auto u=f.x,v=f.y;const auto a=u.update(m.time_tag,kMod,10000),b=v.update(*m.calibrated_time_tag_ms,kMod,10000);
-        if(boundary(a)||boundary(b)) {
-            close_pair(state.window,"tag_discontinuity",m.provider_id,true,f.segment);
-            close_pair(f,"tag_discontinuity",m.provider_id);state.bucket=0;event(offset,"calibrated_boundary",std::to_string(m.provider_id));
-            u={};v={};u.update(m.time_tag,kMod,10000);v.update(*m.calibrated_time_tag_ms,kMod,10000);
-        }
-        if(f.x.last&&f.y.last&&u.unwrapped==f.x.unwrapped&&v.unwrapped==f.y.unwrapped)return;
-        if(a==Step::Wrap||b==Step::Wrap)event(offset,"calibrated_candidate_wrap",std::to_string(m.provider_id));
-        f.x=u;f.y=v;f.add(u.unwrapped,v.unwrapped,offset,false);
-        // calibTtag has documented millisecond units; windowing does not assume timeTag scale.
-        const auto bucket=(v.unwrapped-f.y0)/600000;
-        if(state.window.training.n&&bucket!=state.bucket)close_pair(state.window,"window_end",m.provider_id,true,f.segment);
-        state.bucket=bucket;state.window.x=u;state.window.y=v;
-        state.window.add(u.unwrapped,v.unwrapped,offset,false);
+        auto& s=calibrated[m.provider_id];
+        s.total.add(m.time_tag,*m.calibrated_time_tag_ms,offset);
+        s.window.add(m.time_tag,*m.calibrated_time_tag_ms,offset);
+        if(s.window.n==kTagWindow){tag_row(m.provider_id,s.window,"window",s.index++);s.window={};}
     }
+    /**
+     * @brief Collect raw order at all, provider and provider-axis levels.
+     * @param m MEAS message.
+     * @param offset Wire offset.
+     */
+    void meas_order(const EsfMeas& m,std::uint64_t offset) {
+        all_meas.add(m.time_tag,offset);
+        const auto p="MEAS:"+std::to_string(m.provider_id);
+        order[p].add(m.time_tag,offset);
+        // Type mask and flags are bounded by a fixed diagnostic histogram: type-mask for six inertial axes.
+        unsigned mask=0;
+        for(const auto& v:m.measurements)if(axis(v.sensor_type)&&v.compatibility==EsfTypeCompatibility::Supported) {
+            mask|=1u<<*axis(v.sensor_type);order[name(p,v.data_type)].add(m.time_tag,offset);
+        }
+        order[p+":mask:"+std::to_string(mask)].add(m.time_tag,offset);
+        // Marginal flag-bit counts/order, not an unbounded map of arbitrary flag combinations.
+        for(unsigned bit=0;bit<16;++bit)if(m.flags&(1u<<bit))order[p+":flag_bit:"+std::to_string(bit)].add(m.time_tag,offset);
+    }
+    /**
+     * @brief Emit one sorted pending sample into the native counter.
+     * @param label Per-axis identity.
+     * @param r Buffer.
+     */
+    void emit_pending(const std::string& label,Reorder& r) {
+        const auto it=r.pending.begin();
+        const auto sample=it->second;r.emitted=it->first;r.pending.erase(it);
+        sensor(label,sample.word,sample.raw,sample.offset,10000);
+    }
+    /**
+     * @brief Drain pending samples before a known integrity boundary or EOF.
+     */
+    void flush_reorder() {
+        for(auto& [label,r]:reorder)while(!r.pending.empty())emit_pending(label,r);
+    }
+    /**
+     * @brief Reconstruct MEAS per-axis sequence, optionally with bounded native-tick lookahead.
+     * @param label Per-provider per-axis identity.
+     * @param word Sensor word.
+     * @param tick Native tag.
+     * @param offset Source offset.
+     */
+    void meas_sample(const std::string& label,const EsfSensorWord& word,std::uint32_t tick,std::uint64_t offset) {
+        const auto horizon=result.meas_reorder_ticks;
+        if(!horizon){sensor(label,word,tick,offset,10000);return;}
+        auto& r=reorder[label];
+        if(!r.high_raw){r.high_raw=tick;r.high=kMod+tick;}
+        const auto modular=(std::uint64_t(tick)+kMod-*r.high_raw)%kMod;
+        const auto delta=modular<kMod/2?std::int64_t(modular):std::int64_t(modular)-std::int64_t(kMod);
+        if(delta< -std::int64_t(horizon)) {
+            // A late sample cannot prove reset; a receiver restart or integrity cut resets the buffer.
+            ++result.meas_late_dropped;event(offset,"meas_outside_horizon",label);return;
+        }
+        if(delta>10000) {
+            while(!r.pending.empty())emit_pending(label,r);
+            event(offset,"meas_outside_horizon",label);
+            close_domain(label,domains[label],"forward_gap");++result.sensor_boundaries;++result.forward_gaps;
+            r={};r.high_raw=tick;r.high=kMod+tick;
+        }
+        const auto key=std::uint64_t(std::int64_t(r.high)+(r.high_raw==tick?0:delta));
+        if(r.emitted&&key<*r.emitted){++result.meas_late_dropped;event(offset,"meas_late",label);return;}
+        if(key>r.high){r.high=key;r.high_raw=tick;}
+        r.pending.emplace(key,Pending{word,tick,offset});
+        while(!r.pending.empty()&&r.high-r.pending.begin()->first>=horizon)emit_pending(label,r);
+        if(r.pending.size()>kBufferCap) {
+            ++result.meas_buffer_overflows;event(offset,"meas_buffer_overflow",label);emit_pending(label,r);
+        }
+    }
+
 };
 }
 
@@ -508,19 +694,27 @@ struct Assessment {
  * @brief Run bounded-state clock diagnostics.
  */
 ClockAssessmentResult assess_clocks(std::istream& input,const std::string& receiver_id,
-    const std::string& source_id,ClockAssessmentOutputs out) {
+    const std::string& source_id,ClockAssessmentOutputs out,std::uint32_t meas_reorder_ticks) {
+    if(meas_reorder_ticks>10000)throw std::invalid_argument("MEAS reorder horizon exceeds 10000 native ticks");
     if(receiver_id.empty()||source_id.empty())throw std::invalid_argument("Empty clock assessment identity");
-    std::set<std::ostream*> outputs{&out.segments,&out.windows,&out.uptime,&out.events,&out.models,&out.validation,&out.calibrated};
-    if(outputs.size()!=7)throw std::invalid_argument("Clock assessment outputs must be distinct");
+    std::set<std::ostream*> outputs{&out.segments,&out.windows,&out.uptime,&out.events,&out.models,&out.validation,&out.calibrated,&out.sequence,&out.event_summary};
+    if(outputs.size()!=9)throw std::invalid_argument("Clock assessment outputs must be distinct");
     for(auto* o:outputs){o->imbue(std::locale::classic());*o<<std::setprecision(17);}
     out.segments<<"stream,generation,segment,boundary_reason,first_offset,last_offset,first_tick,last_tick,samples,duplicates,candidate_wraps,interval_count,min_tick,max_tick,mean_tick,stddev_tick\n";
     out.windows<<"stream,generation,segment,evidence_generation,nominal_window_s,window_index,pairs,first_rawx_gpst_ns,last_rawx_gpst_ns,first_sensor_tick,last_sensor_tick,first_sensor_offset,last_sensor_offset,span_s,file_order_rate_ticks_per_s,regression_rate_ticks_per_s,regression_rms_ticks,slope_iid_se_ticks_per_s,max_gap_s,coverage_fraction,adequate_600s_coverage\n";
     out.models<<"stream,generation,segment,evidence_generation,closing_reason,reference_gpst_ns,reference_tick,training_pairs,training_span_s,training_max_gap_s,training_coverage,training_rate_ticks_per_s,training_rms_ticks,slope_iid_se_ticks_per_s,intercept_relative_ticks,fit_status,holdout_count,holdout_min_ppm,holdout_max_ppm,holdout_mean_ppm,holdout_stddev_ppm,phase_count,phase_min_s,phase_max_s,phase_mean_s,phase_stddev_s,phase_rms_s\n";
     out.validation<<"stream,generation,segment,evidence_generation,nominal_window_s,window_index,first_rawx_gpst_ns,last_rawx_gpst_ns,span_s,phase_count,phase_min_s,phase_max_s,phase_mean_s,phase_stddev_s,phase_rms_s,phase_max_abs_s,local_rate_error_ppm,adequate_600s_coverage\n";
     out.uptime<<"generation,segment,boundary_reason,first_offset,last_offset,reference_uptime_ms,reference_itow_ms,training_count,training_span_s,training_max_gap_s,offset_at_reference_ms,offset_slope_ns_per_s,training_rms_ns,slope_iid_se_ns_per_s,fit_status,holdout_count,holdout_min_ns,holdout_max_ns,holdout_mean_ns,holdout_stddev_ns,holdout_span_s,holdout_max_gap_s,holdout_rms_ns,holdout_residual_slope_ns_per_s,holdout_residual_trend_rms_ns,holdout_slope_iid_se_ns_per_s\n";
-    out.calibrated<<"provider,record_kind,parent_segment,generation,segment,boundary_reason,first_offset,last_offset,reference_meas_tick,reference_calib_ms,pairs,meas_span_ticks,max_gap_ticks,calib_ms_per_meas_tick,rms_calib_ms,slope_iid_se_ms_per_tick,intercept_calib_ms,unwrapped_numeric_difference_count,unwrapped_numeric_difference_min,unwrapped_numeric_difference_max,unwrapped_numeric_difference_mean,unwrapped_numeric_difference_stddev,last_meas_unwrapped_tick,last_calib_unwrapped_ms\n";
+    out.calibrated<<"provider,record_kind,generation,window_index,first_offset,last_offset,pairs,equal,different,min_meas_tick,max_meas_tick,min_calib_ms,max_calib_ms,numeric_difference_count,numeric_difference_min,numeric_difference_max,numeric_difference_mean,numeric_difference_stddev\n";
+    out.sequence<<"scope,generation,first_offset,last_offset,records,backwards,duplicates,candidate_wraps,unrecovered,depth_count,depth_min,depth_max,depth_mean,depth_stddev,recovery_count,recovery_min_records,recovery_max_records,recovery_mean_records,recovery_stddev_records";
+    for(unsigned b=0;b<33;++b)out.sequence<<",backstep_log2_"<<b;
+    out.sequence<<",highwater_lag_count,highwater_lag_min,highwater_lag_max,highwater_lag_mean,highwater_lag_stddev";
+    for(unsigned b=0;b<33;++b)out.sequence<<",highwater_lag_log2_"<<b;
+    out.sequence<<'\n';
+    out.event_summary<<"event,detail,count,first_offset,last_offset\n";
     out.events<<"byte_offset,generation,evidence_generation,event,detail\n";
-    Assessment a{out,{}, {}, {}, {}, {},0,0,0,0,{}};UbxReader reader(input);std::uint64_t end=0;
+    Assessment a{out,{}, {}, {}, {}, {},0,0,0,0,{}, {}, {}, {}, {}};
+    a.result.meas_reorder_ticks=meas_reorder_ticks;UbxReader reader(input);std::uint64_t end=0;
     std::optional<std::uint32_t> startup;
     std::set<std::string> observed_streams;
     while(const auto record=reader.next_record()) {
@@ -558,26 +752,37 @@ ClockAssessmentResult assess_clocks(std::istream& input,const std::string& recei
                 } else if(const auto* m=std::get_if<EsfMeas>(&x.payload)) {
                     ++a.result.meas_frames;a.providers.insert(m->provider_id);
                     if(a.providers.size()>32)throw std::runtime_error("Clock assessment supports at most 32 MEAS providers");
-                    a.calibration(*m,offset);
+                    a.calibration(*m,offset);a.meas_order(*m,offset);
                     const auto label="MEAS:"+std::to_string(m->provider_id);
                     for(const auto& v:m->measurements)if(axis(v.sensor_type)&&v.compatibility==EsfTypeCompatibility::Supported){
-                        observed_streams.insert(a.name(label,v.data_type));a.sensor(label,v,m->time_tag,offset,10000);
+                        const auto stream=a.name(label,v.data_type);observed_streams.insert(stream);a.meas_sample(stream,v,m->time_tag,offset);
                     }
                 }
             }
         } catch(const std::invalid_argument& e) {
             ++a.result.decode_failures;a.event(offset,"decode_failure",e.what());
-            if(is_esf(f)){a.cut(offset,"decode_failure");startup.reset();}
+            if(is_esf(f)){
+                std::ostringstream info;info<<"class="<<unsigned(f.id.message_class)<<";id="<<unsigned(f.id.message_id)<<";payload_size="<<f.payload.size()<<";first_bytes="<<std::hex<<std::setfill('0');
+                for(std::size_t k=0;k<std::min<std::size_t>(f.payload.size(),64);++k)info<<std::setw(2)<<unsigned(f.payload[k]);
+                // Bounded payload excerpts, first 16 failures only, with original offsets.
+                if(a.result.decode_failures<=16)a.event(offset,"decode_frame_excerpt",info.str());
+                a.cut(offset,"decode_failure");startup.reset();
+            }
             else if(is_rawx(f)||is_nav_status(f))a.cut_evidence(offset,"decode_failure",true);
         }
     }
     a.result.reader=reader.stats();
     if(a.result.reader.bytes_read>end)a.event(end,"wire_tail","Unparsed trailing bytes");
     a.result.sensor_streams=observed_streams.size();
+    a.flush_reorder();
     for(auto& [label,d]:a.domains)a.close_domain(label,d,"eof");
     a.close_pair(a.uptime,"eof");
-    for(auto& [p,s]:a.calibrated){a.close_pair(s.window,"eof",p,true,s.segment.segment);a.close_pair(s.segment,"eof",p);}
-    a.result.basic_coverage=a.result.raw_cadence_segments||a.result.meas_cadence_segments||a.result.uptime_fits||a.result.calibrated_fits;
+    a.close_tags();a.close_order();
+    for(const auto& [key,count]:a.event_counts) {
+        quote(out.event_summary,key.first);out.event_summary<<',';quote(out.event_summary,key.second);
+        out.event_summary<<','<<count.n<<','<<count.first<<','<<count.last<<'\n';
+    }
+    a.result.basic_coverage=a.result.raw_cadence_segments||a.result.meas_cadence_segments||a.result.uptime_fits||a.result.calibrated_tags;
     for(auto* o:outputs)if(!*o)throw std::runtime_error("Clock assessment output failure");
     return a.result;
 }

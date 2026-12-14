@@ -77,19 +77,19 @@ std::string raw(std::uint32_t tick) {
  * @param provider Provider ID.
  * @return Wire frame.
  */
-std::string meas(std::uint32_t tick,std::uint32_t calibrated,unsigned provider=7) {
+std::string meas(std::uint32_t tick,std::uint32_t calibrated,unsigned provider=7,unsigned type=5) {
     std::vector<std::uint8_t> p(16);put(p,0,tick);put(p,4,(1u<<11)|8,2);put(p,6,provider,2);
-    put(p,8,5u<<24);put(p,12,calibrated);return wire(0x10,2,p);
+    put(p,8,type<<24);put(p,12,calibrated);return wire(0x10,2,p);
 }
 struct Capture {
-    std::ostringstream segments,windows,uptime,events,models,validation,calibrated;
+    std::ostringstream segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary;
     /**
      * @brief Run assessment on a synthetic recording.
      * @param bytes Wire bytes.
      * @return Counts.
      */
-    ClockAssessmentResult run(const std::string& bytes) {
-        std::istringstream in(bytes);return assess_clocks(in,"r","s",{segments,windows,uptime,events,models,validation,calibrated});
+    ClockAssessmentResult run(const std::string& bytes,std::uint32_t horizon=0) {
+        std::istringstream in(bytes);return assess_clocks(in,"r","s",{segments,windows,uptime,events,models,validation,calibrated,sequence,event_summary},horizon);
     }
 };
 
@@ -186,8 +186,7 @@ TEST(ClockAssessment, FreshEndpointsAndProviderIdentity) {
         meas(20,20,1)+rawx(4)+status(100,100)+status(200,200));
     EXPECT_EQ(r.calibrated_equal,2u);EXPECT_EQ(r.calibrated_different,1u);EXPECT_EQ(r.sensor_streams,2u);
     for(const auto& row:rows(o.windows.str())) {
-        if(row.at("stream")=="MEAS:2:type:5")EXPECT_EQ(row.at("pairs"),"1");
-        else EXPECT_EQ(row.at("pairs"),"2");
+        EXPECT_EQ(row.at("stream"),"MEAS:1:type:5");EXPECT_EQ(row.at("pairs"),"2");
     }
 }
 
@@ -283,15 +282,14 @@ TEST(ClockAssessment, UptimeOutlier) {
 TEST(ClockAssessment, CalibratedTagDrift) {
     Capture o;const auto r=o.run(meas(100,205,1)+meas(200,405,1)+meas(300,605,1)+
         meas(100,100,2)+meas(200,200,2));
-    EXPECT_EQ(r.calibrated_fits,2u);
+    EXPECT_EQ(r.calibrated_tags,5u);EXPECT_EQ(r.calibrated_different,3u);
     const auto s=rows(o.calibrated.str());ASSERT_EQ(s.size(),4u);
-    unsigned segments=0;
-    for(const auto& row:s)if(row.at("record_kind")=="segment"){
-        ++segments;const bool first=row.at("provider")=="1";
-        EXPECT_NEAR(std::stod(row.at("calib_ms_per_meas_tick")),first?2:1,1e-12);
-        EXPECT_NEAR(std::stod(row.at("intercept_calib_ms")),first?5:0,1e-12);
+    for(const auto& row:s)if(row.at("record_kind")=="generation"){
+        const bool first=row.at("provider")=="1";
+        EXPECT_EQ(row.at("pairs"),first?"3":"2");
+        EXPECT_EQ(row.at("different"),first?"3":"0");
+        EXPECT_NEAR(std::stod(row.at("numeric_difference_mean")),first?205:0,1e-12);
     }
-    EXPECT_EQ(segments,2u);
 }
 
 /**
@@ -338,9 +336,9 @@ protected:
  */
 TEST(ClockAssessment, GeneratedStreamingLog) {
     GeneratedLog source;std::istream in(&source);
-    NullOutput a,b,c,d,e,f,g;
-    std::ostream oa(&a),ob(&b),oc(&c),od(&d),oe(&e),of(&f),og(&g);
-    const auto r=assess_clocks(in,"r","s",{oa,ob,oc,od,oe,of,og});
+    NullOutput a,b,c,d,e,f,g,h,j;
+    std::ostream oa(&a),ob(&b),oc(&c),od(&d),oe(&e),of(&f),og(&g),oh(&h),oj(&j);
+    const auto r=assess_clocks(in,"r","s",{oa,ob,oc,od,oe,of,og,oh,oj});
     EXPECT_EQ(r.raw_frames,300000u);EXPECT_EQ(r.sensor_streams,1u);
     EXPECT_EQ(r.raw_cadence_segments,1u);EXPECT_TRUE(r.basic_coverage);
 }
@@ -352,14 +350,73 @@ TEST(ClockAssessment, CalibratedTagWindows) {
     std::string bytes;
     for(unsigned sec=0;sec<=1200;++sec)
         bytes+=meas(1000*sec,1000*sec+(sec>=600?sec-600:0));
-    Capture o;const auto r=o.run(bytes);EXPECT_EQ(r.calibrated_fits,1u);
-    const auto s=rows(o.calibrated.str());unsigned windows=0;
-    for(const auto& row:s)if(row.at("record_kind")=="window"){
-        ++windows;EXPECT_EQ(row.at("parent_segment"),"0");
-        if(row.at("reference_meas_tick")=="0")EXPECT_NEAR(std::stod(row.at("calib_ms_per_meas_tick")),1,1e-10);
-        if(row.at("reference_meas_tick")=="600000")EXPECT_NEAR(std::stod(row.at("calib_ms_per_meas_tick")),1.001,1e-10);
+    Capture o;const auto r=o.run(bytes);EXPECT_EQ(r.calibrated_tags,1201u);
+    const auto s=rows(o.calibrated.str());ASSERT_EQ(s.size(),2u);
+    EXPECT_EQ(s[0].at("record_kind"),"window");EXPECT_EQ(s[0].at("different"),"600");
+    EXPECT_EQ(s[0].at("numeric_difference_max"),"600");
+    EXPECT_EQ(s[1].at("record_kind"),"generation");
+}
+
+/**
+ * @brief Interleaved types have monotonic own tags without provider-level monotonicity.
+ */
+TEST(ClockAssessment, InterleavedMeasAxes) {
+    std::string bytes;
+    for(unsigned k=0;k<200;++k)bytes+=meas(1000+10*k,1000+10*k,7,5)+meas(994+10*k,994+10*k,7,16);
+    Capture o;const auto r=o.run(bytes);
+    EXPECT_EQ(r.sensor_boundaries,0u);EXPECT_EQ(r.calibrated_equal,400u);
+    const auto s=rows(o.segments.str());ASSERT_EQ(s.size(),2u);
+    for(const auto& row:s){EXPECT_EQ(row.at("samples"),"200");EXPECT_EQ(row.at("mean_tick"),"10");}
+    const auto order=rows(o.sequence.str());
+    for(const auto& row:order){
+        if(row.at("scope")=="ALL"||row.at("scope")=="MEAS:7"){EXPECT_EQ(row.at("backwards"),"200");EXPECT_EQ(row.at("depth_max"),"6");}
+        if(row.at("scope").find(":type:")!=std::string::npos)EXPECT_EQ(row.at("backwards"),"0");
     }
-    EXPECT_EQ(windows,3u);
+    EXPECT_EQ(rows(o.calibrated.str()).size(),2u);
+}
+
+/**
+ * @brief Reorder a bounded same-axis sequence without assigning delayed data to RAWX.
+ */
+TEST(ClockAssessment, OptionalMeasReorder) {
+    Capture o;const auto r=o.run(meas(100,100)+meas(120,120)+meas(110,110)+rawx(1)+meas(130,130)+rawx(2),25);
+    EXPECT_EQ(r.meas_late_dropped,0u);EXPECT_EQ(r.sensor_boundaries,0u);
+    const auto s=rows(o.segments.str());ASSERT_EQ(s.size(),1u);
+    EXPECT_EQ(s[0].at("samples"),"4");EXPECT_EQ(s[0].at("mean_tick"),"10");
+    EXPECT_TRUE(rows(o.models.str()).empty());
+}
+
+/**
+ * @brief Reject late samples outside the explicitly selected reorder horizon.
+ */
+TEST(ClockAssessment, ReorderLateAndWrap) {
+    Capture o;const auto r=o.run(meas(0xfffffff0,0xfffffff0)+meas(4,4)+meas(0xfffffffa,0xfffffffa)+
+        meas(14,14)+meas(1,1),12);
+    EXPECT_EQ(r.meas_late_dropped,1u);EXPECT_EQ(r.sensor_wraps,1u);
+    const auto s=rows(o.segments.str());ASSERT_EQ(s.size(),1u);
+    EXPECT_EQ(s[0].at("samples"),"4");EXPECT_EQ(s[0].at("mean_tick"),"10");
+}
+
+/**
+ * @brief Preserve event counts while limiting repetitive detail rows.
+ */
+TEST(ClockAssessment, CompactEvents) {
+    std::string bytes;
+    for(unsigned k=0;k<100;++k)bytes+=meas(1000,1000)+meas(100,100);
+    Capture o;const auto r=o.run(bytes);
+    EXPECT_GT(r.suppressed_short_segments,0u);EXPECT_GT(r.suppressed_events,0u);
+    EXPECT_LT(rows(o.events.str()).size(),40u);
+    const auto s=rows(o.event_summary.str());ASSERT_FALSE(s.empty());
+    EXPECT_EQ(rows(o.calibrated.str()).size(),2u);
+}
+
+/**
+ * @brief Record malformed ESF payload excerpts without relaxing semantic checks.
+ */
+TEST(ClockAssessment, DecodeFrameExcerpt) {
+    Capture o;const auto r=o.run(wire(0x10,2,{0x12,0x34})+meas(100,100));
+    EXPECT_EQ(r.decode_failures,1u);
+    EXPECT_NE(o.events.str().find("payload_size=2;first_bytes=1234"),std::string::npos);
 }
 
 }

@@ -174,3 +174,5 @@ RMC/GGA NMEA records are supported by the mixed audit reader and separate NMEA s
 For Issue #22 long logs, use `navref clock-assess --input recording.ubx --output-dir clock-full`. This bounded-state diagnostic does not require NAV-CLOCK, exports native counter segments, file-order window rates and frozen-training/held-out uptime fits, and never asserts absolute sensor synchronization. See [capture and clock assessment](docs/sensor-timing-assessment.md).
 
 Long-duration clock-assess schema 2 separates native domain cadence from cross-clock evidence, exports centered rate regressions, frozen affine phase validation and per-provider calibrated tag fits. Coverage is diagnostic only; see the updated capture guide for benchmark instructions.
+
+Clock assessment schema 3 adds `meas_sequence.csv`, `clock_event_summary.csv`, per-axis MEAS continuity, optional bounded native reordering and order-independent tag comparisons. See the capture guide for short-slice RAW/MEAS correlation and receiver clock comparison. No absolute sensor timing calibration.
