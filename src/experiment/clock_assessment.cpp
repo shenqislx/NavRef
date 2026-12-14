@@ -336,7 +336,7 @@ struct Assessment {
      */
     void flush_window(const std::string& label,const Domain& d,Evidence& e,Window& w,unsigned seconds) {
         if(!w.first)return;
-        if(label.rfind("MEAS:",0)==0&&w.reg.n<2){w={};return;}
+        if(label.rfind("MEAS:",0)==0&&w.reg.n<2){++result.suppressed_short_windows;w={};return;}
         const auto& f=*w.first;const auto& l=*w.last;
         const double span=double(l.gpst-f.gpst)/kNs;
         const bool rate=w.reg.usable()&&w.reg.slope()>0;
@@ -504,7 +504,7 @@ struct Assessment {
     void sensor(const std::string& label,const EsfSensorWord& word,std::uint32_t tick,std::uint64_t offset,std::uint64_t limit) {
         const auto k=axis(word.sensor_type);if(!k||word.compatibility!=EsfTypeCompatibility::Supported)return;
         auto& d=domains[label];const auto step=d.counter.update(tick,kMod,limit,label=="RAW"?128:2);
-        if(step==Step::Reordered){++result.reordered_tags;event(offset,"reordered_tag",label);return;}
+        if(step==Step::Reordered){++result.reordered_tags;if(label!="RAW")++result.meas_late_dropped;event(offset,"reordered_tag",label);return;}
         if(boundary(step)) {
             const char* reason=step==Step::ForwardGap?"forward_gap":"backward_tag";
             close_domain(label,d,reason);d.counter.update(tick,kMod,limit);
@@ -638,11 +638,13 @@ struct Assessment {
         if(!r.high_raw){r.high_raw=tick;r.high=kMod+tick;}
         const auto modular=(std::uint64_t(tick)+kMod-*r.high_raw)%kMod;
         const auto delta=modular<kMod/2?std::int64_t(modular):std::int64_t(modular)-std::int64_t(kMod);
-        if(delta>10000||delta< -std::int64_t(horizon)) {
+        if(delta< -std::int64_t(horizon)) {
+            // A late sample cannot prove reset; a receiver restart or integrity cut resets the buffer.
+            ++result.meas_late_dropped;event(offset,"meas_outside_horizon",label);return;
+        }
+        if(delta>10000) {
             while(!r.pending.empty())emit_pending(label,r);
-            // Do not silently classify a late or discontinuous sample as a physical reset.
             event(offset,"meas_outside_horizon",label);
-            if(delta<0){++result.meas_late_dropped;return;}
             close_domain(label,domains[label],"forward_gap");++result.sensor_boundaries;++result.forward_gaps;
             r={};r.high_raw=tick;r.high=kMod+tick;
         }
