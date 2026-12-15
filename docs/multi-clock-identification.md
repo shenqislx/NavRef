@@ -144,4 +144,4 @@ motion/clock signal) before inferring hardware latency or a true GPST mapping.
   C++ RSS to Python or to export size.
 
 
-Follow-up after the PR25 full-log report: [direct timebase and clock events](direct-timebase-assessment.md). The prior cumulative closure residual is not an accepted correction model. Independent thermal excitation and physical timing remain required.
+[RAW clock research closeout](direct-timebase-assessment.md): RAW is the primary fusion input; MEAS is a reference. Freeze exploratory diagnostics and keep clock model discovery separate from Chronos tracking.
