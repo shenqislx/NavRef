@@ -56,6 +56,47 @@ Freeze existing experiment infrastructure; do not extend clock assessment,
 sensor audit or receiver event machinery for this recording. Keep Chronos
 mapping unchanged until a validated model is available. Offline research
 delivers a model, reference/scale, noise and validity conditions; Chronos
-will track only the selected model and uncertainty. Proceed with RAW-based
-native-time INS input/mechanization in a separate PR using synthetic truth.
-Absolute synchronization remains Unresolved.
+will track only the selected model and uncertainty. INS implementation is
+deferred until the Sensor-to-GNSS synchronization process is calibrated and
+validated. Absolute synchronization remains Unresolved.
+
+## Calibration-first sequence
+
+1. Run the small RAW experiment on the existing CSV. Compare initial/recent
+   rate prediction at common origins and horizons. Inspect offset/rate
+   discontinuities, missing anchor coverage and residual distributions using
+   temporary offline analysis; do not add another general-purpose tool.
+   File-order anchors establish conditional rate evidence only.
+2. Define the GNSS measurement time convention used by NavRef (RAWX local
+   epoch versus estimated GPST); verify clock-reset behavior and the sign and
+   reference of any receiver bias correction. Do not double-apply a receiver
+   clock correction or treat NAV-CLOCK iTOW as independent sample truth.
+3. Collect an open-sky dynamic recording with repeated accelerations/braking
+   and turns, stationary intervals, RAWX/RAW/MEAS/STATUS/CLOCK and, where
+   possible, an independently timestamped motion reference linked to PPS.
+   PPS alone does not timestamp the internal IMU sample. Use independent
+   GNSS Doppler velocity changes versus RAW inertial motion, accounting for
+   attitude, gravity, bias and lever arm, to test the offset/epoch hypotheses.
+   Use MEAS only as a cross-check; do not use fused F9K PVT as independent
+   ground truth. If the evidence cannot separate marking latency and clock
+   offset, retain an effective offset and explicitly mark the ambiguity.
+4. Start with t_G = t_0 + alpha*(s-s_0), where s is unwrapped RAW ticks and
+   alpha is seconds per tick. Estimate scale from time-span evidence and
+   effective offset from identifiable motion/timing events. Use separate
+   continuous intervals; validate on a different recording. Add controlled
+   thermal cycles only if the simple model fails the prediction requirement;
+   do not assume a temperature coefficient.
+5. Deliver the chosen observation/state model, units and sign, anchor
+   provenance, nominal rate, initial state/covariance, noise parameters and
+   validity/holdover/reset conditions. If noise or absolute offset is not
+   identifiable, report it as unresolved rather than supply a guessed value.
+6. Implement the minimal Chronos tracking process in a separate PR (time
+   update, measurement update, mapping and uncertainty). Validate against
+   synthetic known clocks and independent recordings including resets/gaps.
+   Target 1 ms physical alignment where independently verifiable, not
+   file-order regression RMS. Report signed bias, absolute error P95,
+   maximum, coverage, holdover and unresolved cases; no fabricated precision.
+   Only after this gate begin production RAW INS mechanization.
+
+PR26 adds no tracking or navigation code. The remaining work is calibration
+and independent validation, not reverse-engineering every F9K clock event.

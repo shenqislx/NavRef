@@ -20,5 +20,7 @@ cross-checks; no implicit fallback or shared physical clock assumption.
   regression, receiver event research or model discovery in the core.
   GNSS measurement update and smoothing require validated time association.
 
-This document is a design decision, not an implemented INS or a calibrated
-clock model. Keep production Chronos and existing C++ unchanged in PR26.
+This document records a future design direction, not an active implementation
+plan. Defer INS implementation until the Sensor-to-GNSS synchronization
+process is calibrated and validated; see direct-timebase-assessment.md.
+Keep production Chronos and existing C++ unchanged in PR26.
