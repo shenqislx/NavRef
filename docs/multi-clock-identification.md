@@ -142,3 +142,6 @@ motion/clock signal) before inferring hardware latency or a true GPST mapping.
   Python command independently. No full-log performance result is claimed. The Python
   block row cap and training-block count bound work; do not extrapolate the prior 5 MB
   C++ RSS to Python or to export size.
+
+
+[RAW clock research closeout](direct-timebase-assessment.md): RAW is the primary fusion input; MEAS is a reference. Freeze exploratory diagnostics and keep clock model discovery separate from Chronos tracking.
