@@ -55,6 +55,10 @@ struct SppPolicy {
     /* Clock absorbs receiver bias of this exact signal; every other signal
      * requires a receiver-attested calibration. Do not also put it in other_code_m. */
     SignalId clock_reference_signal{SignalId::GpsL1Ca};
+    /* Reference Galileo signal absorbed into the Galileo-minus-GPS ISB state
+     * when Galileo observations are present alongside GPS (or into the four-state
+     * receiver clock for Galileo-only epochs). */
+    SignalId galileo_clock_reference_signal{SignalId::GalileoE1C};
     std::string receiver_id;
     std::map<SignalId,SppReceiverBiasCalibration> receiver_bias_calibration;
     /* Number of additional outer solves after the initial solve. Zero freezes
@@ -118,6 +122,11 @@ struct SppSolution {
     double measurement_correlation_condition;
     GnssTime epoch_time;
     gnss::ReceptionTimeStatus reception_time_status{gnss::ReceptionTimeStatus::CallerAttestedPhysicalGpst};
+    /* Galileo-minus-GPS inter-system clock bias in metres (present for 5-state GPS+Galileo solves). */
+    std::optional<double> galileo_isb_m{};
+    std::optional<double> galileo_isb_sigma_m{};
+    /* Full 4x4 (single-constellation) or 5x5 (GPS+Galileo) conditional covariance. */
+    std::optional<Eigen::MatrixXd> full_covariance{};
 };
 
 struct SppResult {

@@ -800,6 +800,131 @@ TEST(Spp, PreciseReceiverLocalTagConvergesForLargeClockBias) {
     EXPECT_NEAR(refined.solution->clock_bias_m,rx_clock_m,1e-3);
 }
 
+/**
+ * @brief Five-state GPS+Galileo SPP recovers position, GPS clock, Galileo ISB and physical GPST under ReceiverLocalTag.
+ */
+TEST(Spp, MixedGpsGalileoWithIsbAndReceiverLocalTag) {
+    const auto truth=receiver();
+    const auto t_phys=at(150);
+    constexpr double bias_s=0.021;
+    constexpr double gps_clock_m=bias_s*kSpeedOfLightMps;
+    constexpr double gal_isb_m=18.75;
+    const auto t_rcv=t_phys.add_ns(21000000);
+
+    std::vector<GpsLnavEphemeris> gps_records;
+    std::vector<GalileoEphemeris> gal_records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<4;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.85*i;
+        e.omega0_rad+=0.9*i;
+        e.source_line=i+1;
+        const auto g=solve_gps_geometry(e,t_phys,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::GpsL1Ca);r.observation.satellite=e.satellite;
+        const auto p=predict_gps_observation(*g.geometry,r.observation,{gps_clock_m},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p.pseudorange.value);
+        r.observation.pseudorange_m.value=p.pseudorange.value->predicted;
+        gps_records.push_back(e);requests.push_back(r);
+    }
+    for(int i=0;i<4;++i) {
+        const auto t0=at(0);
+        const GalileoEphemeris e{{Constellation::Galileo,static_cast<std::uint16_t>(i+1)},
+            t0,t0,t0.week_tow().week,static_cast<double>(t0.week_tow().tow_ns)/1e9,
+            8.0e-5,2.0e-12,0.0,1,0.0,0.0,0.2+0.95*i,0.0,5.0e-4,0.0,5440.6,
+            0.0,0.4+1.1*i,0.0,0.96,0.0,0.7,0.0,0.0,
+            517,3.12,0,-3.0e-9,-4.1e-9,0.0,t0,"gal",static_cast<std::uint64_t>(100+i)};
+        const auto g=solve_gps_geometry(e,t_phys,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::GalileoE1C);r.observation.satellite=e.satellite;
+        const auto p=predict_gps_observation(*g.geometry,r.observation,{gps_clock_m+gal_isb_m},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p.pseudorange.value);
+        r.observation.pseudorange_m.value=p.pseudorange.value->predicted;
+        gal_records.push_back(e);requests.push_back(r);
+    }
+    auto seed=antenna_states();seed.precise.reset();
+    seed.broadcast->position_ecef_m+=Eigen::Vector3d(200,-150,120);
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    const auto sigma=[](const EpochProductLink&){return 2.0;};
+
+    EpochProductSelector sel(Oracle(gps_records,{},gal_records),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{},std::nullopt);
+    fusion::SppPolicy policy;
+    policy.reception_time_convention=fusion::ReceptionTimeConvention::ReceiverLocalTag;
+    const auto r=fusion::solve_pseudorange_position_epoch(
+        sel,t_rcv,t_rcv,seed,0.0,requests,evaluate,sigma,policy);
+    ASSERT_EQ(r.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(r.solution);
+    EXPECT_LT((r.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    EXPECT_NEAR(r.solution->clock_bias_m,gps_clock_m,1e-3);
+    ASSERT_TRUE(r.solution->galileo_isb_m && r.solution->galileo_isb_sigma_m && r.solution->full_covariance);
+    EXPECT_NEAR(*r.solution->galileo_isb_m,gal_isb_m,1e-3);
+    EXPECT_GT(*r.solution->galileo_isb_sigma_m,0.0);
+    EXPECT_EQ(r.solution->full_covariance->rows(),5);
+    EXPECT_EQ(r.solution->full_covariance->cols(),5);
+    EXPECT_EQ(r.solution->degrees_of_freedom,3);
+    EXPECT_EQ(r.solution->epoch_time,t_rcv);
+    EXPECT_EQ(r.solution->reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
+    EXPECT_LE(std::abs(r.solution->reception_time.difference_ns(t_phys)),10);
+
+    /* Four total satellites split 2 GPS + 2 Galileo is underdetermined for 5 states. */
+    std::vector<EpochLinkRequest> four{requests[0],requests[1],requests[4],requests[5]};
+    EpochProductSelector small_sel(Oracle(gps_records,{},gal_records),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{},std::nullopt);
+    const auto under=fusion::solve_pseudorange_position_epoch(
+        small_sel,t_phys,t_phys,seed,0.0,four,evaluate,sigma);
+    EXPECT_EQ(under.status,fusion::SppStatus::InsufficientCode);
+    EXPECT_FALSE(under.solution);
+}
+
+/**
+ * @brief Galileo-only epochs solve as a four-state position and Galileo clock problem without an ISB state.
+ */
+TEST(Spp, GalileoOnlyFourState) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double gal_clock_m=5432.1;
+    std::vector<GalileoEphemeris> gal_records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<6;++i) {
+        const auto t0=at(0);
+        const GalileoEphemeris e{{Constellation::Galileo,static_cast<std::uint16_t>(i+1)},
+            t0,t0,t0.week_tow().week,static_cast<double>(t0.week_tow().tow_ns)/1e9,
+            8.0e-5,2.0e-12,0.0,1,0.0,0.0,0.1+0.9*i,0.0,5.0e-4,0.0,5440.6,
+            0.0,0.3+1.0*i,0.0,0.96,0.0,0.7,0.0,0.0,
+            517,3.12,0,-3.0e-9,-4.1e-9,0.0,t0,"gal",static_cast<std::uint64_t>(200+i)};
+        const auto g=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::GalileoE1C);r.observation.satellite=e.satellite;
+        const auto p=predict_gps_observation(*g.geometry,r.observation,{gal_clock_m},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p.pseudorange.value);
+        r.observation.pseudorange_m.value=p.pseudorange.value->predicted;
+        gal_records.push_back(e);requests.push_back(r);
+    }
+    auto seed=antenna_states();seed.precise.reset();
+    seed.broadcast->position_ecef_m+=Eigen::Vector3d(150,-100,80);
+    EpochProductSelector sel(Oracle({},{},gal_records),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{},std::nullopt);
+    const auto r=fusion::solve_pseudorange_position_epoch(sel,t,t,seed,0.0,requests,
+        [](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+            return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+        },
+        [](const EpochProductLink&){return 2.0;});
+    ASSERT_EQ(r.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(r.solution);
+    EXPECT_LT((r.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    EXPECT_NEAR(r.solution->clock_bias_m,gal_clock_m,1e-3);
+    EXPECT_FALSE(r.solution->galileo_isb_m);
+    EXPECT_EQ(r.solution->clock_reference_signal,SignalId::GalileoE1C);
+    EXPECT_EQ(r.solution->degrees_of_freedom,2);
+}
+
 }
 }
 

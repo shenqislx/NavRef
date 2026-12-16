@@ -73,4 +73,7 @@ private:
     const GpsBroadcastEphemeris& orbit, SignalId signal,
     const std::optional<L5BiasRecord>& l5 = std::nullopt);
 
+[[nodiscard]] std::optional<double> galileo_code_bias_m(
+    const GalileoEphemeris& orbit, SignalId signal);
+
 }

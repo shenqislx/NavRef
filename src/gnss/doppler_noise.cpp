@@ -15,14 +15,34 @@ using noise_detail::nonnegative;
 using noise_detail::positive;
 using noise_detail::valid_mapping;
 
-/** @brief Check supported exact GPS signal. @param signal Signal. @return Validity. */
+/**
+ * @brief Check supported GPS or Galileo signal.
+ * @param signal Signal.
+ * @return Validity.
+ */
 bool supported_signal(SignalId signal) {
-    return signal==SignalId::GpsL1Ca || signal==SignalId::GpsL5I || signal==SignalId::GpsL5Q;
+    return signal==SignalId::GpsL1Ca || signal==SignalId::GpsL5I || signal==SignalId::GpsL5Q ||
+           signal==SignalId::GalileoE1B || signal==SignalId::GalileoE1C ||
+           signal==SignalId::GalileoE5aI || signal==SignalId::GalileoE5aQ ||
+           signal==SignalId::GalileoE5bI || signal==SignalId::GalileoE5bQ;
 }
 
-/** @brief Check GPS row identity. @param sat Satellite. @param sig Signal. @return Validity. */
+/**
+ * @brief Check GPS or Galileo row identity.
+ * @param sat Satellite.
+ * @param sig Signal.
+ * @return Validity.
+ */
 bool supported(SatelliteId sat,SignalId sig) {
-    return sat.constellation==Constellation::Gps && sat.number>=1 && sat.number<=32 && supported_signal(sig);
+    if(sat.constellation==Constellation::Gps && sat.number>=1 && sat.number<=32) {
+        return sig==SignalId::GpsL1Ca || sig==SignalId::GpsL5I || sig==SignalId::GpsL5Q;
+    }
+    if(sat.constellation==Constellation::Galileo && sat.number>=1 && sat.number<=36) {
+        return sig==SignalId::GalileoE1B || sig==SignalId::GalileoE1C ||
+               sig==SignalId::GalileoE5aI || sig==SignalId::GalileoE5aQ ||
+               sig==SignalId::GalileoE5bI || sig==SignalId::GalileoE5bQ;
+    }
+    return false;
 }
 
 /** @brief Check tracking configuration. @param p Tracking policy. @return Validity. */

@@ -12,6 +12,7 @@
 namespace navref::io {
 namespace {
 
+using gnss::GalileoEphemeris;
 using gnss::GpsCnavEphemeris;
 using gnss::GpsCnavMessage;
 using gnss::GpsLnavEphemeris;
@@ -379,6 +380,91 @@ GpsCnavEphemeris decode_modern_gps(const NavRows& rows, GpsCnavMessage message,
 }
 
 /**
+ * @brief Parse an optional Galileo broadcast group delay in seconds.
+ * @param value Fixed-width RINEX field.
+ * @return Delay in seconds, or nullopt when blank or sentinel-encoded.
+ * @throws std::invalid_argument For malformed or physically implausible values.
+ */
+std::optional<double> galileo_bgd(std::string_view value) {
+    const auto parsed = optional_real(value);
+    if (!parsed || *parsed == 999999999.999 || *parsed == 9999000000.0) {
+        return std::nullopt;
+    }
+    if (std::abs(*parsed) > 1e-4) {
+        throw std::invalid_argument("Galileo BGD outside broadcast range");
+    }
+    return parsed;
+}
+
+/**
+ * @brief Decode one Galileo INAV or FNAV record using the RINEX 3/4 Table A8/A18 layout.
+ * @param rows First eight data lines, excluding any RINEX 4 marker.
+ * @param source_id Input identity.
+ * @param source_line One-based first data line.
+ * @return Parsed Galileo broadcast parameters; not selected or evaluated ephemeris.
+ * @throws std::exception On invalid required fields or time.
+ */
+GalileoEphemeris decode_galileo(const NavRows& rows,
+                                const std::string& source_id, std::uint64_t source_line) {
+    const auto& first = rows[0];
+    if (first.size() < 23 || first[0] != 'E') {
+        throw std::invalid_argument("Expected Galileo epoch line");
+    }
+    const auto prn = decimal(field(first, 1, 2), 1, 36);
+    const auto toc = calendar_gpst(first);
+    const auto at = [&rows](std::size_t row, std::size_t column) {
+        return real(field(rows[row], 4 + 19 * column, 19));
+    };
+    const int week = integer(at(5, 2), 0, 15250);
+    const double toe_s = at(3, 0);
+    const double eccentricity = at(2, 1);
+    const double sqrt_a = at(2, 3);
+    if (toe_s < 0.0 || toe_s >= kSecondsPerWeek ||
+        eccentricity < 0.0 || eccentricity >= 1.0 || sqrt_a <= 0.0) {
+        throw std::invalid_argument("Invalid Galileo orbit parameters");
+    }
+    const auto toe_ns = std::llround(toe_s * kNanosecondsPerSecond);
+    if (toe_ns >= kNanosecondsPerGpsWeek) {
+        throw std::invalid_argument("Galileo TOE rounds outside its reported week");
+    }
+    const auto toe = GnssTime::from_week_tow(week, toe_ns);
+    if (std::abs(static_cast<std::int64_t>(week) - toc.week_tow().week) > 1 ||
+        std::abs(toe.difference_seconds(toc)) > kSecondsPerWeek) {
+        throw std::invalid_argument("Galileo TOE full week inconsistent with TOC calendar");
+    }
+    const auto data_sources = static_cast<std::uint16_t>(integer(at(5, 1), 0, 1023));
+    std::optional<double> sisa = optional_real(field(rows[6], 4, 19));
+    if (sisa && *sisa < 0.0) {
+        sisa.reset();
+    }
+    const auto sv_health = static_cast<std::uint16_t>(integer(at(6, 1), 0, 511));
+    const auto bgd_e5a = galileo_bgd(field(rows[6], 42, 19));
+    const auto bgd_e5b = galileo_bgd(field(rows[6], 61, 19));
+
+    auto transmission_s = optional_real(field(rows[7], 4, 19));
+    if (transmission_s && (*transmission_s == 999999999.999 ||
+                           *transmission_s == 9999000000.0)) {
+        transmission_s.reset();
+    }
+    std::optional<GnssTime> transmission;
+    if (transmission_s) {
+        if (*transmission_s < -kSecondsPerWeek || *transmission_s >= 2 * kSecondsPerWeek) {
+            throw std::invalid_argument("Galileo message transmission time outside adjusted week range");
+        }
+        transmission = GnssTime::from_week_tow(week, 0).add_ns(
+            std::llround(*transmission_s * kNanosecondsPerSecond));
+    }
+    return GalileoEphemeris{
+        {Constellation::Galileo, static_cast<std::uint16_t>(prn)}, toc, toe, week, toe_s,
+        real(field(first, 23, 19)), real(field(first, 42, 19)), real(field(first, 61, 19)),
+        static_cast<std::uint16_t>(integer(at(1, 0), 0, 1023)),
+        at(1, 1), at(1, 2), at(1, 3), at(2, 0), eccentricity, at(2, 2), sqrt_a,
+        at(3, 1), at(3, 2), at(3, 3), at(4, 0), at(4, 1), at(4, 2), at(4, 3), at(5, 0),
+        data_sources, sisa, sv_health, bgd_e5a, bgd_e5b,
+        transmission_s, transmission, source_id, source_line};
+}
+
+/**
  * @brief Determine the number of data rows in a known RINEX 3 satellite record.
  * @param system RINEX constellation code.
  * @param version RINEX file version.
@@ -483,6 +569,8 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                 read_rows(stream, number, rows, count);
                 if (system == 'G') {
                     result.gps_lnav.push_back(decode_gps(rows, source_id, start));
+                } else if (system == 'E') {
+                    result.galileo.push_back(decode_galileo(rows, source_id, start));
                 } else {
                     ++result.skipped_records;
                 }
@@ -505,9 +593,11 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                 const bool gps = type == "EPH" && satellite[0] == 'G';
                 const bool gps_lnav = gps && message == "LNAV";
                 const bool gps_modern = gps && (message == "CNAV" || message == "CNV2");
-                if (gps_lnav || gps_modern) {
+                const bool gal_eph = type == "EPH" && satellite[0] == 'E' &&
+                                     (message == "INAV" || message == "FNAV");
+                if (gps_lnav || gps_modern || gal_eph) {
                     if (marker >> subtype) {
-                        throw std::invalid_argument("Unexpected GPS ephemeris subtype");
+                        throw std::invalid_argument("Unexpected ephemeris subtype");
                     }
                     if (!read_line(stream, rows[0], number) ||
                         rows[0].compare(0, 3, satellite) != 0) {
@@ -517,6 +607,9 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                     if (gps_lnav) {
                         read_rows(stream, number, rows, 8);
                         result.gps_lnav.push_back(decode_gps(rows, source_id, start));
+                    } else if (gal_eph) {
+                        read_rows(stream, number, rows, 8);
+                        result.galileo.push_back(decode_galileo(rows, source_id, start));
                     } else {
                         const auto family = message == "CNAV" ? GpsCnavMessage::Cnav :
                                                                GpsCnavMessage::Cnav2;

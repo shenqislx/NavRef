@@ -436,5 +436,79 @@ TEST(OracleSelection, RankingAndOwnership) {
     EXPECT_FALSE(store.select({Constellation::Gps, 11}, t, t));
 }
 
+/**
+ * @brief Verify Galileo propagation uses Galileo gravitational/relativity constants and exact analytic rates.
+ */
+TEST(OracleOrbit, GalileoPropagationAndConstants) {
+    const auto t0 = GnssTime::from_week_tow(2449, 172800000000000LL);
+    GalileoEphemeris e{{Constellation::Galileo, 2}, t0, t0, 2449, 172800.0,
+        8.9e-5, 2.5e-12, 0.0, 34, 31.4, 3.4e-9, -1.26, 1.5e-6, 5.5e-4, 6.1e-6,
+        5440.615, -9.3e-9, 2.35, -2.6e-8, 0.96, 209.3, 0.71, -5.7e-9, 1.5e-10,
+        517, 3.12, 0, -3.0e-9, -4.2e-9, 172800.0, t0, "gal", 1};
+
+    const auto t = t0.add_ns(1200000000000LL);
+    const auto r = propagate_gps(e, t);
+    ASSERT_EQ(r.status, OrbitStatus::Success);
+    ASSERT_TRUE(r.state);
+    const auto rp = propagate_gps(e, t.add_ns(50000000LL));
+    const auto rm = propagate_gps(e, t.add_ns(-50000000LL));
+    ASSERT_TRUE(rp.state && rm.state);
+    const Eigen::Vector3d fd_vel = (rp.state->position_ecef_m - rm.state->position_ecef_m) / 0.1;
+    const double fd_clk = (rp.state->clock_bias_s - rm.state->clock_bias_s) / 0.1;
+    EXPECT_LT((r.state->velocity_ecef_mps - fd_vel).norm(), 1e-6);
+    EXPECT_NEAR(r.state->clock_drift_sps, fd_clk, 1e-13);
+
+    /* Confirm Galileo mu produces a measurably distinct mean motion from GPS mu. */
+    GpsLnavEphemeris gps_equiv{{Constellation::Gps, 2}, t0, t0, 2449, 172800.0,
+        8.9e-5, 2.5e-12, 0.0, 34, 31.4, 3.4e-9, -1.26, 1.5e-6, 5.5e-4, 6.1e-6,
+        5440.615, -9.3e-9, 2.35, -2.6e-8, 0.96, 209.3, 0.71, -5.7e-9, 1.5e-10,
+        0, 0, 2.4, 0, 0.0, 34, 172800.0, t0, 4.0, "gps", 1};
+    const auto rg = propagate_gps(gps_equiv, t);
+    ASSERT_TRUE(rg.state);
+    EXPECT_GT((r.state->position_ecef_m - rg.state->position_ecef_m).norm(), 0.2);
+}
+
+/**
+ * @brief Verify Galileo I/NAV vs F/NAV signal compatibility, health bits and BGD code biases.
+ */
+TEST(OracleSelection, GalileoInavFnavSignalCompatibility) {
+    const auto t0 = GnssTime::from_week_tow(2449, 172800000000000LL);
+    GalileoEphemeris inav{{Constellation::Galileo, 7}, t0, t0, 2449, 172800.0,
+        0.0, 0.0, 0.0, 1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5440.6,
+        0.0, 0.0, 0.0, 0.96, 0.0, 0.0, 0.0, 0.0,
+        517, 3.12, 0, -3.0e-9, -4.0e-9, 172800.0, t0, "gal", 10};
+
+    auto fnav = inav;
+    fnav.data_sources = 258;
+    fnav.bgd_e5b_e1_s.reset();
+    fnav.source_line = 20;
+
+    const Oracle store({}, {}, {fnav, inav});
+    const auto e1 = store.select_for_signal(inav.satellite, SignalId::GalileoE1C, t0, t0);
+    const auto e5a = store.select_for_signal(inav.satellite, SignalId::GalileoE5aQ, t0, t0);
+    const auto e5b = store.select_for_signal(inav.satellite, SignalId::GalileoE5bI, t0, t0);
+    ASSERT_TRUE(e1 && e5a && e5b);
+    EXPECT_EQ(std::get<GalileoEphemeris>(*e1).source_line, 10u);
+    EXPECT_EQ(std::get<GalileoEphemeris>(*e5a).source_line, 20u);
+    EXPECT_EQ(std::get<GalileoEphemeris>(*e5b).source_line, 10u);
+
+    const auto b_e1 = galileo_code_bias_m(std::get<GalileoEphemeris>(*e1), SignalId::GalileoE1C);
+    const auto b_e5a = galileo_code_bias_m(std::get<GalileoEphemeris>(*e5a), SignalId::GalileoE5aQ);
+    const auto b_e5b = galileo_code_bias_m(std::get<GalileoEphemeris>(*e5b), SignalId::GalileoE5bI);
+    ASSERT_TRUE(b_e1 && b_e5a && b_e5b);
+    EXPECT_NEAR(*b_e1, -4.0e-9 * kSpeedOfLightMps, 1e-12);
+    const double gamma_e5a = std::pow(1575.42 / 1176.45, 2);
+    const double gamma_e5b = std::pow(1575.42 / 1207.14, 2);
+    EXPECT_NEAR(*b_e5a, -3.0e-9 * gamma_e5a * kSpeedOfLightMps, 1e-9);
+    EXPECT_NEAR(*b_e5b, -4.0e-9 * gamma_e5b * kSpeedOfLightMps, 1e-9);
+
+    /* Unhealthy E1B bit (bit 1) rejects E1 while leaving E5a eligible on F/NAV. */
+    auto bad_e1 = fnav;
+    bad_e1.sv_health = 2;
+    const Oracle health_store({}, {}, {bad_e1});
+    EXPECT_FALSE(health_store.select_for_signal(inav.satellite, SignalId::GalileoE1C, t0, t0));
+    EXPECT_TRUE(health_store.select_for_signal(inav.satellite, SignalId::GalileoE5aQ, t0, t0));
+}
+
 }
 }
