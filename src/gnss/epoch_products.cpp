@@ -320,15 +320,22 @@ void mask_rows(LinkObservationPrediction& p,const RequiredObservables& r) {
 
 }
 
-/** @brief Construct a selector-owned immutable plan. @param owner Selector identity.
- * @param mode Selected product mode. @param reception_time Physical reception GPST.
- * @param available_at Broadcast information cutoff. @param links Complete selected links.
- * @param transition Estimator transition notification. */
+/**
+ * @brief Construct a selector-owned immutable plan.
+ * @param owner Selector identity.
+ * @param mode Selected product mode.
+ * @param reception_time Physical reception GPST.
+ * @param available_at Broadcast information cutoff.
+ * @param links Complete selected links.
+ * @param transition Estimator transition notification.
+ * @param epoch_sequence Monotonic selector epoch generation.
+ */
 EpochProductContext::EpochProductContext(std::shared_ptr<const int> owner,ProductMode mode,
     GnssTime reception_time,GnssTime available_at,std::vector<EpochProductLink> links,
-    EpochProductTransition transition)
+    EpochProductTransition transition,std::uint64_t epoch_sequence)
     :owner_(std::move(owner)),mode_(mode),reception_time_(reception_time),
-     available_at_(available_at),links_(std::move(links)),transition_(std::move(transition)) {}
+     available_at_(available_at),links_(std::move(links)),transition_(std::move(transition)),
+     epoch_sequence_(epoch_sequence) {}
 
 /** @brief Get the selected mode. @return Actual product mode. */
 ProductMode EpochProductContext::mode() const noexcept {return mode_;}
@@ -398,6 +405,7 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
         active.push_back(std::move(selected));
     }
     last_epoch_=reception;
+    ++epoch_sequence_;
     if(active.empty()) {result.status=EpochProductStatus::NoEligibleObservations;outage_=true;last_links_.clear();return result;}
     const auto mode=policy_.requested_mode;
     /* Missing precise bundle is reported without dereferencing absent coordinates. */
@@ -440,7 +448,7 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
         }
     }
     last_links_=a.links;
-    result.context=EpochProductContext(owner_,mode,reception,cutoff,std::move(a.links),std::move(transition));
+    result.context=EpochProductContext(owner_,mode,reception,cutoff,std::move(a.links),std::move(transition),epoch_sequence_);
     result.status=EpochProductStatus::Success;result.actual_mode=mode;
     last_mode_=mode;last_datum_=datum;outage_=false;
     return result;
@@ -452,7 +460,7 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
  * @note Does not mutate selection history or permit adding previously rejected links. */
 std::optional<EpochProductContext> EpochProductSelector::restrict_links(const EpochProductContext& plan,
     const std::vector<std::size_t>& indices) const {
-    if(plan.owner_!=owner_ || !last_epoch_ || plan.reception_time_!=*last_epoch_ ||
+    if(plan.owner_!=owner_ || !last_epoch_ || plan.epoch_sequence_!=epoch_sequence_ ||
        indices.empty()) return std::nullopt;
     std::vector<EpochProductLink> links;
     links.reserve(indices.size());
@@ -462,14 +470,14 @@ std::optional<EpochProductContext> EpochProductSelector::restrict_links(const Ep
         links.push_back(plan.links_[indices[i]]);
     }
     return EpochProductContext(owner_,plan.mode_,plan.reception_time_,plan.available_at_,
-        std::move(links),plan.transition_);
+        std::move(links),plan.transition_,plan.epoch_sequence_);
 }
 
 /** @brief Project eligible masks without selecting new products.
  * @param context Current owned context. @param mask Desired row types. @return Subset or absence. */
 std::optional<EpochProductContext> EpochProductSelector::restrict_observables(
     const EpochProductContext& context,RequiredObservables mask) const {
-    if(context.owner_!=owner_ || !last_epoch_ || context.reception_time_!=*last_epoch_)
+    if(context.owner_!=owner_ || !last_epoch_ || context.epoch_sequence_!=epoch_sequence_)
         return std::nullopt;
     std::vector<EpochProductLink> links;
     for(auto link:context.links_) {
@@ -481,7 +489,7 @@ std::optional<EpochProductContext> EpochProductSelector::restrict_observables(
     }
     if(links.empty()) return std::nullopt;
     return EpochProductContext(owner_,context.mode_,context.reception_time_,context.available_at_,
-        std::move(links),context.transition_);
+        std::move(links),context.transition_,context.epoch_sequence_);
 }
 
 /** @brief Recompute a selected epoch with exactly its frozen product context.
@@ -490,7 +498,7 @@ std::optional<EpochProductContext> EpochProductSelector::restrict_observables(
 LockedEpochResult EpochProductSelector::relinearize(const EpochProductContext& plan,
     const EpochAntennaKinematics& antenna) const {
     LockedEpochResult result{EpochProductStatus::StaleContext,{},std::nullopt};
-    if(plan.owner_!=owner_ || !last_epoch_ || plan.reception_time_!=*last_epoch_) return result;
+    if(plan.owner_!=owner_ || !last_epoch_ || plan.epoch_sequence_!=epoch_sequence_) return result;
     const auto& a=plan.mode_==ProductMode::Broadcast?antenna.broadcast:antenna.precise;
     if(!valid_antenna(a) || (plan.mode_==ProductMode::Precise &&
        (!precise_ || antenna.precise_frame!=precise_->binding.frame))) {
@@ -513,7 +521,7 @@ LockedEpochResult EpochProductSelector::relinearize(const EpochProductContext& p
     }
     result.status=EpochProductStatus::Success;
     result.context=EpochProductContext(owner_,plan.mode_,plan.reception_time_,plan.available_at_,
-        std::move(links),plan.transition_);
+        std::move(links),plan.transition_,plan.epoch_sequence_);
     return result;
 }
 
@@ -573,33 +581,60 @@ LockedEpochResult EpochProductSelector::refresh_local_context(const EpochProduct
     }
     result.status=EpochProductStatus::Success;
     result.context=EpochProductContext(owner_,plan.mode_,plan.reception_time_,plan.available_at_,
-        std::move(links),plan.transition_);
+        std::move(links),plan.transition_,plan.epoch_sequence_);
     return result;
 }
 
-/** @brief Re-evaluate initial candidate links at an outer iteration boundary.
- * @param initial Initial selector-owned plan. @param antenna Updated antenna.
+/**
+ * @brief Re-evaluate initial candidate links at an outer iteration boundary.
+ * @param initial Initial selector-owned plan.
+ * @param antenna Updated antenna.
  * @return Available subset and diagnostics, without modifying history or adding
  * previously product-unavailable links. Each retained link preserves provenance.
  */
 LockedEpochResult EpochProductSelector::refresh_available_links(const EpochProductContext& initial,
     const EpochAntennaKinematics& antenna) const {
+    return refresh_available_links_at_reception(initial,antenna,initial.reception_time_);
+}
+
+/**
+ * @brief Re-evaluate initial candidate links at a refined physical reception time.
+ * @param initial Initial selector-owned plan for the current epoch.
+ * @param antenna Updated antenna kinematics.
+ * @param reception_time Refined physical reception GPST.
+ * @return Available subset at the refined reception time and per-link diagnostics.
+ * @note Preserves selector history, epoch sequence and per-link product provenance.
+ */
+LockedEpochResult EpochProductSelector::refresh_available_links_at_reception(
+    const EpochProductContext& initial,const EpochAntennaKinematics& antenna,
+    GnssTime reception_time) const {
     LockedEpochResult result{EpochProductStatus::StaleContext,{},std::nullopt};
-    if(initial.owner_!=owner_ || !last_epoch_ || initial.reception_time_!=*last_epoch_) return result;
+    if(initial.owner_!=owner_ || !last_epoch_ || initial.epoch_sequence_!=epoch_sequence_)
+        return result;
+    try {static_cast<void>(reception_time.add_ns(-kNanosecondsPerSecond));}
+    catch(const std::overflow_error&) {
+        result.status=EpochProductStatus::InvalidInput;return result;
+    }
+    const EpochProductContext shifted(owner_,initial.mode_,reception_time,initial.available_at_,
+        initial.links_,initial.transition_,initial.epoch_sequence_);
     std::vector<EpochProductLink> links;
-    for(std::size_t i=0;i<initial.links_.size();++i) {
-        const auto one=restrict_links(initial,{i});
+    bool geometry_failure=false;
+    for(std::size_t i=0;i<shifted.links_.size();++i) {
+        const auto one=restrict_links(shifted,{i});
         if(!one) return result;
         auto refreshed=refresh_local_context(*one,antenna);
         if(refreshed.status==EpochProductStatus::InvalidInput) {
             result.status=refreshed.status;return result;
         }
+        geometry_failure=geometry_failure || refreshed.status==EpochProductStatus::GeometryFailure;
         for(auto& d:refreshed.diagnostics) result.diagnostics.push_back(std::move(d));
         if(refreshed.context) links.push_back(refreshed.context->links().front());
     }
-    result.status=links.empty()?EpochProductStatus::ProductsUnavailable:EpochProductStatus::Success;
-    if(!links.empty()) result.context=EpochProductContext(owner_,initial.mode_,initial.reception_time_,
-        initial.available_at_,std::move(links),initial.transition_);
+    result.status=links.empty()?
+        (geometry_failure?EpochProductStatus::GeometryFailure:EpochProductStatus::ProductsUnavailable):
+        EpochProductStatus::Success;
+    if(!links.empty()) result.context=EpochProductContext(owner_,initial.mode_,reception_time,
+        initial.available_at_,std::move(links),initial.transition_,initial.epoch_sequence_);
     return result;
 }
 

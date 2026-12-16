@@ -44,7 +44,9 @@ PositionVelocityResult solve_position_velocity_epoch(EpochProductSelector& selec
         out.velocity.status=DopplerStatus::InsufficientDoppler;
         out.status=PositionVelocityStatus::VelocityUnavailable;return out;
     }
-    auto refreshed=selector.refresh_available_links(*rate_context,state);
+    auto refreshed=(p.reception_time!=initial.reception_time())?
+        selector.refresh_available_links_at_reception(*rate_context,state,p.reception_time):
+        selector.refresh_available_links(*rate_context,state);
     out.velocity_product_diagnostics=std::move(refreshed.diagnostics);
     if(!refreshed.context) {
         out.velocity.status=DopplerStatus::ProductSelectionFailed;

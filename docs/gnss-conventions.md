@@ -11,7 +11,7 @@ Build a hardware-independent, undifferenced and uncombined physical observation 
 - SatelliteId combines constellation and satellite identifier, never a naked PRN.
 - SignalId identifies constellation, frequency band and tracking code (not just L1/L2); preserve source identifiers and RINEX mapping.
 - Signal-specific wavelength/frequency comes from a signal definition, with satellite channel where applicable.
-- GnssEpoch carries a common measurement time, receiver identity, clock validity/reset metadata and observations. Preserve original receiver timestamp and source provenance.
+- GnssEpoch carries a common measurement time, receiver identity, clock validity/reset metadata and observations. Preserve original receiver timestamp and source provenance. For `RXM-RAWX`, `measurement_time` stores the approximate receiver-local `rcvTow`; callers invoking SPP or sequential position/velocity with raw receiver timestamps select `ReceptionTimeConvention::ReceiverLocalTag` so physical reception GPST $t_{\mathrm{phys}} = t_{\mathrm{rcv}} - b_m/c$ is resolved explicitly rather than treating `rcvTow` as physical GPST or substituting `NAV-CLOCK` `clkB`.
 - Observation retains pseudorange in meters, phase in cycles, Doppler in Hz, C/N0, validity flags per observable, lock time, half-cycle status, available standard-deviation indicators, and explicit ambiguity arc identity. Missing is not zero.
 - Receiver roles, base coordinates, frame, antenna reference points and correction source are explicit.
 

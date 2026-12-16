@@ -507,6 +507,33 @@ TEST(EpochProducts, RestrictSelectedLinks) {
     EXPECT_FALSE(s.restrict_links(*r.context,{0}));
 }
 
+/**
+ * @brief Refreshing links at a refined physical reception time preserves selector sequence and rejects stale contexts.
+ */
+TEST(EpochProducts, RefreshAtRefinedReceptionTimePreservesSequenceAndRejectsStale) {
+    auto s=selector(ProductMode::Broadcast,std::nullopt);
+    const auto nominal=at(150);
+    const auto refined=nominal.add_ns(-21000000);
+    const auto r=s.begin_epoch(nominal,nominal,antenna_states(),{code()});
+    ASSERT_TRUE(r.context);
+    const auto shifted=s.refresh_available_links_at_reception(*r.context,antenna_states(),refined);
+    ASSERT_EQ(shifted.status,EpochProductStatus::Success);
+    ASSERT_TRUE(shifted.context);
+    EXPECT_EQ(shifted.context->reception_time(),refined);
+    ASSERT_EQ(shifted.context->links().size(),1u);
+    const auto& g0=std::get<GpsSignalGeometry>(r.context->links()[0].geometry);
+    const auto& g1=std::get<GpsSignalGeometry>(shifted.context->links()[0].geometry);
+    EXPECT_GT((g1.satellite.position_ecef_m-g0.satellite.position_ecef_m).norm(),10.0);
+    const auto relin=s.relinearize(*shifted.context,antenna_states());
+    ASSERT_TRUE(relin.context);
+    EXPECT_EQ(relin.context->reception_time(),refined);
+    const auto proj=s.restrict_observables(*shifted.context,{true,false,false});
+    ASSERT_TRUE(proj);
+    EXPECT_EQ(proj->reception_time(),refined);
+    ASSERT_TRUE(s.begin_epoch(at(151),at(151),antenna_states(),{code()}).context);
+    EXPECT_EQ(s.refresh_available_links_at_reception(*r.context,antenna_states(),refined).status,
+        EpochProductStatus::StaleContext);
+}
 
 }
 }

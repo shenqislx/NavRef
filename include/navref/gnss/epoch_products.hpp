@@ -3,6 +3,7 @@
 #include "navref/gnss/precise_observation_model.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <variant>
@@ -132,13 +133,14 @@ private:
     friend class EpochProductSelector;
     EpochProductContext(std::shared_ptr<const int> owner, ProductMode mode,
         GnssTime reception_time, GnssTime available_at, std::vector<EpochProductLink> links,
-        EpochProductTransition transition);
+        EpochProductTransition transition, std::uint64_t epoch_sequence);
     std::shared_ptr<const int> owner_;
     ProductMode mode_;
     GnssTime reception_time_;
     GnssTime available_at_;
     std::vector<EpochProductLink> links_;
     EpochProductTransition transition_;
+    std::uint64_t epoch_sequence_{0};
 };
 
 struct EpochSelectionResult {
@@ -190,12 +192,20 @@ public:
     [[nodiscard]] LockedEpochResult refresh_available_links(const EpochProductContext& initial,
         const EpochAntennaKinematics& antenna) const;
 
+    /* Outer reception-time refinement: re-evaluate initial product-available
+     * links at a refined physical reception GPST within the current epoch,
+     * preserving selection history and product provenance invariants. */
+    [[nodiscard]] LockedEpochResult refresh_available_links_at_reception(
+        const EpochProductContext& initial, const EpochAntennaKinematics& antenna,
+        GnssTime reception_time) const;
+
 private:
     Oracle oracle_;
     SignalBiasStore broadcast_biases_;
     const EpochProductPolicy policy_;
     std::optional<PreciseProductBundle> precise_;
     std::shared_ptr<const int> owner_;
+    std::uint64_t epoch_sequence_{0};
     std::optional<GnssTime> last_epoch_;
     std::optional<ProductMode> last_mode_;
     std::string last_datum_;
