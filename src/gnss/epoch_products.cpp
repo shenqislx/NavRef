@@ -628,6 +628,13 @@ LockedEpochResult EpochProductSelector::refresh_available_links_at_reception(
     LockedEpochResult result{EpochProductStatus::StaleContext,{},std::nullopt};
     if(initial.owner_!=owner_ || !last_epoch_ || initial.epoch_time_!=*last_epoch_)
         return result;
+    const bool valid_status=status==ReceptionTimeStatus::UnrefinedEpochTag ||
+        status==ReceptionTimeStatus::CallerAttestedPhysicalGpst ||
+        status==ReceptionTimeStatus::ClockCorrectedPhysicalGpst;
+    if(!valid_status || (reception_time!=initial.epoch_time_ &&
+       status==ReceptionTimeStatus::UnrefinedEpochTag)) {
+        result.status=EpochProductStatus::InvalidInput;return result;
+    }
     try {static_cast<void>(reception_time.add_ns(-kNanosecondsPerSecond));}
     catch(const std::overflow_error&) {
         result.status=EpochProductStatus::InvalidInput;return result;

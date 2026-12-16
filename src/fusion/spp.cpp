@@ -312,7 +312,7 @@ static bool valid_spp_solver_policy(const SppPolicy& policy) noexcept {
        band(policy.clock_reference_signal)==0 || policy.max_outer_reweights>20 ||
        !std::isfinite(policy.relative_covariance_tolerance) || policy.relative_covariance_tolerance<=0 ||
        policy.relative_covariance_tolerance>=1 || policy.max_reception_time_updates>10 ||
-       !std::isfinite(policy.reception_time_tolerance_s) || policy.reception_time_tolerance_s<=0 ||
+       !std::isfinite(policy.reception_time_tolerance_s) || policy.reception_time_tolerance_s<1e-9 ||
        !std::isfinite(policy.max_reception_time_correction_s) ||
        policy.max_reception_time_correction_s<=0);
 }

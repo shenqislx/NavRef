@@ -3,7 +3,6 @@
 #include "navref/gnss/precise_observation_model.hpp"
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <variant>

@@ -510,7 +510,7 @@ TEST(EpochProducts, RestrictSelectedLinks) {
 /**
  * @brief Refreshing links at a refined physical reception time keeps epoch_time immutable, tags status and rejects stale contexts.
  */
-TEST(EpochProducts, RefreshAtRefinedReceptionTimePreservesSequenceAndRejectsStale) {
+TEST(EpochProducts, RefreshAtRefinedReceptionTimePreservesEpochTimeAndRejectsStale) {
     auto s=selector(ProductMode::Broadcast,std::nullopt);
     const auto nominal=at(150);
     const auto refined=nominal.add_ns(-21000000);
@@ -519,6 +519,8 @@ TEST(EpochProducts, RefreshAtRefinedReceptionTimePreservesSequenceAndRejectsStal
     EXPECT_EQ(r.context->epoch_time(),nominal);
     EXPECT_EQ(r.context->reception_time(),nominal);
     EXPECT_EQ(r.context->reception_time_status(),ReceptionTimeStatus::UnrefinedEpochTag);
+    EXPECT_EQ(s.refresh_available_links_at_reception(*r.context,antenna_states(),refined,
+        ReceptionTimeStatus::UnrefinedEpochTag).status,EpochProductStatus::InvalidInput);
     const auto shifted=s.refresh_available_links_at_reception(*r.context,antenna_states(),refined);
     ASSERT_EQ(shifted.status,EpochProductStatus::Success);
     ASSERT_TRUE(shifted.context);
