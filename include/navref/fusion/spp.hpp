@@ -59,6 +59,10 @@ struct SppPolicy {
      * when Galileo observations are present alongside GPS (or into the four-state
      * receiver clock for Galileo-only epochs). */
     SignalId galileo_clock_reference_signal{SignalId::GalileoE1C};
+    /* Reference BeiDou signal absorbed into the BeiDou ISB state when BeiDou
+     * observations are present alongside GPS or Galileo (or into the four-state
+     * receiver clock for BeiDou-only epochs). */
+    SignalId beidou_clock_reference_signal{SignalId::BeidouB1I};
     std::string receiver_id;
     std::map<SignalId,SppReceiverBiasCalibration> receiver_bias_calibration;
     /* Number of additional outer solves after the initial solve. Zero freezes
@@ -122,13 +126,20 @@ struct SppSolution {
     double measurement_correlation_condition;
     GnssTime epoch_time;
     gnss::ReceptionTimeStatus reception_time_status{gnss::ReceptionTimeStatus::CallerAttestedPhysicalGpst};
-    /* Galileo-minus-GPS inter-system clock bias in metres (present for 5-state GPS+Galileo solves). */
+    /* Galileo-minus-GPS inter-system clock bias in metres (present when both GPS and Galileo are used). */
     std::optional<double> galileo_isb_m{};
     std::optional<double> galileo_isb_sigma_m{};
     /* Galileo reference signal whose receiver bias is absorbed into galileo_isb_m (mixed)
-     * or clock_bias_m (Galileo-only); absent for GPS-only solves. */
+     * or clock_bias_m (Galileo-only / Galileo+BeiDou); absent when no Galileo rows are used. */
     std::optional<SignalId> galileo_clock_reference_signal{};
-    /* Full 4x4 (single-constellation) or 5x5 (GPS+Galileo) conditional covariance. */
+    /* BeiDou-minus-base-clock inter-system clock bias in metres (present when BeiDou is paired
+     * with GPS or Galileo). */
+    std::optional<double> beidou_isb_m{};
+    std::optional<double> beidou_isb_sigma_m{};
+    /* BeiDou reference signal whose receiver bias is absorbed into beidou_isb_m (mixed)
+     * or clock_bias_m (BeiDou-only); absent when no BeiDou rows are used. */
+    std::optional<SignalId> beidou_clock_reference_signal{};
+    /* Full conditional covariance (4x4 single-, 5x5 dual-, or 6x6 triple-constellation). */
     std::optional<Eigen::MatrixXd> full_covariance{};
 };
 
@@ -156,12 +167,12 @@ struct SppResult {
     std::vector<gnss::EpochLinkDiagnostic> reception_time_diagnostics;
 };
 
-/* GPS/Galileo code-only SPP (four-state single-constellation or five-state
- * GPS+Galileo with ISB), with caller-provided seed, corrections and noise.
- * One begin_epoch per call. ReceptionTimeConvention defaults to PhysicalGpst
- * (no time-tag shift); ReceiverLocalTag performs bounded outer fixed-point
- * refinement t_phys = t_rcv - b_m / c. No automatic cold start, product switch,
- * outlier rejection or inter-epoch state carry-over. */
+/* Multi-constellation GPS/Galileo/BeiDou code-only SPP (4-state single-,
+ * 5-state dual-, or 6-state triple-constellation with ISBs), with caller-provided
+ * seed, corrections and noise. One begin_epoch per call. ReceptionTimeConvention
+ * defaults to PhysicalGpst (no time-tag shift); ReceiverLocalTag performs bounded
+ * outer fixed-point refinement t_phys = t_rcv - b_m / c. No automatic cold start,
+ * product switch, outlier rejection or inter-epoch state carry-over. */
 [[nodiscard]] SppResult solve_pseudorange_position_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
@@ -178,7 +189,7 @@ struct SppResult {
     const SppPolicy& policy = {});
 
 
-/** @brief Solve GPS/Galileo pseudorange position using the built-in code error model.
+/** @brief Solve GPS/Galileo/BeiDou pseudorange position using the built-in code error model.
  * @param selector Session selector. @param reception GPST. @param available_at Cutoff.
  * @param seed Initial antenna. @param clock_seed_m Initial clock metres. @param requests Code links.
  * @param path Corrections with provenance. @param policy Solver and noise policy.

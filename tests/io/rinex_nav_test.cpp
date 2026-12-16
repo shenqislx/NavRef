@@ -117,6 +117,48 @@ std::string galileo_record(const std::string& epoch = "E02 2020 01 05 00 00 00",
 }
 
 /**
+ * @brief Construct a BeiDou D1 or D2 broadcast fixture.
+ * @param epoch First 23 characters including satellite and BDT calendar.
+ * @param bdt_week Native BDT week (GPS week - 1356).
+ * @param toe_bdt Seconds of BDT week.
+ * @param accuracy SV accuracy in metres.
+ * @param sat_h1 Autonomous health flag (0 or 1).
+ * @param tgd1 Optional TGD1 field text.
+ * @param tgd2 Optional TGD2 field text.
+ * @param transmission Optional BDT transmission time field text.
+ * @param aodc Optional AODC field text.
+ * @return Eight BeiDou navigation lines.
+ */
+std::string beidou_record(const std::string& epoch = "C06 2020 01 05 00 00 00",
+                          int bdt_week = 731, double toe_bdt = 0.0,
+                          double accuracy = 2.0, int sat_h1 = 0,
+                          const std::string& tgd1 = number(2.3e-9, 'E'),
+                          const std::string& tgd2 = number(-1.8e-9, 'E'),
+                          const std::string& transmission = number(0.0, 'E'),
+                          const std::string& aodc = number(1.0, 'E')) {
+    std::string result = epoch + number(3.23e-4, 'E') + number(1.79e-12, 'E') + number(0.0, 'E') + "\n";
+    const std::array<std::array<double, 4>, 4> rows{{
+        {{1, 25.4, 1.07e-9, -1.18}},
+        {{5.7e-7, 2.9e-3, -1.2e-6, 6493.068}},
+        {{toe_bdt, -8.6e-8, -0.80, -5.8e-8}},
+        {{1.028, 293.0, -2.19, -2.31e-9}}
+    }};
+    for (const auto& row : rows) {
+        result += "    ";
+        for (const auto value : row) {
+            result += number(value, 'E');
+        }
+        result += "\n";
+    }
+    result += "    " + number(1.42e-10, 'E') + number(0.0, 'E') +
+              number(static_cast<double>(bdt_week), 'E') + number(0.0, 'E') + "\n";
+    result += "    " + number(accuracy, 'E') + number(static_cast<double>(sat_h1), 'E') +
+              tgd1 + tgd2 + "\n";
+    result += "    " + transmission + aodc + "\n";
+    return result;
+}
+
+/**
  * @brief Parse a synthetic navigation file.
  * @param text File content.
  * @return Decoded data.
@@ -229,15 +271,18 @@ TEST(RinexNav, GpsLnavFields) {
     EXPECT_EQ(e.source_line, 3u);
 }
 
-/** @brief Verify version-dependent GLONASS row counts, Galileo decoding and mixed skipping. */
+/** @brief Verify version-dependent GLONASS row counts, Galileo/BeiDou decoding and mixed skipping. */
 TEST(RinexNav, MixedRinex3) {
     for (const std::string version : {"3.04", "3.05"}) {
         const auto result = parse(header(version) +
             opaque_record("R01", version == "3.05" ? 5 : 4) +
-            opaque_record("S20", 4) + opaque_record("C01", 8) +
+            opaque_record("S20", 4) +
+            beidou_record("C01 2020 01 05 00 00 00", 731, 0.0) +
             galileo_record("E01 2020 01 05 00 00 00") + opaque_record("J01", 8) +
             opaque_record("I01", 8) + gps_record());
-        EXPECT_EQ(result.skipped_records, 5u);
+        EXPECT_EQ(result.skipped_records, 4u);
+        ASSERT_EQ(result.beidou.size(), 1u);
+        EXPECT_EQ(result.beidou.front().satellite, (SatelliteId{Constellation::Beidou, 1}));
         ASSERT_EQ(result.galileo.size(), 1u);
         EXPECT_EQ(result.galileo.front().satellite, (SatelliteId{Constellation::Galileo, 1}));
         ASSERT_EQ(result.gps_lnav.size(), 1u);
@@ -246,16 +291,21 @@ TEST(RinexNav, MixedRinex3) {
     }
 }
 
-/** @brief Verify RINEX 4 explicit records, Galileo INAV/FNAV decoding and unsupported skipping. */
+/** @brief Verify RINEX 4 explicit records, Galileo/BeiDou decoding and unsupported skipping. */
 TEST(RinexNav, MixedRinex4) {
     for (const std::string version : {"4.00", "4.01", "4.02"}) {
         const auto result = parse(header(version) + "> ION G   LNAV\n    opaque\n" +
             "> EPH J01 CNAV\n" + opaque_record("J01", 9) +
             "> EPH E01 INAV\n" + galileo_record("E01 2020 01 05 00 00 00") +
+            "> EPH C01 D2\n" + beidou_record("C01 2020 01 05 00 00 00", 731, 0.0) +
+            "> EPH C19 D1\n" + beidou_record("C19 2020 01 05 00 00 00", 731, 0.0) +
             "> EPH G12 LNAV\n" + gps_record());
         EXPECT_EQ(result.skipped_records, 2u);
         ASSERT_EQ(result.galileo.size(), 1u);
         EXPECT_EQ(result.galileo.front().satellite, (SatelliteId{Constellation::Galileo, 1}));
+        ASSERT_EQ(result.beidou.size(), 2u);
+        EXPECT_EQ(result.beidou[0].satellite, (SatelliteId{Constellation::Beidou, 1}));
+        EXPECT_EQ(result.beidou[1].satellite, (SatelliteId{Constellation::Beidou, 19}));
         ASSERT_EQ(result.gps_lnav.size(), 1u);
         EXPECT_EQ(result.gps_lnav.front().satellite.number, 12);
     }
@@ -328,6 +378,71 @@ TEST(RinexNav, RejectMalformedGalileo) {
         galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 517))), std::runtime_error);
     EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH E05 INAV\n" +
         galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 768))), std::runtime_error);
+}
+
+/**
+ * @brief Verify BeiDou D1/D2 field mappings, exact BDT-to-GPST +14 s conversion and week-rollover handling.
+ */
+TEST(RinexNav, BeidouD1AndD2Fields) {
+    for (const std::string version : {"3.04", "3.05"}) {
+        const auto result = parse(header(version, 'C') +
+            beidou_record("C06 2020 01 05 00 00 00", 731, 0.0, 2.0, 0,
+                          number(2.3e-9, 'E'), number(-1.8e-9, 'E'),
+                          number(-10.0, 'E'), number(4.0, 'E')) +
+            beidou_record("C63 2020 01 04 23 59 50", 730, 604790.0, 2.0, 1,
+                          "                   ", "                   ",
+                          "                   ", "                   "));
+        EXPECT_EQ(result.skipped_records, 0u);
+        ASSERT_EQ(result.beidou.size(), 2u);
+        const auto& d1 = result.beidou[0];
+        EXPECT_EQ(d1.satellite, (SatelliteId{Constellation::Beidou, 6}));
+        EXPECT_EQ(d1.bdt_week, 731);
+        EXPECT_DOUBLE_EQ(d1.toe_bdt_s, 0.0);
+        EXPECT_EQ(d1.toc, GnssTime::from_week_tow(2087, 14000000000LL));
+        EXPECT_EQ(d1.toe, GnssTime::from_week_tow(2087, 14000000000LL));
+        EXPECT_EQ(d1.aode, 1u);
+        EXPECT_EQ(d1.sat_h1, 0u);
+        EXPECT_DOUBLE_EQ(d1.sv_accuracy_m, 2.0);
+        ASSERT_TRUE(d1.tgd1_s && d1.tgd2_s && d1.aodc && d1.transmission_time);
+        EXPECT_DOUBLE_EQ(*d1.tgd1_s, 2.3e-9);
+        EXPECT_DOUBLE_EQ(*d1.tgd2_s, -1.8e-9);
+        EXPECT_EQ(*d1.aodc, 4u);
+        EXPECT_EQ(*d1.transmission_time, GnssTime::from_week_tow(2087, 4000000000LL));
+
+        /* BDT week 730 + 604790 s + 14 s rolls cleanly into GPS week 2087 + 4 s. */
+        const auto& d2 = result.beidou[1];
+        EXPECT_EQ(d2.satellite, (SatelliteId{Constellation::Beidou, 63}));
+        EXPECT_EQ(d2.bdt_week, 730);
+        EXPECT_DOUBLE_EQ(d2.toe_bdt_s, 604790.0);
+        EXPECT_EQ(d2.toc, GnssTime::from_week_tow(2087, 4000000000LL));
+        EXPECT_EQ(d2.toe, GnssTime::from_week_tow(2087, 4000000000LL));
+        EXPECT_EQ(d2.sat_h1, 1u);
+        EXPECT_FALSE(d2.tgd1_s);
+        EXPECT_FALSE(d2.tgd2_s);
+        EXPECT_FALSE(d2.aodc);
+        EXPECT_FALSE(d2.transmission_time);
+    }
+}
+
+/**
+ * @brief Reject malformed BeiDou PRN, BDT week, health, TGD range, accuracy and RINEX 4 D1/D2 mismatches.
+ */
+TEST(RinexNav, RejectMalformedBeidou) {
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
+        beidou_record("C64 2020 01 05 00 00 00", 731, 0.0))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
+        beidou_record("C06 2020 01 05 00 00 00", 731, 0.0, -1.0))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
+        beidou_record("C06 2020 01 05 00 00 00", 731, 0.0, 2.0, 2))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
+        beidou_record("C06 2020 01 05 00 00 00", 733, 0.0))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
+        beidou_record("C06 2020 01 05 00 00 00", 731, 0.0, 2.0, 0,
+                      number(1.0e-6, 'E')))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH C01 D1\n" +
+        beidou_record("C01 2020 01 05 00 00 00", 731, 0.0))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH C19 D2\n" +
+        beidou_record("C19 2020 01 05 00 00 00", 731, 0.0))), std::runtime_error);
 }
 
 /** @brief Verify modern GPS field mappings and distinct TOC, TOP and message transmission epochs. */

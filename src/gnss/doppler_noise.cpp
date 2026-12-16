@@ -16,7 +16,7 @@ using noise_detail::positive;
 using noise_detail::valid_mapping;
 
 /**
- * @brief Check supported GPS or Galileo signal.
+ * @brief Check supported GPS, Galileo or BeiDou signal.
  * @param signal Signal.
  * @return Validity.
  */
@@ -24,11 +24,12 @@ bool supported_signal(SignalId signal) {
     return signal==SignalId::GpsL1Ca || signal==SignalId::GpsL5I || signal==SignalId::GpsL5Q ||
            signal==SignalId::GalileoE1B || signal==SignalId::GalileoE1C ||
            signal==SignalId::GalileoE5aI || signal==SignalId::GalileoE5aQ ||
-           signal==SignalId::GalileoE5bI || signal==SignalId::GalileoE5bQ;
+           signal==SignalId::GalileoE5bI || signal==SignalId::GalileoE5bQ ||
+           signal==SignalId::BeidouB1I || signal==SignalId::BeidouB3I;
 }
 
 /**
- * @brief Check GPS or Galileo row identity.
+ * @brief Check GPS, Galileo or BeiDou row identity.
  * @param sat Satellite.
  * @param sig Signal.
  * @return Validity.
@@ -41,6 +42,9 @@ bool supported(SatelliteId sat,SignalId sig) {
         return sig==SignalId::GalileoE1B || sig==SignalId::GalileoE1C ||
                sig==SignalId::GalileoE5aI || sig==SignalId::GalileoE5aQ ||
                sig==SignalId::GalileoE5bI || sig==SignalId::GalileoE5bQ;
+    }
+    if(sat.constellation==Constellation::Beidou && sat.number>=1 && sat.number<=63) {
+        return sig==SignalId::BeidouB1I || sig==SignalId::BeidouB3I;
     }
     return false;
 }

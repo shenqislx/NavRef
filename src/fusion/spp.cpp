@@ -48,14 +48,16 @@ EpochAntennaKinematics displaced(EpochAntennaKinematics antenna,ProductMode mode
 }
 
 /**
- * @brief Map supported GPS or Galileo code to constellation-local frequency band group.
+ * @brief Map supported GPS, Galileo or BeiDou code to constellation-local frequency band group.
  * @param signal Signal.
  * @return Band number or zero if unsupported.
  */
 int band(SignalId signal) {
     if(signal==SignalId::GpsL1Ca || signal==SignalId::GalileoE1B || signal==SignalId::GalileoE1C) return 1;
+    if(signal==SignalId::BeidouB1I) return 2;
     if(signal==SignalId::GpsL5I || signal==SignalId::GpsL5Q ||
        signal==SignalId::GalileoE5aI || signal==SignalId::GalileoE5aQ) return 5;
+    if(signal==SignalId::BeidouB3I) return 6;
     if(signal==SignalId::GalileoE5bI || signal==SignalId::GalileoE5bQ) return 7;
     return 0;
 }
@@ -81,6 +83,44 @@ bool is_galileo_code_signal(SignalId signal) {
 }
 
 /**
+ * @brief Check whether a signal belongs to supported BeiDou code signals.
+ * @param signal Signal.
+ * @return True for BeiDou B1I or B3I.
+ */
+bool is_beidou_code_signal(SignalId signal) {
+    return signal==SignalId::BeidouB1I || signal==SignalId::BeidouB3I;
+}
+
+struct ClockLayout {
+    bool has_gps{false};
+    bool has_galileo{false};
+    bool has_beidou{false};
+    Eigen::Index state_dim{4};
+    std::optional<Eigen::Index> galileo_isb_index;
+    std::optional<Eigen::Index> beidou_isb_index;
+};
+
+/**
+ * @brief Build multi-constellation clock and ISB state layout from active constellation flags.
+ * @param has_gps True if at least one GPS code row is accepted.
+ * @param has_galileo True if at least one Galileo code row is accepted.
+ * @param has_beidou True if at least one BeiDou code row is accepted.
+ * @return State dimension (4, 5 or 6) and optional ISB column indices.
+ */
+ClockLayout make_clock_layout(bool has_gps,bool has_galileo,bool has_beidou) {
+    ClockLayout layout{has_gps,has_galileo,has_beidou,4,std::nullopt,std::nullopt};
+    Eigen::Index next=4;
+    if(has_gps) {
+        if(has_galileo) layout.galileo_isb_index=next++;
+        if(has_beidou) layout.beidou_isb_index=next++;
+    } else if(has_galileo) {
+        if(has_beidou) layout.beidou_isb_index=next++;
+    }
+    layout.state_dim=next;
+    return layout;
+}
+
+/**
  * @brief Resolve a calibrated additive receiver bias relative to the constellation clock reference.
  * @param signal Exact tracking signal.
  * @param time Reception GPST.
@@ -88,7 +128,8 @@ bool is_galileo_code_signal(SignalId signal) {
  * @return Mean and residual sigma, or absence for uncalibrated signal.
  */
 std::optional<std::pair<double,double>> receiver_bias(SignalId signal,GnssTime time,const SppPolicy& policy) {
-    if(signal==policy.clock_reference_signal || signal==policy.galileo_clock_reference_signal)
+    if(signal==policy.clock_reference_signal || signal==policy.galileo_clock_reference_signal ||
+       signal==policy.beidou_clock_reference_signal)
         return std::make_pair(0.0,0.0);
     const auto it=policy.receiver_bias_calibration.find(signal);
     if(it==policy.receiver_bias_calibration.end()) return std::nullopt;
@@ -134,8 +175,7 @@ struct ScreenedEpoch {
     std::optional<Eigen::MatrixXd> R;
     std::optional<estimation::MeasurementWhitening> whitening;
     std::size_t distinct_satellites{0};
-    bool has_gps{false};
-    bool has_galileo{false};
+    ClockLayout layout{};
     SppStatus status{SppStatus::InsufficientCode};
 };
 
@@ -144,7 +184,8 @@ struct ScreenedEpoch {
  * @param selector Session selector.
  * @param pool Current candidate plan.
  * @param clock Reference receiver clock in metres.
- * @param galileo_isb Galileo-minus-GPS ISB in metres (used when both systems are present).
+ * @param galileo_isb Galileo ISB in metres (used when Galileo is a secondary system).
+ * @param beidou_isb BeiDou ISB in metres (used when BeiDou is a secondary system).
  * @param path Path evaluator.
  * @param noise Noise evaluator.
  * @param multicode Enable distinct bands per satellite.
@@ -152,8 +193,8 @@ struct ScreenedEpoch {
  * @return Accepted subset and explicit exclusions, in original row order.
  */
 ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductContext& pool,double clock,
-    double galileo_isb,const SppPathEvaluator& path,const SppStochasticEvaluator& noise,
-    bool multicode,const SppPolicy& policy) {
+    double galileo_isb,double beidou_isb,const SppPathEvaluator& path,
+    const SppStochasticEvaluator& noise,bool multicode,const SppPolicy& policy) {
     ScreenedEpoch out;
     out.receiver_id=policy.receiver_id;
     std::vector<std::size_t> indices;
@@ -177,7 +218,9 @@ ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductContext& p
             continue;
         }
         terms->corrections.other_code_m+=bias->first;
-        const double row_clock=clock+(o.satellite.constellation==Constellation::Galileo?galileo_isb:0.0);
+        double row_clock=clock;
+        if(o.satellite.constellation==Constellation::Galileo) row_clock+=galileo_isb;
+        else if(o.satellite.constellation==Constellation::Beidou) row_clock+=beidou_isb;
         const auto p=predict_epoch_link(link,{row_clock},terms->corrections,std::nullopt).pseudorange;
         if(p.status!=ObservationStatus::Success || !p.value || !p.value->jacobian.position) {
             out.exclusions.push_back({o.satellite,o.signal,SppExclusionReason::PredictionFailure,p.status});
@@ -219,11 +262,14 @@ ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductContext& p
         satellites.insert(o.satellite);bands.emplace(o.satellite,band(o.signal));
     }
     out.distinct_satellites=satellites.size();
+    bool has_gps=false,has_galileo=false,has_beidou=false;
     for(const auto& s:satellites) {
-        if(s.constellation==Constellation::Gps) out.has_gps=true;
-        if(s.constellation==Constellation::Galileo) out.has_galileo=true;
+        if(s.constellation==Constellation::Gps) has_gps=true;
+        if(s.constellation==Constellation::Galileo) has_galileo=true;
+        if(s.constellation==Constellation::Beidou) has_beidou=true;
     }
-    const std::size_t min_sats=(out.has_gps && out.has_galileo)?5u:4u;
+    out.layout=make_clock_layout(has_gps,has_galileo,has_beidou);
+    const auto min_sats=static_cast<std::size_t>(out.layout.state_dim);
     if(satellites.size()<min_sats) return out;
     out.R=assemble_code_covariance(out.noise,&out.ionosphere_diagnostics);
     if(!out.R) {out.status=SppStatus::InvalidCovariance;return out;}
@@ -293,17 +339,18 @@ std::optional<double> covariance_change(const ScreenedEpoch& a,const ScreenedEpo
  * @param plan Locked product plan.
  * @param model Frozen noise, provenance and receiver calibration.
  * @param clock Reference receiver clock in metres.
- * @param galileo_isb Galileo-minus-GPS ISB in metres (used when both systems are present).
+ * @param galileo_isb Galileo ISB in metres (used when Galileo is a secondary system).
+ * @param beidou_isb BeiDou ISB in metres (used when BeiDou is a secondary system).
  * @param path Deterministic path evaluator.
  * @return Linearization or unavailable model.
  * @note Path terms are recomputed; use supplied gradient or flag the frozen-path approximation.
  */
 std::optional<Linearization> linearize(const EpochProductContext& plan,
-    const ScreenedEpoch& model,double clock,double galileo_isb,const SppPathEvaluator& path) {
+    const ScreenedEpoch& model,double clock,double galileo_isb,double beidou_isb,
+    const SppPathEvaluator& path) {
     const auto n=static_cast<Eigen::Index>(plan.links().size());
-    const bool has_isb=model.has_gps && model.has_galileo;
-    const Eigen::Index cols=has_isb?5:4;
-    Linearization x{Eigen::MatrixXd::Zero(n,cols),Eigen::VectorXd(n),{},0.0};
+    const auto& layout=model.layout;
+    Linearization x{Eigen::MatrixXd::Zero(n,layout.state_dim),Eigen::VectorXd(n),{},0.0};
     for(Eigen::Index i=0;i<n;++i) {
         const auto row=static_cast<std::size_t>(i);
         const auto& link=plan.links()[row];
@@ -312,8 +359,10 @@ std::optional<Linearization> linearize(const EpochProductContext& plan,
            plan.reception_time(),model.receiver_id) ||
            !same_provenance(model.contexts[row],terms->correction_context)) return std::nullopt;
         terms->corrections.other_code_m+=model.bias_means[row];
-        const bool is_gal=link.request.observation.satellite.constellation==Constellation::Galileo;
-        const double row_clock=clock+(has_isb && is_gal?galileo_isb:0.0);
+        const auto constellation=link.request.observation.satellite.constellation;
+        double row_clock=clock;
+        if(constellation==Constellation::Galileo && layout.galileo_isb_index) row_clock+=galileo_isb;
+        else if(constellation==Constellation::Beidou && layout.beidou_isb_index) row_clock+=beidou_isb;
         const auto p=predict_epoch_link(link,{row_clock},terms->corrections,std::nullopt).pseudorange;
         if(p.status!=ObservationStatus::Success || !p.value || !p.value->jacobian.position)
             return std::nullopt;
@@ -321,7 +370,10 @@ std::optional<Linearization> linearize(const EpochProductContext& plan,
         if(terms->code_position_gradient) x.H.block<1,3>(i,0)+=terms->code_position_gradient->transpose();
         else x.frozen_path_jacobian=true;
         x.H(i,3)=p.value->jacobian.clock_bias;
-        if(has_isb) x.H(i,4)=is_gal?p.value->jacobian.clock_bias:0.0;
+        if(constellation==Constellation::Galileo && layout.galileo_isb_index)
+            x.H(i,*layout.galileo_isb_index)=p.value->jacobian.clock_bias;
+        if(constellation==Constellation::Beidou && layout.beidou_isb_index)
+            x.H(i,*layout.beidou_isb_index)=p.value->jacobian.clock_bias;
         x.residual(i)=p.value->residual;
         x.rows.push_back({link.request.observation.satellite,link.request.observation.signal,
                           p.value->residual,std::sqrt((*model.R)(i,i))});
@@ -333,6 +385,41 @@ std::optional<Linearization> linearize(const EpochProductContext& plan,
     x.cost=x.residual.squaredNorm();
     if(!std::isfinite(x.cost) || !x.H.allFinite() || !x.residual.allFinite()) return std::nullopt;
     return x;
+}
+
+/**
+ * @brief Test whether a WLS state increment satisfies position, clock and ISB tolerances.
+ * @param delta State increment vector.
+ * @param layout Active multi-constellation clock layout.
+ * @param policy Convergence tolerances.
+ * @return True if all active components are within tolerance.
+ */
+bool step_converged(const Eigen::VectorXd& delta,const ClockLayout& layout,const SppPolicy& policy) {
+    if(delta.size()!=layout.state_dim) return false;
+    if(delta.head<3>().norm()>policy.position_tolerance_m ||
+       std::abs(delta(3))>policy.clock_tolerance_m) return false;
+    if(layout.galileo_isb_index && std::abs(delta(*layout.galileo_isb_index))>policy.clock_tolerance_m)
+        return false;
+    if(layout.beidou_isb_index && std::abs(delta(*layout.beidou_isb_index))>policy.clock_tolerance_m)
+        return false;
+    return true;
+}
+
+/**
+ * @brief Extract an optional ISB marginal standard deviation with finite/nonnegative guard.
+ * @param covariance Full WLS state covariance.
+ * @param index Optional ISB state index.
+ * @param valid Set to false if variance is nonfinite or significantly negative.
+ * @return Standard deviation in metres, or nullopt if index is absent.
+ */
+std::optional<double> isb_sigma(const Eigen::MatrixXd& covariance,
+                                std::optional<Eigen::Index> index,bool& valid) {
+    if(!index) return std::nullopt;
+    const double variance=covariance(*index,*index);
+    if(!std::isfinite(variance) || variance<-1e-15) {
+        valid=false;return std::nullopt;
+    }
+    return std::sqrt(std::max(0.0,variance));
 }
 
 /** @brief Map a numerical WLS outcome to an SPP status.
@@ -366,6 +453,7 @@ static bool valid_spp_solver_policy(const SppPolicy& policy) noexcept {
        !estimation::valid_covariance_policy(policy.wls.measurement_covariance) ||
        !is_gps_code_signal(policy.clock_reference_signal) ||
        !is_galileo_code_signal(policy.galileo_clock_reference_signal) ||
+       !is_beidou_code_signal(policy.beidou_clock_reference_signal) ||
        policy.max_outer_reweights>20 ||
        !std::isfinite(policy.relative_covariance_tolerance) || policy.relative_covariance_tolerance<=0 ||
        policy.relative_covariance_tolerance>=1 || policy.max_reception_time_updates>10 ||
@@ -428,8 +516,9 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
     auto antenna=seed;
     double clock=clock_seed_m;
     double galileo_isb=0.0;
+    double beidou_isb=0.0;
     std::size_t reweights_this_time=0;
-    auto model=screen(selector,active_initial,clock,galileo_isb,path,noise,multicode,policy);
+    auto model=screen(selector,active_initial,clock,galileo_isb,beidou_isb,path,noise,multicode,policy);
     for(;;) {
         result.accepted_noise=model.noise;
         result.accepted_correction_contexts=model.contexts;
@@ -438,10 +527,11 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
         result.exclusions=model.exclusions;
         if(model.status!=SppStatus::Success) {result.status=model.status;return result;}
         auto plan=*model.context;
-        const bool has_isb=model.has_gps && model.has_galileo;
-        if(!has_isb) galileo_isb=0.0;
+        const auto& layout=model.layout;
+        if(!layout.galileo_isb_index) galileo_isb=0.0;
+        if(!layout.beidou_isb_index) beidou_isb=0.0;
         const Eigen::VectorXd ones=Eigen::VectorXd::Ones(static_cast<Eigen::Index>(model.noise.size()));
-        auto current=linearize(plan,model,clock,galileo_isb,path);
+        auto current=linearize(plan,model,clock,galileo_isb,beidou_isb,path);
         if(!current) {result.status=SppStatus::ModelUnavailable;return result;}
         for(std::size_t iteration=0;;++iteration) {
             auto fit=estimation::solve_wls(current->H,current->residual,ones,policy.wls);
@@ -450,13 +540,11 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 result.status=map_status(fit.status);return result;
             }
             const Eigen::VectorXd delta=*fit.increment;
-            const bool isb_converged=!has_isb || std::abs(delta(4))<=policy.clock_tolerance_m;
-            if(delta.head<3>().norm()<=policy.position_tolerance_m &&
-               std::abs(delta(3))<=policy.clock_tolerance_m && isb_converged) {
+            if(step_converged(delta,layout,policy)) {
                 auto refreshed=selector.refresh_available_links(active_initial,antenna);
                 result.outer_product_diagnostics=refreshed.diagnostics;
                 ScreenedEpoch final_model;
-                if(refreshed.context) final_model=screen(selector,*refreshed.context,clock,galileo_isb,path,noise,multicode,policy);
+                if(refreshed.context) final_model=screen(selector,*refreshed.context,clock,galileo_isb,beidou_isb,path,noise,multicode,policy);
                 result.final_noise_diagnostics=final_model.diagnostics;
                 result.final_ionosphere_covariance_diagnostics=final_model.ionosphere_diagnostics;
                 result.final_screen_exclusions=final_model.exclusions;
@@ -503,7 +591,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                         current_reception=target_reception;
                         reweights_this_time=0;
                         ++result.reception_time_updates;
-                        model=screen(selector,active_initial,clock,galileo_isb,path,noise,multicode,policy);
+                        model=screen(selector,active_initial,clock,galileo_isb,beidou_isb,path,noise,multicode,policy);
                         break;
                     }
                 }
@@ -511,37 +599,40 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 std::map<SignalId,SppReceiverBiasCalibration> applied;
                 for(const auto& row:model.noise)
                     if(row.signal!=policy.clock_reference_signal &&
-                       row.signal!=policy.galileo_clock_reference_signal)
+                       row.signal!=policy.galileo_clock_reference_signal &&
+                       row.signal!=policy.beidou_clock_reference_signal)
                         applied.emplace(row.signal,policy.receiver_bias_calibration.at(row.signal));
                 const auto time_status=policy.reception_time_convention==ReceptionTimeConvention::ReceiverLocalTag?
                     ReceptionTimeStatus::ClockCorrectedPhysicalGpst:
                     ReceptionTimeStatus::CallerAttestedPhysicalGpst;
-                const SignalId ref_sig=model.has_gps?policy.clock_reference_signal:
-                    policy.galileo_clock_reference_signal;
+                const SignalId ref_sig=layout.has_gps?policy.clock_reference_signal:
+                    (layout.has_galileo?policy.galileo_clock_reference_signal:
+                     policy.beidou_clock_reference_signal);
                 const Eigen::Matrix4d cov4=fit.covariance->topLeftCorner<4,4>();
-                const std::optional<double> isb_out=has_isb?std::optional<double>(galileo_isb):std::nullopt;
-                std::optional<double> isb_sig;
-                if(has_isb) {
-                    const double isb_var=(*fit.covariance)(4,4);
-                    if(!std::isfinite(isb_var) || isb_var<-1e-15) {
-                        result.status=SppStatus::InvalidCovariance;return result;
-                    }
-                    isb_sig=std::sqrt(std::max(0.0,isb_var));
-                }
-                const std::optional<SignalId> gal_ref=model.has_galileo?
+                bool cov_ok=true;
+                const std::optional<double> gal_isb_out=layout.galileo_isb_index?
+                    std::optional<double>(galileo_isb):std::nullopt;
+                const std::optional<double> gal_isb_sig=isb_sigma(*fit.covariance,layout.galileo_isb_index,cov_ok);
+                const std::optional<double> bds_isb_out=layout.beidou_isb_index?
+                    std::optional<double>(beidou_isb):std::nullopt;
+                const std::optional<double> bds_isb_sig=isb_sigma(*fit.covariance,layout.beidou_isb_index,cov_ok);
+                if(!cov_ok) {result.status=SppStatus::InvalidCovariance;return result;}
+                const std::optional<SignalId> gal_ref=layout.has_galileo?
                     std::optional<SignalId>(policy.galileo_clock_reference_signal):std::nullopt;
+                const std::optional<SignalId> bds_ref=layout.has_beidou?
+                    std::optional<SignalId>(policy.beidou_clock_reference_signal):std::nullopt;
                 const std::string frame=mode==ProductMode::Broadcast?
-                    (model.has_gps?"WGS84":"GTRF"):antenna.precise_frame;
+                    broadcast_frame(layout.has_gps,layout.has_galileo):antenna.precise_frame;
                 const std::string clock_datum=mode==ProductMode::Broadcast?
-                    (has_isb?"gps-galileo-broadcast-if-reference":
-                     (model.has_galileo?"galileo-broadcast-if-reference":"gps-broadcast-if-reference")):
+                    broadcast_clock_datum(layout.has_gps,layout.has_galileo,layout.has_beidou):
                     plan.transition().current_datum;
                 result.solution=SppSolution{state.position_ecef_m,clock,cov4,mode,
                     frame,clock_datum,current_reception,current->rows,current->cost,
                     current->H.rows()-current->H.cols(),current->frozen_path_jacobian,model.distinct_satellites,*model.R,
                     ref_sig,policy.receiver_id,std::move(applied),
                     model.whitening->condition_number(),epoch_time,time_status,
-                    isb_out,isb_sig,gal_ref,*fit.covariance};
+                    gal_isb_out,gal_isb_sig,gal_ref,
+                    bds_isb_out,bds_isb_sig,bds_ref,*fit.covariance};
                 result.status=SppStatus::Success;return result;
             }
             if(iteration==policy.max_iterations) {result.status=SppStatus::NonConvergence;return result;}
@@ -550,8 +641,12 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
             for(std::size_t trial=0;trial<=policy.max_backtracks;++trial,scale*=0.5) {
                 auto candidate=displaced(antenna,mode,scale*delta.head<3>());
                 const double candidate_clock=clock+scale*delta(3);
-                const double candidate_isb=has_isb?(galileo_isb+scale*delta(4)):0.0;
-                if(!std::isfinite(candidate_clock) || !std::isfinite(candidate_isb)) continue;
+                const double candidate_gal_isb=layout.galileo_isb_index?
+                    (galileo_isb+scale*delta(*layout.galileo_isb_index)):0.0;
+                const double candidate_bds_isb=layout.beidou_isb_index?
+                    (beidou_isb+scale*delta(*layout.beidou_isb_index)):0.0;
+                if(!std::isfinite(candidate_clock) || !std::isfinite(candidate_gal_isb) ||
+                   !std::isfinite(candidate_bds_isb)) continue;
                 auto locked=selector.relinearize(plan,candidate);
                 bool refreshed=false;
                 if(!locked.context && mode==ProductMode::Precise) {
@@ -563,7 +658,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                     result.local_diagnostics=locked.diagnostics;continue;
                 }
                 local_available=true;
-                auto next=linearize(*locked.context,model,candidate_clock,candidate_isb,path);
+                auto next=linearize(*locked.context,model,candidate_clock,candidate_gal_isb,candidate_bds_isb,path);
                 if(!next) continue;
                 model_available=true;
                 if(next->cost>=current->cost) {
@@ -571,15 +666,13 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                         std::max(1.0,current->cost);
                     if(next->cost-current->cost>roundoff) continue;
                     const auto check=estimation::solve_wls(next->H,next->residual,ones,policy.wls);
-                    if(!check.increment) continue;
-                    const bool check_isb=!has_isb || std::abs((*check.increment)(4))<=policy.clock_tolerance_m;
-                    if(check.increment->head<3>().norm()>policy.position_tolerance_m ||
-                       std::abs((*check.increment)(3))>policy.clock_tolerance_m || !check_isb) continue;
+                    if(!check.increment || !step_converged(*check.increment,layout,policy)) continue;
                 }
                 if(refreshed) ++result.context_refreshes;
                 antenna=std::move(candidate);
                 clock=candidate_clock;
-                galileo_isb=candidate_isb;
+                galileo_isb=candidate_gal_isb;
+                beidou_isb=candidate_bds_isb;
                 plan=*locked.context;
                 current=std::move(next);
                 accepted=true;

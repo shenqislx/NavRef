@@ -12,6 +12,7 @@
 namespace navref::io {
 namespace {
 
+using gnss::BeidouEphemeris;
 using gnss::GalileoEphemeris;
 using gnss::GpsCnavEphemeris;
 using gnss::GpsCnavMessage;
@@ -476,6 +477,114 @@ GalileoEphemeris decode_galileo(const NavRows& rows,
 }
 
 /**
+ * @brief Parse an optional BeiDou TGD1 or TGD2 group delay in seconds.
+ * @param value Fixed-width RINEX field.
+ * @return Delay in seconds, or nullopt when blank or sentinel-encoded.
+ * @throws std::invalid_argument For malformed values or delays outside the 10-bit broadcast range.
+ * @see BDS-SIS-ICD-B1I-3.0, Table 5-6.
+ */
+std::optional<double> beidou_tgd(std::string_view value) {
+    const auto parsed = optional_real(value);
+    if (!parsed || *parsed == 999999999.999 || *parsed == 9999000000.0) {
+        return std::nullopt;
+    }
+    if (!gnss::beidou_valid_tgd(parsed)) {
+        throw std::invalid_argument("BeiDou TGD outside broadcast range");
+    }
+    return parsed;
+}
+
+/**
+ * @brief Decode one BeiDou D1 or D2 record using the RINEX 3/4 Table A14/A26 layout.
+ * @param rows First eight data lines, excluding any RINEX 4 marker.
+ * @param rinex4_message Optional RINEX 4 message tag ("D1" or "D2") to cross-check GEO/MEO identity.
+ * @param source_id Input identity.
+ * @param source_line One-based first data line.
+ * @return Parsed BeiDou broadcast parameters with GPST-converted toc/toe/transmission epochs.
+ * @throws std::exception On invalid required fields, D1/D2 mismatch or invalid BDT time.
+ */
+BeidouEphemeris decode_beidou(const NavRows& rows,
+                              std::optional<std::string_view> rinex4_message,
+                              const std::string& source_id, std::uint64_t source_line) {
+    const auto& first = rows[0];
+    if (first.size() < 23 || first[0] != 'C') {
+        throw std::invalid_argument("Expected BeiDou epoch line");
+    }
+    const auto prn = decimal(field(first, 1, 2), 1, 63);
+    const SatelliteId satellite{Constellation::Beidou, static_cast<std::uint16_t>(prn)};
+    if (rinex4_message) {
+        const bool is_geo = gnss::beidou_is_geo(satellite);
+        const bool expected_ok = (*rinex4_message == "D2" && is_geo) ||
+                                 (*rinex4_message == "D1" && !is_geo);
+        if (!expected_ok) {
+            throw std::invalid_argument("BeiDou RINEX 4 message type inconsistent with satellite orbit class");
+        }
+    }
+    /* RINEX BeiDou Toc is in BDT calendar; convert to exact GPST via +14 s. */
+    const auto toc_bdt = calendar_gpst(first);
+    if (toc_bdt.week_tow().week < gnss::kBdtWeekOffset) {
+        throw std::invalid_argument("BeiDou TOC precedes BDT origin");
+    }
+    const auto toc = toc_bdt.add_ns(gnss::kBdtToGpstOffsetNs);
+    const auto at = [&rows](std::size_t row, std::size_t column) {
+        return real(field(rows[row], 4 + 19 * column, 19));
+    };
+    const int bdt_week = integer(at(5, 2), 0, 15250 - static_cast<int>(gnss::kBdtWeekOffset));
+    const double toe_bdt_s = at(3, 0);
+    const double eccentricity = at(2, 1);
+    const double sqrt_a = at(2, 3);
+    if (toe_bdt_s < 0.0 || toe_bdt_s >= kSecondsPerWeek ||
+        eccentricity < 0.0 || eccentricity >= 1.0 || sqrt_a <= 0.0) {
+        throw std::invalid_argument("Invalid BeiDou orbit parameters");
+    }
+    const auto toe_bdt_ns = std::llround(toe_bdt_s * kNanosecondsPerSecond);
+    if (toe_bdt_ns >= kNanosecondsPerGpsWeek) {
+        throw std::invalid_argument("BeiDou TOE rounds outside its reported BDT week");
+    }
+    const std::int64_t toe_gps_grid_week = static_cast<std::int64_t>(bdt_week) + gnss::kBdtWeekOffset;
+    const auto toe_bdt = GnssTime::from_week_tow(toe_gps_grid_week, toe_bdt_ns);
+    if (std::abs(toe_gps_grid_week - toc_bdt.week_tow().week) > 1 ||
+        std::abs(toe_bdt.difference_seconds(toc_bdt)) > kSecondsPerWeek) {
+        throw std::invalid_argument("BeiDou TOE BDT week inconsistent with TOC calendar");
+    }
+    const auto toe = toe_bdt.add_ns(gnss::kBdtToGpstOffsetNs);
+
+    const double accuracy = at(6, 0);
+    if (accuracy < 0.0) {
+        throw std::invalid_argument("Negative BeiDou SV accuracy");
+    }
+    const auto sat_h1 = static_cast<std::uint8_t>(integer(at(6, 1), 0, 1));
+    const auto tgd1 = beidou_tgd(field(rows[6], 42, 19));
+    const auto tgd2 = beidou_tgd(field(rows[6], 61, 19));
+
+    auto transmission_bdt_s = optional_real(field(rows[7], 4, 19));
+    if (transmission_bdt_s && (*transmission_bdt_s == 999999999.999 ||
+                               *transmission_bdt_s == 9999000000.0)) {
+        transmission_bdt_s.reset();
+    }
+    std::optional<GnssTime> transmission;
+    if (transmission_bdt_s) {
+        if (*transmission_bdt_s < -kSecondsPerWeek || *transmission_bdt_s >= 2 * kSecondsPerWeek) {
+            throw std::invalid_argument("BeiDou message transmission time outside adjusted BDT week range");
+        }
+        transmission = GnssTime::from_week_tow(toe_gps_grid_week, 0).add_ns(
+            std::llround(*transmission_bdt_s * kNanosecondsPerSecond) + gnss::kBdtToGpstOffsetNs);
+    }
+    std::optional<std::uint16_t> aodc;
+    if (const auto raw_aodc = optional_real(field(rows[7], 23, 19))) {
+        aodc = static_cast<std::uint16_t>(integer(*raw_aodc, 0, 31));
+    }
+    return BeidouEphemeris{
+        satellite, toc, toe, bdt_week, toe_bdt_s,
+        real(field(first, 23, 19)), real(field(first, 42, 19)), real(field(first, 61, 19)),
+        static_cast<std::uint16_t>(integer(at(1, 0), 0, 31)),
+        at(1, 1), at(1, 2), at(1, 3), at(2, 0), eccentricity, at(2, 2), sqrt_a,
+        at(3, 1), at(3, 2), at(3, 3), at(4, 0), at(4, 1), at(4, 2), at(4, 3), at(5, 0),
+        accuracy, sat_h1, tgd1, tgd2, aodc,
+        transmission_bdt_s, transmission, source_id, source_line};
+}
+
+/**
  * @brief Determine the number of data rows in a known RINEX 3 satellite record.
  * @param system RINEX constellation code.
  * @param version RINEX file version.
@@ -514,14 +623,14 @@ void read_rows(std::istream& stream, std::uint64_t& number,
 }
 
 /**
- * @brief Read GPS (LNAV, CNAV, CNAV-2) and Galileo (I/NAV, F/NAV) ephemerides from a supported RINEX navigation stream.
+ * @brief Read GPS (LNAV, CNAV, CNAV-2), Galileo (I/NAV, F/NAV), and BeiDou (D1, D2) ephemerides from a supported RINEX navigation stream.
  * @param stream Input stream positioned at the first header line.
  * @param source_id Nonempty input provenance identifier.
- * @return Header lines, decoded GPS and Galileo records in file order within each collection, and skipped count.
+ * @return Header lines, decoded GPS, Galileo and BeiDou records in file order within each collection, and skipped count.
  * @throws std::runtime_error With source/line context on malformed input or I/O failure.
- * @note GPS LNAV, CNAV, CNAV-2 and Galileo INAV/FNAV are decoded. RINEX 3 other known constellation records are
+ * @note GPS LNAV/CNAV/CNAV-2, Galileo INAV/FNAV and BeiDou D1/D2 are decoded. RINEX 3 other known constellation records are
  * skipped by version-dependent row count; RINEX 4 unsupported records are skipped by record marker.
- * @see IGS RINEX 3.05 Tables A6/A8 and RINEX 4.02 Tables A9–A11/A18.
+ * @see IGS RINEX 3.05 Tables A6/A8/A14 and RINEX 4.02 Tables A9–A11/A18/A26.
  */
 RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) {
     std::uint64_t number = 0;
@@ -582,6 +691,8 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                     result.gps_lnav.push_back(decode_gps(rows, source_id, start));
                 } else if (system == 'E') {
                     result.galileo.push_back(decode_galileo(rows, std::nullopt, source_id, start));
+                } else if (system == 'C') {
+                    result.beidou.push_back(decode_beidou(rows, std::nullopt, source_id, start));
                 } else {
                     ++result.skipped_records;
                 }
@@ -606,7 +717,9 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                 const bool gps_modern = gps && (message == "CNAV" || message == "CNV2");
                 const bool gal_eph = type == "EPH" && satellite[0] == 'E' &&
                                      (message == "INAV" || message == "FNAV");
-                if (gps_lnav || gps_modern || gal_eph) {
+                const bool bds_eph = type == "EPH" && satellite[0] == 'C' &&
+                                     (message == "D1" || message == "D2");
+                if (gps_lnav || gps_modern || gal_eph || bds_eph) {
                     if (marker >> subtype) {
                         throw std::invalid_argument("Unexpected ephemeris subtype");
                     }
@@ -621,6 +734,9 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                     } else if (gal_eph) {
                         read_rows(stream, number, rows, 8);
                         result.galileo.push_back(decode_galileo(rows, message, source_id, start));
+                    } else if (bds_eph) {
+                        read_rows(stream, number, rows, 8);
+                        result.beidou.push_back(decode_beidou(rows, message, source_id, start));
                     } else {
                         const auto family = message == "CNAV" ? GpsCnavMessage::Cnav :
                                                                GpsCnavMessage::Cnav2;

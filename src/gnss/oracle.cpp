@@ -43,6 +43,8 @@ struct OrbitParameters {
     double mu_m3ps2;
     double earth_rotation_radps;
     double relativity_s_per_sqrt_m;
+    bool is_beidou_geo{false};
+    bool toe_is_bdt{false};
 };
 
 /**
@@ -63,6 +65,16 @@ bool gps_satellite(SatelliteId satellite) {
 bool galileo_satellite(SatelliteId satellite) {
     return satellite.constellation == Constellation::Galileo &&
            satellite.number >= 1 && satellite.number <= 36;
+}
+
+/**
+ * @brief Verify BeiDou satellite identity.
+ * @param satellite Constellation and satellite number.
+ * @return True for BeiDou PRNs 1 through 63.
+ */
+bool beidou_satellite(SatelliteId satellite) {
+    return satellite.constellation == Constellation::Beidou &&
+           satellite.number >= 1 && satellite.number <= 63;
 }
 
 /**
@@ -107,7 +119,22 @@ OrbitParameters orbit_parameters(const GalileoEphemeris& e) {
             e.cuc_rad, e.cus_rad, e.crc_m, e.crs_m, e.cic_rad, e.cis_rad,
             e.af0_s, e.af1_sps, e.af2_sps2,
             kGalileoGravitationalParameterM3ps2, kGalileoEarthRotationRadps,
-            kGalileoRelativitySPerSqrtM};
+            kGalileoRelativitySPerSqrtM, false, false};
+}
+
+/**
+ * @brief Normalize BeiDou D1/D2 parameters with CGCS2000 physical constants and GEO indicator.
+ * @param e BeiDou broadcast record.
+ * @return Orbit and clock parameters using CGCS2000 constants and native BDT TOE seconds of week.
+ */
+OrbitParameters orbit_parameters(const BeidouEphemeris& e) {
+    return {e.satellite, e.toe, e.toc, e.toe_bdt_s, e.sqrt_a_sqrt_m, 0.0,
+            e.eccentricity, e.m0_rad, e.delta_n_radps, 0.0, e.omega0_rad,
+            e.omega_dot_radps, e.i0_rad, e.idot_radps, e.argument_of_perigee_rad,
+            e.cuc_rad, e.cus_rad, e.crc_m, e.crs_m, e.cic_rad, e.cis_rad,
+            e.af0_s, e.af1_sps, e.af2_sps2,
+            kBeidouGravitationalParameterM3ps2, kBeidouEarthRotationRadps,
+            kBeidouRelativitySPerSqrtM, beidou_is_geo(e.satellite), true};
 }
 
 /**
@@ -135,9 +162,18 @@ bool valid_parameters(const OrbitParameters& p) {
         p.toe_s, p.sqrt_a0, p.a_dot, p.eccentricity, p.m0, p.delta_n, p.delta_n_dot,
         p.omega0, p.omega_dot, p.i0, p.idot, p.perigee, p.cuc, p.cus,
         p.crc, p.crs, p.cic, p.cis, p.af0, p.af1, p.af2};
+    GnssTime canonical_epoch = p.toe;
+    if (p.toe_is_bdt) {
+        try {
+            canonical_epoch = p.toe.add_ns(-kBdtToGpstOffsetNs);
+        } catch (const std::overflow_error&) {
+            return false;
+        }
+    }
     const double canonical_toe =
-        static_cast<double>(p.toe.week_tow().tow_ns) / kNanosecondsPerSecond;
-    return (gps_satellite(p.satellite) || galileo_satellite(p.satellite)) &&
+        static_cast<double>(canonical_epoch.week_tow().tow_ns) / kNanosecondsPerSecond;
+    return (gps_satellite(p.satellite) || galileo_satellite(p.satellite) ||
+            beidou_satellite(p.satellite)) &&
            std::all_of(values.begin(), values.end(), [](double x) { return std::isfinite(x); }) &&
            p.sqrt_a0 > 0.0 && p.eccentricity >= 0.0 && p.eccentricity < 1.0 &&
            p.toe_s >= 0.0 && p.toe_s < 604800.0 &&
@@ -226,7 +262,7 @@ OrbitResult evaluate(const OrbitParameters& p, GnssTime time) {
                           2.0 * nu_rate * (p.crs * c2 - p.crc * s2);
     const double i = p.i0 + p.idot * tk + p.cis * s2 + p.cic * c2;
     const double i_rate = p.idot + 2.0 * nu_rate * (p.cis * c2 - p.cic * s2);
-    const double node_rate = p.omega_dot - p.earth_rotation_radps;
+    const double node_rate = p.is_beidou_geo ? p.omega_dot : (p.omega_dot - p.earth_rotation_radps);
     const double node = p.omega0 + node_rate * tk - p.earth_rotation_radps * p.toe_s;
     const double x = r * std::cos(u);
     const double y = r * std::sin(u);
@@ -236,14 +272,36 @@ OrbitResult evaluate(const OrbitParameters& p, GnssTime time) {
     const double cn = std::cos(node);
     const double si = std::sin(i);
     const double ci = std::cos(i);
-    const Eigen::Vector3d position(x * cn - y * ci * sn,
-                                   x * sn + y * ci * cn, y * si);
-    const Eigen::Vector3d velocity(
+    Eigen::Vector3d position(x * cn - y * ci * sn,
+                             x * sn + y * ci * cn, y * si);
+    Eigen::Vector3d velocity(
         vx * cn - x * sn * node_rate - vy * ci * sn +
             y * si * i_rate * sn - y * ci * cn * node_rate,
         vx * sn + x * cn * node_rate + vy * ci * cn -
             y * si * i_rate * cn - y * ci * sn * node_rate,
         vy * si + y * ci * i_rate);
+    if (p.is_beidou_geo) {
+        /* BDS-SIS-ICD-B1I-3.0 Table 5-11: r_ECEF = R_z(omega_e * tk) * R_x(-5 deg) * r_GK. */
+        constexpr double phi_x = -5.0 * kPi / 180.0;
+        const double cx = std::cos(phi_x);
+        const double sx = std::sin(phi_x);
+        const Eigen::Vector3d p1(position.x(),
+                                 cx * position.y() + sx * position.z(),
+                                 -sx * position.y() + cx * position.z());
+        const Eigen::Vector3d v1(velocity.x(),
+                                 cx * velocity.y() + sx * velocity.z(),
+                                 -sx * velocity.y() + cx * velocity.z());
+        const double theta = p.earth_rotation_radps * tk;
+        const double cz = std::cos(theta);
+        const double sz = std::sin(theta);
+        position = Eigen::Vector3d(cz * p1.x() + sz * p1.y(),
+                                   -sz * p1.x() + cz * p1.y(),
+                                   p1.z());
+        velocity = Eigen::Vector3d(
+            cz * v1.x() + sz * v1.y() + p.earth_rotation_radps * (-sz * p1.x() + cz * p1.y()),
+            -sz * v1.x() + cz * v1.y() + p.earth_rotation_radps * (-cz * p1.x() - sz * p1.y()),
+            v1.z());
+    }
     const double sqrt_a = std::sqrt(a);
     const double relativity = p.relativity_s_per_sqrt_m * p.eccentricity * sqrt_a * se;
     const double relativity_rate = p.relativity_s_per_sqrt_m * p.eccentricity *
@@ -315,6 +373,15 @@ double orbit_age_limit(const GalileoEphemeris&, const EphemerisSelectionPolicy& 
 }
 
 /**
+ * @brief Return the configured BeiDou orbit age limit.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOE age in seconds.
+ */
+double orbit_age_limit(const BeidouEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.beidou_max_age_s;
+}
+
+/**
  * @brief Return the configured clock age limit for GPS broadcast records.
  * @param policy Selection policy.
  * @return Maximum absolute TOC age in seconds.
@@ -342,6 +409,15 @@ double clock_age_limit(const GalileoEphemeris&, const EphemerisSelectionPolicy& 
 }
 
 /**
+ * @brief Return the configured clock age limit for BeiDou broadcast records.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOC age in seconds.
+ */
+double clock_age_limit(const BeidouEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.beidou_max_clock_age_s;
+}
+
+/**
  * @brief Check whether a catalog signal belongs to GPS.
  * @param signal Requested tracking signal.
  * @return True if the catalog defines the signal as a GPS signal.
@@ -358,8 +434,9 @@ bool gps_signal(SignalId signal) noexcept {
  */
 void validate_policy(const EphemerisSelectionPolicy& policy) {
     for (const double limit : {policy.lnav_max_age_s, policy.modern_max_age_s,
-                               policy.galileo_max_age_s, policy.max_clock_age_s,
-                               policy.galileo_max_clock_age_s}) {
+                               policy.galileo_max_age_s, policy.beidou_max_age_s,
+                               policy.max_clock_age_s, policy.galileo_max_clock_age_s,
+                               policy.beidou_max_clock_age_s}) {
         if (!std::isfinite(limit) || limit <= 0.0 || limit >= kHalfWeekS) {
             throw std::invalid_argument("Oracle age limits must be finite and within (0, half week)");
         }
@@ -373,7 +450,7 @@ void validate_policy(const EphemerisSelectionPolicy& policy) {
 }
 
 /**
- * @brief Evaluate one explicitly supplied GPS or Galileo broadcast record.
+ * @brief Evaluate one explicitly supplied GPS, Galileo or BeiDou broadcast record.
  * @param ephemeris Record with full GPST epochs and SI orbit parameters.
  * @param time GPST evaluation instant, normally satellite signal transmission.
  * @return Native-time ECEF antenna phase center state and common clock, or failure.
@@ -392,8 +469,17 @@ OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris, GnssTime time)
             if (e.gps_week != e.toe.week_tow().week) {
                 return {OrbitStatus::InvalidEphemeris, std::nullopt};
             }
-        } else {
+        } else if constexpr (std::is_same_v<Record, GalileoEphemeris>) {
             if (e.gal_week != e.toe.week_tow().week) {
+                return {OrbitStatus::InvalidEphemeris, std::nullopt};
+            }
+        } else {
+            try {
+                const auto bdt_toe = e.toe.add_ns(-kBdtToGpstOffsetNs);
+                if (e.bdt_week < 0 || e.bdt_week + kBdtWeekOffset != bdt_toe.week_tow().week) {
+                    return {OrbitStatus::InvalidEphemeris, std::nullopt};
+                }
+            } catch (const std::overflow_error&) {
                 return {OrbitStatus::InvalidEphemeris, std::nullopt};
             }
         }
@@ -406,10 +492,11 @@ OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris, GnssTime time)
  * @param lnav GPS LNAV records; consumed by value.
  * @param modern Modern GPS records; consumed by value.
  * @param galileo Galileo INAV/FNAV records; consumed by value.
+ * @param beidou BeiDou D1/D2 records; consumed by value.
  * @throws std::invalid_argument For an invalid satellite identity.
  */
 Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris> modern,
-               std::vector<GalileoEphemeris> galileo) {
+               std::vector<GalileoEphemeris> galileo, std::vector<BeidouEphemeris> beidou) {
     for (auto& e : lnav) {
         if (!gps_satellite(e.satellite)) {
             throw std::invalid_argument("Invalid LNAV satellite identity");
@@ -428,11 +515,17 @@ Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris>
         }
         records_[e.satellite].emplace_back(std::move(e));
     }
+    for (auto& e : beidou) {
+        if (!beidou_satellite(e.satellite)) {
+            throw std::invalid_argument("Invalid BeiDou satellite identity");
+        }
+        records_[e.satellite].emplace_back(std::move(e));
+    }
 }
 
 /**
- * @brief Select one common orbit/clock record per satellite (GpsL1Ca for GPS, GalileoE1C I/NAV for Galileo).
- * @param satellite Requested GPS or Galileo satellite.
+ * @brief Select one common orbit/clock record per satellite (GpsL1Ca for GPS, GalileoE1C I/NAV for Galileo, BeidouB1I for BeiDou).
+ * @param satellite Requested GPS, Galileo or BeiDou satellite.
  * @param time GPST evaluation instant.
  * @param available_at Information cutoff for reported message transmission time.
  * @param policy Age caps, optional CNAV fallback and availability mode.
@@ -442,15 +535,19 @@ Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris>
 std::optional<GpsBroadcastEphemeris> Oracle::select(
     SatelliteId satellite, GnssTime time, GnssTime available_at,
     const EphemerisSelectionPolicy& policy) const {
-    const SignalId default_signal = satellite.constellation == Constellation::Galileo ?
-        SignalId::GalileoE1C : SignalId::GpsL1Ca;
+    SignalId default_signal = SignalId::GpsL1Ca;
+    if (satellite.constellation == Constellation::Galileo) {
+        default_signal = SignalId::GalileoE1C;
+    } else if (satellite.constellation == Constellation::Beidou) {
+        default_signal = SignalId::BeidouB1I;
+    }
     return select_for_signal(satellite, default_signal, time, available_at, policy);
 }
 
 /**
  * @brief Select one orbit/clock record compatible with the requested satellite and signal.
- * @param satellite Requested GPS or Galileo satellite.
- * @param signal Requested tracking signal (validated against satellite constellation and Galileo I/NAV vs F/NAV).
+ * @param satellite Requested GPS, Galileo or BeiDou satellite.
+ * @param signal Requested tracking signal (validated against constellation and message family).
  * @param time GPST evaluation instant.
  * @param available_at Information cutoff for reported message transmission time.
  * @param policy Age caps, optional CNAV fallback and availability mode.
@@ -477,6 +574,11 @@ std::optional<BroadcastEphemeris> Oracle::select_for_signal(
                     return;
                 }
                 family = galileo_inav_clock(e.data_sources) ? 0 : 1;
+            } else if constexpr (std::is_same_v<Record, BeidouEphemeris>) {
+                if (!beidou_record_compatible(e, signal)) {
+                    return;
+                }
+                family = 0;
             } else {
                 constexpr bool legacy = std::is_same_v<Record, GpsLnavEphemeris>;
                 if (!gps_signal(signal) || (!legacy && !policy.allow_cnav_fallback) || !healthy(e)) {

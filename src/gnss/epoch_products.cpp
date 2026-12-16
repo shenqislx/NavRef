@@ -28,9 +28,9 @@ bool same_link(const EpochProductLink& a,const EpochProductLink& b) {
 }
 
 /**
- * @brief Identify the supported GPS and Galileo link subset.
+ * @brief Identify the supported GPS, Galileo and BeiDou link subset.
  * @param o Observation.
- * @return True for GPS L1 C/A or L5 I/Q, or Galileo E1B/E1C/E5a/E5b.
+ * @return True for GPS L1 C/A or L5 I/Q, Galileo E1B/E1C/E5a/E5b, or BeiDou B1I/B3I.
  */
 bool supported(const GnssObservation& o) {
     if(!o.has_supported_signal()) return false;
@@ -43,6 +43,10 @@ bool supported(const GnssObservation& o) {
         return o.signal==SignalId::GalileoE1B || o.signal==SignalId::GalileoE1C ||
                o.signal==SignalId::GalileoE5aI || o.signal==SignalId::GalileoE5aQ ||
                o.signal==SignalId::GalileoE5bI || o.signal==SignalId::GalileoE5bQ;
+    }
+    if(o.satellite.constellation==Constellation::Beidou && o.satellite.number>=1 &&
+       o.satellite.number<=63) {
+        return o.signal==SignalId::BeidouB1I || o.signal==SignalId::BeidouB3I;
     }
     return false;
 }
@@ -132,7 +136,8 @@ BuiltLink build_broadcast(const Oracle& oracle,const SignalBiasStore& biases,
     }
     std::optional<L5BiasRecord> isc;
     const bool is_galileo=std::holds_alternative<GalileoEphemeris>(*e);
-    if(!is_galileo && r.required.code && o.signal!=SignalId::GpsL1Ca)
+    const bool is_beidou=std::holds_alternative<BeidouEphemeris>(*e);
+    if(!is_galileo && !is_beidou && r.required.code && o.signal!=SignalId::GpsL1Ca)
         isc=biases.select_l5(o.satellite,o.signal,t,cutoff,policy.signal_bias);
     if(frozen && !same_isc(isc,frozen->broadcast_l5_bias)) {
         d.status=EpochLinkStatus::LocalContextChanged;return {d,std::nullopt};
@@ -140,7 +145,9 @@ BuiltLink build_broadcast(const Oracle& oracle,const SignalBiasStore& biases,
     auto accepted=r;
     const bool has_bias=is_galileo?
         galileo_code_bias_m(std::get<GalileoEphemeris>(*e),o.signal).has_value():
-        gps_code_bias(*e,o.signal,isc).has_value();
+        (is_beidou?
+            beidou_code_bias_m(std::get<BeidouEphemeris>(*e),o.signal).has_value():
+            gps_code_bias(*e,o.signal,isc).has_value());
     if(r.required.code && !has_bias) {
         d.code_rejection=EpochLinkStatus::MissingBroadcastBias;
         accepted.required.code=false;
@@ -450,15 +457,14 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
     }
     std::string datum;
     if(mode==ProductMode::Broadcast) {
-        bool has_gps=false,has_galileo=false;
+        bool has_gps=false,has_galileo=false,has_beidou=false;
         for(const auto& link:a.links) {
             const auto constellation=link.request.observation.satellite.constellation;
             has_gps=has_gps || constellation==Constellation::Gps;
             has_galileo=has_galileo || constellation==Constellation::Galileo;
+            has_beidou=has_beidou || constellation==Constellation::Beidou;
         }
-        if(has_gps && has_galileo) datum="gps-galileo-broadcast-if-reference";
-        else if(has_galileo) datum="galileo-broadcast-if-reference";
-        else datum="gps-broadcast-if-reference";
+        datum=broadcast_clock_datum(has_gps,has_galileo,has_beidou);
     } else {
         datum=precise_->binding.clock_datum.datum_id;
     }

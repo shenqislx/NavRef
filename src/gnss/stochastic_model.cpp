@@ -31,10 +31,10 @@ bool valid_budget(const CodeErrorBudget& b) {
 }
 
 /**
- * @brief Check supported GPS or Galileo code row identity.
+ * @brief Check supported GPS, Galileo or BeiDou code row identity.
  * @param sat Satellite.
  * @param signal Tracking code.
- * @return True for supported GPS L1/L5 or Galileo E1/E5a/E5b signals.
+ * @return True for supported GPS L1/L5, Galileo E1/E5a/E5b, or BeiDou B1I/B3I signals.
  */
 bool supported(SatelliteId sat,SignalId signal) {
     if(sat.constellation==Constellation::Gps && sat.number>=1 && sat.number<=32) {
@@ -44,6 +44,9 @@ bool supported(SatelliteId sat,SignalId signal) {
         return signal==SignalId::GalileoE1B || signal==SignalId::GalileoE1C ||
                signal==SignalId::GalileoE5aI || signal==SignalId::GalileoE5aQ ||
                signal==SignalId::GalileoE5bI || signal==SignalId::GalileoE5bQ;
+    }
+    if(sat.constellation==Constellation::Beidou && sat.number>=1 && sat.number<=63) {
+        return signal==SignalId::BeidouB1I || signal==SignalId::BeidouB3I;
     }
     return false;
 }
@@ -127,7 +130,8 @@ bool valid_code_noise_policy(const CodeNoisePolicy& p) noexcept {
         !noise_detail::positive(p.iono_shell_height_m)) return false;
     for(const auto& item:p.signal_tracking) {
         const bool ok=supported({Constellation::Gps,1},item.first) ||
-            supported({Constellation::Galileo,1},item.first);
+            supported({Constellation::Galileo,1},item.first) ||
+            supported({Constellation::Beidou,1},item.first);
         if(!ok || !valid_tracking(item.second)) return false;
     }
     return true;
