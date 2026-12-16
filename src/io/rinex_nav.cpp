@@ -383,14 +383,15 @@ GpsCnavEphemeris decode_modern_gps(const NavRows& rows, GpsCnavMessage message,
  * @brief Parse an optional Galileo broadcast group delay in seconds.
  * @param value Fixed-width RINEX field.
  * @return Delay in seconds, or nullopt when blank or sentinel-encoded.
- * @throws std::invalid_argument For malformed or physically implausible values.
+ * @throws std::invalid_argument For malformed values or delays outside the 10-bit broadcast range.
+ * @see Galileo OS SIS ICD v2.1, Tables 57 and 60.
  */
 std::optional<double> galileo_bgd(std::string_view value) {
     const auto parsed = optional_real(value);
     if (!parsed || *parsed == 999999999.999 || *parsed == 9999000000.0) {
         return std::nullopt;
     }
-    if (std::abs(*parsed) > 1e-4) {
+    if (!gnss::galileo_valid_bgd(parsed)) {
         throw std::invalid_argument("Galileo BGD outside broadcast range");
     }
     return parsed;
@@ -399,12 +400,14 @@ std::optional<double> galileo_bgd(std::string_view value) {
 /**
  * @brief Decode one Galileo INAV or FNAV record using the RINEX 3/4 Table A8/A18 layout.
  * @param rows First eight data lines, excluding any RINEX 4 marker.
+ * @param rinex4_message Optional RINEX 4 message tag ("INAV" or "FNAV") to cross-check data sources.
  * @param source_id Input identity.
  * @param source_line One-based first data line.
  * @return Parsed Galileo broadcast parameters; not selected or evaluated ephemeris.
- * @throws std::exception On invalid required fields or time.
+ * @throws std::exception On invalid required fields, message mismatch or invalid time.
  */
 GalileoEphemeris decode_galileo(const NavRows& rows,
+                                std::optional<std::string_view> rinex4_message,
                                 const std::string& source_id, std::uint64_t source_line) {
     const auto& first = rows[0];
     if (first.size() < 23 || first[0] != 'E') {
@@ -433,6 +436,14 @@ GalileoEphemeris decode_galileo(const NavRows& rows,
         throw std::invalid_argument("Galileo TOE full week inconsistent with TOC calendar");
     }
     const auto data_sources = static_cast<std::uint16_t>(integer(at(5, 1), 0, 1023));
+    if (rinex4_message) {
+        const bool expected_ok = (*rinex4_message == "INAV" && gnss::galileo_inav_clock(data_sources)) ||
+                                 (*rinex4_message == "FNAV" && gnss::galileo_fnav_clock(data_sources));
+        if (!expected_ok) {
+            throw std::invalid_argument("Galileo RINEX 4 message type inconsistent with data sources");
+        }
+    }
+    /* All negative RINEX SISA values indicate NAPA (No Accuracy Prediction Available). */
     std::optional<double> sisa = optional_real(field(rows[6], 4, 19));
     if (sisa && *sisa < 0.0) {
         sisa.reset();
@@ -503,14 +514,14 @@ void read_rows(std::istream& stream, std::uint64_t& number,
 }
 
 /**
- * @brief Read GPS LNAV and modern GPS ephemerides from a supported RINEX navigation stream.
+ * @brief Read GPS (LNAV, CNAV, CNAV-2) and Galileo (I/NAV, F/NAV) ephemerides from a supported RINEX navigation stream.
  * @param stream Input stream positioned at the first header line.
  * @param source_id Nonempty input provenance identifier.
- * @return Header lines, GPS records in file order within each collection, and skipped count.
+ * @return Header lines, decoded GPS and Galileo records in file order within each collection, and skipped count.
  * @throws std::runtime_error With source/line context on malformed input or I/O failure.
- * @note GPS LNAV, CNAV and CNAV-2 are decoded. RINEX 3 known non-GPS records are skipped by
- * version-dependent row count; RINEX 4 unsupported records are skipped by record marker.
- * @see IGS RINEX 3.05 Table A6 and RINEX 4.02 Tables A9–A11.
+ * @note GPS LNAV, CNAV, CNAV-2 and Galileo INAV/FNAV are decoded. RINEX 3 other known constellation records are
+ * skipped by version-dependent row count; RINEX 4 unsupported records are skipped by record marker.
+ * @see IGS RINEX 3.05 Tables A6/A8 and RINEX 4.02 Tables A9–A11/A18.
  */
 RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) {
     std::uint64_t number = 0;
@@ -570,7 +581,7 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                 if (system == 'G') {
                     result.gps_lnav.push_back(decode_gps(rows, source_id, start));
                 } else if (system == 'E') {
-                    result.galileo.push_back(decode_galileo(rows, source_id, start));
+                    result.galileo.push_back(decode_galileo(rows, std::nullopt, source_id, start));
                 } else {
                     ++result.skipped_records;
                 }
@@ -609,7 +620,7 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                         result.gps_lnav.push_back(decode_gps(rows, source_id, start));
                     } else if (gal_eph) {
                         read_rows(stream, number, rows, 8);
-                        result.galileo.push_back(decode_galileo(rows, source_id, start));
+                        result.galileo.push_back(decode_galileo(rows, message, source_id, start));
                     } else {
                         const auto family = message == "CNAV" ? GpsCnavMessage::Cnav :
                                                                GpsCnavMessage::Cnav2;

@@ -275,26 +275,22 @@ std::optional<double> galileo_code_bias_m(
     switch (signal) {
         case SignalId::GalileoE1B:
         case SignalId::GalileoE1C:
-            if (galileo_inav_clock(orbit.data_sources) && orbit.bgd_e5b_e1_s &&
-                std::isfinite(*orbit.bgd_e5b_e1_s)) {
+            if (galileo_inav_clock(orbit.data_sources) && galileo_valid_bgd(orbit.bgd_e5b_e1_s)) {
                 return kSpeedOfLightMps * *orbit.bgd_e5b_e1_s;
             }
-            if (galileo_fnav_clock(orbit.data_sources) && orbit.bgd_e5a_e1_s &&
-                std::isfinite(*orbit.bgd_e5a_e1_s)) {
+            if (galileo_fnav_clock(orbit.data_sources) && galileo_valid_bgd(orbit.bgd_e5a_e1_s)) {
                 return kSpeedOfLightMps * *orbit.bgd_e5a_e1_s;
             }
             return std::nullopt;
         case SignalId::GalileoE5aI:
         case SignalId::GalileoE5aQ:
-            if (galileo_fnav_clock(orbit.data_sources) && orbit.bgd_e5a_e1_s &&
-                std::isfinite(*orbit.bgd_e5a_e1_s)) {
+            if (galileo_fnav_clock(orbit.data_sources) && galileo_valid_bgd(orbit.bgd_e5a_e1_s)) {
                 return kSpeedOfLightMps * gamma * *orbit.bgd_e5a_e1_s;
             }
             return std::nullopt;
         case SignalId::GalileoE5bI:
         case SignalId::GalileoE5bQ:
-            if (galileo_inav_clock(orbit.data_sources) && orbit.bgd_e5b_e1_s &&
-                std::isfinite(*orbit.bgd_e5b_e1_s)) {
+            if (galileo_inav_clock(orbit.data_sources) && galileo_valid_bgd(orbit.bgd_e5b_e1_s)) {
                 return kSpeedOfLightMps * gamma * *orbit.bgd_e5b_e1_s;
             }
             return std::nullopt;

@@ -520,15 +520,28 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                     policy.galileo_clock_reference_signal;
                 const Eigen::Matrix4d cov4=fit.covariance->topLeftCorner<4,4>();
                 const std::optional<double> isb_out=has_isb?std::optional<double>(galileo_isb):std::nullopt;
-                const std::optional<double> isb_sig=has_isb?
-                    std::optional<double>(std::sqrt((*fit.covariance)(4,4))):std::nullopt;
+                std::optional<double> isb_sig;
+                if(has_isb) {
+                    const double isb_var=(*fit.covariance)(4,4);
+                    if(!std::isfinite(isb_var) || isb_var<-1e-15) {
+                        result.status=SppStatus::InvalidCovariance;return result;
+                    }
+                    isb_sig=std::sqrt(std::max(0.0,isb_var));
+                }
+                const std::optional<SignalId> gal_ref=model.has_galileo?
+                    std::optional<SignalId>(policy.galileo_clock_reference_signal):std::nullopt;
+                const std::string frame=mode==ProductMode::Broadcast?
+                    (model.has_gps?"WGS84":"GTRF"):antenna.precise_frame;
+                const std::string clock_datum=mode==ProductMode::Broadcast?
+                    (has_isb?"gps-galileo-broadcast-if-reference":
+                     (model.has_galileo?"galileo-broadcast-if-reference":"gps-broadcast-if-reference")):
+                    plan.transition().current_datum;
                 result.solution=SppSolution{state.position_ecef_m,clock,cov4,mode,
-                    mode==ProductMode::Broadcast?"WGS84":antenna.precise_frame,
-                    plan.transition().current_datum,current_reception,current->rows,current->cost,
+                    frame,clock_datum,current_reception,current->rows,current->cost,
                     current->H.rows()-current->H.cols(),current->frozen_path_jacobian,model.distinct_satellites,*model.R,
                     ref_sig,policy.receiver_id,std::move(applied),
                     model.whitening->condition_number(),epoch_time,time_status,
-                    isb_out,isb_sig,*fit.covariance};
+                    isb_out,isb_sig,gal_ref,*fit.covariance};
                 result.status=SppStatus::Success;return result;
             }
             if(iteration==policy.max_iterations) {result.status=SppStatus::NonConvergence;return result;}
@@ -558,8 +571,9 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                         std::max(1.0,current->cost);
                     if(next->cost-current->cost>roundoff) continue;
                     const auto check=estimation::solve_wls(next->H,next->residual,ones,policy.wls);
+                    if(!check.increment) continue;
                     const bool check_isb=!has_isb || std::abs((*check.increment)(4))<=policy.clock_tolerance_m;
-                    if(!check.increment || check.increment->head<3>().norm()>policy.position_tolerance_m ||
+                    if(check.increment->head<3>().norm()>policy.position_tolerance_m ||
                        std::abs((*check.increment)(3))>policy.clock_tolerance_m || !check_isb) continue;
                 }
                 if(refreshed) ++result.context_refreshes;

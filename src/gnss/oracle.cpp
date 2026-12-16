@@ -315,13 +315,51 @@ double orbit_age_limit(const GalileoEphemeris&, const EphemerisSelectionPolicy& 
 }
 
 /**
+ * @brief Return the configured clock age limit for GPS broadcast records.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOC age in seconds.
+ */
+double clock_age_limit(const GpsLnavEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.max_clock_age_s;
+}
+
+/**
+ * @brief Return the configured clock age limit for modern GPS broadcast records.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOC age in seconds.
+ */
+double clock_age_limit(const GpsCnavEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.max_clock_age_s;
+}
+
+/**
+ * @brief Return the configured clock age limit for Galileo broadcast records.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOC age in seconds.
+ */
+double clock_age_limit(const GalileoEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.galileo_max_clock_age_s;
+}
+
+/**
+ * @brief Check whether a catalog signal belongs to GPS.
+ * @param signal Requested tracking signal.
+ * @return True if the catalog defines the signal as a GPS signal.
+ */
+bool gps_signal(SignalId signal) noexcept {
+    const auto definition = signal_definition(signal);
+    return definition && definition->constellation == Constellation::Gps;
+}
+
+/**
  * @brief Validate configurable age caps.
  * @param policy Selection policy.
  * @throws std::invalid_argument For invalid caps or availability policy.
  */
 void validate_policy(const EphemerisSelectionPolicy& policy) {
     for (const double limit : {policy.lnav_max_age_s, policy.modern_max_age_s,
-                               policy.galileo_max_age_s, policy.max_clock_age_s}) {
+                               policy.galileo_max_age_s, policy.max_clock_age_s,
+                               policy.galileo_max_clock_age_s}) {
         if (!std::isfinite(limit) || limit <= 0.0 || limit >= kHalfWeekS) {
             throw std::invalid_argument("Oracle age limits must be finite and within (0, half week)");
         }
@@ -393,7 +431,7 @@ Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris>
 }
 
 /**
- * @brief Select one common orbit/clock record per satellite, preferring LNAV for GPS and I/NAV for Galileo.
+ * @brief Select one common orbit/clock record per satellite (GpsL1Ca for GPS, GalileoE1C I/NAV for Galileo).
  * @param satellite Requested GPS or Galileo satellite.
  * @param time GPST evaluation instant.
  * @param available_at Information cutoff for reported message transmission time.
@@ -412,7 +450,7 @@ std::optional<GpsBroadcastEphemeris> Oracle::select(
 /**
  * @brief Select one orbit/clock record compatible with the requested satellite and signal.
  * @param satellite Requested GPS or Galileo satellite.
- * @param signal Requested tracking signal (used to match Galileo I/NAV vs F/NAV clocks and health).
+ * @param signal Requested tracking signal (validated against satellite constellation and Galileo I/NAV vs F/NAV).
  * @param time GPST evaluation instant.
  * @param available_at Information cutoff for reported message transmission time.
  * @param policy Age caps, optional CNAV fallback and availability mode.
@@ -441,14 +479,14 @@ std::optional<BroadcastEphemeris> Oracle::select_for_signal(
                 family = galileo_inav_clock(e.data_sources) ? 0 : 1;
             } else {
                 constexpr bool legacy = std::is_same_v<Record, GpsLnavEphemeris>;
-                if ((!legacy && !policy.allow_cnav_fallback) || !healthy(e)) {
+                if (!gps_signal(signal) || (!legacy && !policy.allow_cnav_fallback) || !healthy(e)) {
                     return;
                 }
                 family = legacy ? 0 : 1;
             }
             const double age = std::abs(elapsed(time, e.toe));
             const double clock_age = std::abs(elapsed(time, e.toc));
-            if (age > orbit_age_limit(e, policy) || clock_age > policy.max_clock_age_s) {
+            if (age > orbit_age_limit(e, policy) || clock_age > clock_age_limit(e, policy)) {
                 return;
             }
             if (policy.availability == EphemerisAvailability::ReportedTransmission &&

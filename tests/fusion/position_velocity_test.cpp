@@ -275,7 +275,21 @@ TEST(PositionVelocity, MixedGpsGalileoSequential) {
     EXPECT_EQ(v.epoch_time,t_rcv);
     EXPECT_EQ(p.reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
     EXPECT_EQ(v.reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
+    EXPECT_EQ(p.clock_datum,"gps-galileo-broadcast-if-reference");
+    EXPECT_EQ(v.clock_datum,"gps-galileo-broadcast-if-reference");
     EXPECT_LE(std::abs(p.reception_time.difference_ns(t_phys)),10);
+
+    /* Missing Galileo BGD must drop only code while keeping its Doppler row selectable. */
+    auto no_bgd=gal_records.front();
+    no_bgd.bgd_e5b_e1_s.reset();
+    EpochProductSelector doppler_sel(Oracle({},{},{no_bgd}),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    auto gal_req=requests[16];
+    const auto sel_res=doppler_sel.begin_epoch(t_phys,t_phys,seed,{gal_req});
+    ASSERT_TRUE(sel_res.context);
+    ASSERT_EQ(sel_res.context->links().size(),1u);
+    EXPECT_FALSE(sel_res.context->links().front().request.required.code);
+    EXPECT_TRUE(sel_res.context->links().front().request.required.doppler);
 }
 
 }

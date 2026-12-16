@@ -299,15 +299,16 @@ TEST(RinexNav, GalileoInavAndFnavFields) {
     }
     const auto v4 = parse(header("4.02", 'M') +
         "> EPH E05 FNAV\n" +
-        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 258, 3.12, 0,
+        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 258, -5.0, 0,
                        number(-2.5e-9, 'E'), "                   ", number(10.0, 'E')));
     ASSERT_EQ(v4.galileo.size(), 1u);
     EXPECT_EQ(v4.galileo[0].satellite, (SatelliteId{Constellation::Galileo, 5}));
     EXPECT_EQ(v4.galileo[0].data_sources, 258u);
+    EXPECT_FALSE(v4.galileo[0].sisa_m);
 }
 
 /**
- * @brief Reject malformed Galileo PRN, week, health, data sources and BGD fields.
+ * @brief Reject malformed Galileo PRN, week, health, data sources, BGD range and RINEX 4 message mismatches.
  */
 TEST(RinexNav, RejectMalformedGalileo) {
     EXPECT_THROW(static_cast<void>(parse(header("3.04", 'E') +
@@ -320,7 +321,13 @@ TEST(RinexNav, RejectMalformedGalileo) {
         galileo_record("E02 2020 01 05 00 00 00", 2089, 0.0))), std::runtime_error);
     EXPECT_THROW(static_cast<void>(parse(header("3.04", 'E') +
         galileo_record("E02 2020 01 05 00 00 00", 2087, 0.0, 517, 3.12, 0,
-                       number(1.0e-3, 'E')))), std::runtime_error);
+                       number(1.0e-6, 'E')))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH E05 INAV\n" +
+        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 258))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH E05 FNAV\n" +
+        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 517))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH E05 INAV\n" +
+        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 768))), std::runtime_error);
 }
 
 /** @brief Verify modern GPS field mappings and distinct TOC, TOP and message transmission epochs. */

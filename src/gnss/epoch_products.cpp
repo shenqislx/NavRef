@@ -448,8 +448,20 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
         result.status=a.geometry_failure?EpochProductStatus::GeometryFailure:EpochProductStatus::ProductsUnavailable;
         outage_=true;last_links_.clear();return result;
     }
-    const std::string datum=mode==ProductMode::Broadcast?"gps-broadcast-if-reference":
-        precise_->binding.clock_datum.datum_id;
+    std::string datum;
+    if(mode==ProductMode::Broadcast) {
+        bool has_gps=false,has_galileo=false;
+        for(const auto& link:a.links) {
+            const auto constellation=link.request.observation.satellite.constellation;
+            has_gps=has_gps || constellation==Constellation::Gps;
+            has_galileo=has_galileo || constellation==Constellation::Galileo;
+        }
+        if(has_gps && has_galileo) datum="gps-galileo-broadcast-if-reference";
+        else if(has_galileo) datum="galileo-broadcast-if-reference";
+        else datum="gps-broadcast-if-reference";
+    } else {
+        datum=precise_->binding.clock_datum.datum_id;
+    }
     ProductTransition kind=ProductTransition::Initial;
     if(last_mode_ && last_datum_!=datum) kind=ProductTransition::DatumChanged;
     else if(outage_) kind=ProductTransition::AfterOutage;

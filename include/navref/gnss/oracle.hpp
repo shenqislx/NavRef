@@ -51,6 +51,7 @@ struct EphemerisSelectionPolicy {
     double modern_max_age_s{5400.0};
     double galileo_max_age_s{14400.0};
     double max_clock_age_s{7200.0};
+    double galileo_max_clock_age_s{14400.0};
     bool allow_cnav_fallback{false};
     EphemerisAvailability availability{EphemerisAvailability::ReportedTransmission};
 };

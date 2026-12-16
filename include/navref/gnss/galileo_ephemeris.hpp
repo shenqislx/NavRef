@@ -3,6 +3,7 @@
 #include "navref/core/gnss_time.hpp"
 #include "navref/core/signal_id.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -45,22 +46,37 @@ struct GalileoEphemeris {
     std::uint64_t source_line;
 };
 
+inline constexpr double kGalileoBgdMinS = -512.0 * 0x1p-32;
+inline constexpr double kGalileoBgdMaxS = 511.0 * 0x1p-32;
+inline constexpr double kGalileoBgdToleranceS = 1e-18;
+
 /**
- * @brief Test whether a Galileo RINEX data-sources bitmask carries an I/NAV E1/E5b clock.
- * @param data_sources RINEX Galileo data sources word.
- * @return True if bit 9 (512) is set.
+ * @brief Validate that a Galileo broadcast group delay is finite and within the 10-bit signed broadcast range.
+ * @param bgd_s Optional BGD in seconds.
+ * @return True if present, finite and within [-512*2^-32, +511*2^-32] s (within decimal rounding tolerance).
  */
-[[nodiscard]] inline bool galileo_inav_clock(std::uint16_t data_sources) noexcept {
-    return (data_sources & 512u) != 0u;
+[[nodiscard]] inline bool galileo_valid_bgd(const std::optional<double>& bgd_s) noexcept {
+    return bgd_s && std::isfinite(*bgd_s) &&
+           *bgd_s >= kGalileoBgdMinS - kGalileoBgdToleranceS &&
+           *bgd_s <= kGalileoBgdMaxS + kGalileoBgdToleranceS;
 }
 
 /**
- * @brief Test whether a Galileo RINEX data-sources bitmask carries an F/NAV E1/E5a clock.
+ * @brief Test whether a Galileo RINEX data-sources bitmask unambiguously carries an I/NAV E1/E5b clock.
  * @param data_sources RINEX Galileo data sources word.
- * @return True if bit 8 (256) is set.
+ * @return True if bit 9 (512) is set and bit 8 (256) is clear.
+ */
+[[nodiscard]] inline bool galileo_inav_clock(std::uint16_t data_sources) noexcept {
+    return (data_sources & 512u) != 0u && (data_sources & 256u) == 0u;
+}
+
+/**
+ * @brief Test whether a Galileo RINEX data-sources bitmask unambiguously carries an F/NAV E1/E5a clock.
+ * @param data_sources RINEX Galileo data sources word.
+ * @return True if bit 8 (256) is set and bit 9 (512) is clear.
  */
 [[nodiscard]] inline bool galileo_fnav_clock(std::uint16_t data_sources) noexcept {
-    return (data_sources & 256u) != 0u;
+    return (data_sources & 256u) != 0u && (data_sources & 512u) == 0u;
 }
 
 /**
@@ -86,27 +102,30 @@ struct GalileoEphemeris {
 }
 
 /**
- * @brief Check whether a Galileo broadcast record is compatible with a catalog signal's clock and health.
+ * @brief Check whether a Galileo broadcast record is compatible with a catalog signal's clock, SISA and health.
  * @param ephemeris Galileo broadcast record.
  * @param signal Requested Galileo signal.
- * @return True if the record supplies a valid clock reference, health status and BGD for the signal.
+ * @return True if the record supplies an unambiguous clock reference, non-NAPA SISA and healthy status for the signal.
+ * @note E1B/E1C require I/NAV because F/NAV does not broadcast E1B health bits. BGD availability is checked
+ * separately for code observations so missing BGD does not invalidate Doppler or phase rows.
  */
 [[nodiscard]] inline bool galileo_record_compatible(
     const GalileoEphemeris& ephemeris, SignalId signal) noexcept {
+    if (!ephemeris.sisa_m || !std::isfinite(*ephemeris.sisa_m) || *ephemeris.sisa_m < 0.0) {
+        return false;
+    }
     if (!galileo_signal_healthy(ephemeris.sv_health, signal)) {
         return false;
     }
     switch (signal) {
         case SignalId::GalileoE1B:
         case SignalId::GalileoE1C:
-            return (galileo_inav_clock(ephemeris.data_sources) && ephemeris.bgd_e5b_e1_s.has_value()) ||
-                   (galileo_fnav_clock(ephemeris.data_sources) && ephemeris.bgd_e5a_e1_s.has_value());
-        case SignalId::GalileoE5aI:
-        case SignalId::GalileoE5aQ:
-            return galileo_fnav_clock(ephemeris.data_sources) && ephemeris.bgd_e5a_e1_s.has_value();
         case SignalId::GalileoE5bI:
         case SignalId::GalileoE5bQ:
-            return galileo_inav_clock(ephemeris.data_sources) && ephemeris.bgd_e5b_e1_s.has_value();
+            return galileo_inav_clock(ephemeris.data_sources);
+        case SignalId::GalileoE5aI:
+        case SignalId::GalileoE5aQ:
+            return galileo_fnav_clock(ephemeris.data_sources);
         default:
             return false;
     }
