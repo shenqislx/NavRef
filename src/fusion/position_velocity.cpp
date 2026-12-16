@@ -26,8 +26,7 @@ PositionVelocityResult solve_position_velocity_epoch(EpochProductSelector& selec
     const DopplerPathEvaluator& rate_path,const PositionVelocityPolicy& policy) {
     PositionVelocityResult out;
     if(!code_path || !rate_path || !std::isfinite(clock_seed_m) ||
-        !valid_spp_policy(policy.position) || !estimation::valid_wls_policy(policy.velocity.wls) ||
-        !valid_doppler_noise_policy(policy.velocity.noise))
+        !valid_spp_policy(policy.position) || !valid_doppler_policy(policy.velocity))
         return out;
     auto combined=requests;
     for(auto& r:combined) r.required.phase=false;
