@@ -68,7 +68,8 @@ struct DopplerSolution {
     std::vector<DopplerRow> rows;
     double weighted_residual_sum_squares;
     Eigen::Index degrees_of_freedom;
-
+    GnssTime epoch_time;
+    gnss::ReceptionTimeStatus reception_time_status{gnss::ReceptionTimeStatus::UnrefinedEpochTag};
 };
 
 struct DopplerResult {

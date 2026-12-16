@@ -137,7 +137,7 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
     const std::string frame=precise?precise->link.context->frame:"WGS84";
     result.solution=DopplerSolution{seed.position_ecef_m,velocity,delta(3),*fit.covariance,
         plan.mode(),frame,plan.transition().current_datum,plan.reception_time(),
-        std::move(rows),cost,n-4};
+        std::move(rows),cost,n-4,plan.epoch_time(),plan.reception_time_status()};
     return result;
 }
 

@@ -180,7 +180,10 @@ TEST(PositionVelocity, ReceiverLocalTagAlignsBothPositionAndDopplerToPhysicalGps
     EXPECT_GE(out.position.reception_time_updates,1u);
     EXPECT_LE(std::abs(p.reception_time.difference_ns(t_phys)),10);
     EXPECT_EQ(v.reception_time,p.reception_time);
-    EXPECT_EQ(p.nominal_reception_time,t_rcv);
+    EXPECT_EQ(p.epoch_time,t_rcv);
+    EXPECT_EQ(v.epoch_time,t_rcv);
+    EXPECT_EQ(p.reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
+    EXPECT_EQ(v.reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
     EXPECT_LT((p.position_ecef_m-truth.position_ecef_m).norm(),1e-3);
     EXPECT_NEAR(p.clock_bias_m,bias_m,1e-3);
     EXPECT_LT((v.velocity_ecef_mps-truth.velocity_ecef_mps).norm(),1e-4);

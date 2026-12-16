@@ -120,27 +120,37 @@ struct EpochProductLink {
     std::optional<L5BiasRecord> broadcast_l5_bias;
 };
 
+enum class ReceptionTimeStatus {
+    UnrefinedEpochTag,
+    CallerAttestedPhysicalGpst,
+    ClockCorrectedPhysicalGpst
+};
+
 class EpochProductSelector;
 
 class EpochProductContext {
 public:
     [[nodiscard]] ProductMode mode() const noexcept;
+    [[nodiscard]] GnssTime epoch_time() const noexcept;
     [[nodiscard]] GnssTime reception_time() const noexcept;
+    [[nodiscard]] ReceptionTimeStatus reception_time_status() const noexcept;
     [[nodiscard]] const std::vector<EpochProductLink>& links() const noexcept;
     [[nodiscard]] const EpochProductTransition& transition() const noexcept;
 
 private:
     friend class EpochProductSelector;
     EpochProductContext(std::shared_ptr<const int> owner, ProductMode mode,
-        GnssTime reception_time, GnssTime available_at, std::vector<EpochProductLink> links,
-        EpochProductTransition transition, std::uint64_t epoch_sequence);
+        GnssTime epoch_time, GnssTime reception_time,
+        ReceptionTimeStatus reception_time_status, GnssTime available_at,
+        std::vector<EpochProductLink> links, EpochProductTransition transition);
     std::shared_ptr<const int> owner_;
     ProductMode mode_;
+    GnssTime epoch_time_;
     GnssTime reception_time_;
+    ReceptionTimeStatus reception_time_status_{ReceptionTimeStatus::UnrefinedEpochTag};
     GnssTime available_at_;
     std::vector<EpochProductLink> links_;
     EpochProductTransition transition_;
-    std::uint64_t epoch_sequence_{0};
 };
 
 struct EpochSelectionResult {
@@ -193,11 +203,12 @@ public:
         const EpochAntennaKinematics& antenna) const;
 
     /* Outer reception-time refinement: re-evaluate initial product-available
-     * links at a refined physical reception GPST within the current epoch,
-     * preserving selection history and product provenance invariants. */
+     * links at a separate physical reception GPST while preserving immutable
+     * epoch_time(), selector history and product provenance invariants. */
     [[nodiscard]] LockedEpochResult refresh_available_links_at_reception(
         const EpochProductContext& initial, const EpochAntennaKinematics& antenna,
-        GnssTime reception_time) const;
+        GnssTime reception_time,
+        ReceptionTimeStatus status = ReceptionTimeStatus::ClockCorrectedPhysicalGpst) const;
 
 private:
     Oracle oracle_;
@@ -205,7 +216,6 @@ private:
     const EpochProductPolicy policy_;
     std::optional<PreciseProductBundle> precise_;
     std::shared_ptr<const int> owner_;
-    std::uint64_t epoch_sequence_{0};
     std::optional<GnssTime> last_epoch_;
     std::optional<ProductMode> last_mode_;
     std::string last_datum_;

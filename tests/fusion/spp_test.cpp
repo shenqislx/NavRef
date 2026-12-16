@@ -563,7 +563,9 @@ TEST(Spp, ReceiverLocalTagConvergesForLargeClockBias) {
         ASSERT_TRUE(naive.solution);
         EXPECT_GT((naive.solution->position_ecef_m-truth.position_ecef_m).norm(),5.0);
         EXPECT_EQ(naive.reception_time_updates,0u);
+        EXPECT_EQ(naive.solution->epoch_time,t_rcv);
         EXPECT_EQ(naive.solution->reception_time,t_rcv);
+        EXPECT_EQ(naive.solution->reception_time_status,ReceptionTimeStatus::CallerAttestedPhysicalGpst);
 
         /* Under ReceiverLocalTag, outer refinement recovers physical reception GPST and truth. */
         EpochProductSelector tag_sel(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
@@ -579,9 +581,8 @@ TEST(Spp, ReceiverLocalTagConvergesForLargeClockBias) {
         EXPECT_LT((refined.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
         EXPECT_NEAR(refined.solution->clock_bias_m,clock_m,1e-3);
         EXPECT_LE(std::abs(refined.solution->reception_time.difference_ns(t_phys)),10);
-        EXPECT_EQ(refined.solution->nominal_reception_time,t_rcv);
-        EXPECT_EQ(refined.solution->reception_time_convention,
-            fusion::ReceptionTimeConvention::ReceiverLocalTag);
+        EXPECT_EQ(refined.solution->epoch_time,t_rcv);
+        EXPECT_EQ(refined.solution->reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
     }
 }
 

@@ -365,9 +365,9 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
     }
     const auto initial=*initial_context;
     const auto mode=initial.mode();
-    const auto nominal_reception=initial.reception_time();
+    const auto epoch_time=initial.epoch_time();
     auto active_initial=initial;
-    auto current_reception=nominal_reception;
+    auto current_reception=initial.reception_time();
     auto antenna=seed;
     double clock=clock_seed_m;
     std::size_t reweights_this_time=0;
@@ -419,9 +419,9 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                        std::abs(shift_ns_d)>=static_cast<double>(std::numeric_limits<std::int64_t>::max()/2)) {
                         result.status=SppStatus::ReceptionTimeNonConvergence;return result;
                     }
-                    GnssTime target_reception=nominal_reception;
+                    GnssTime target_reception=epoch_time;
                     try {
-                        target_reception=nominal_reception.add_ns(-static_cast<std::int64_t>(std::llround(shift_ns_d)));
+                        target_reception=epoch_time.add_ns(-static_cast<std::int64_t>(std::llround(shift_ns_d)));
                     } catch(const std::overflow_error&) {
                         result.status=SppStatus::ReceptionTimeNonConvergence;return result;
                     }
@@ -431,7 +431,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                             result.status=SppStatus::ReceptionTimeNonConvergence;return result;
                         }
                         auto time_refreshed=selector.refresh_available_links_at_reception(
-                            initial,antenna,target_reception);
+                            initial,antenna,target_reception,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
                         result.reception_time_diagnostics=time_refreshed.diagnostics;
                         if(!time_refreshed.context) {
                             result.status=time_refreshed.status==EpochProductStatus::GeometryFailure?
@@ -451,13 +451,15 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 for(const auto& row:model.noise)
                     if(row.signal!=policy.clock_reference_signal)
                         applied.emplace(row.signal,policy.receiver_bias_calibration.at(row.signal));
+                const auto time_status=policy.reception_time_convention==ReceptionTimeConvention::ReceiverLocalTag?
+                    ReceptionTimeStatus::ClockCorrectedPhysicalGpst:
+                    ReceptionTimeStatus::CallerAttestedPhysicalGpst;
                 result.solution=SppSolution{state.position_ecef_m,clock,*fit.covariance,mode,
                     mode==ProductMode::Broadcast?"WGS84":antenna.precise_frame,
                     plan.transition().current_datum,current_reception,current->rows,current->cost,
                     current->H.rows()-4,current->frozen_path_jacobian,model.distinct_satellites,*model.R,
                     policy.clock_reference_signal,policy.receiver_id,std::move(applied),
-                    model.whitening->condition_number(),nominal_reception,
-                    policy.reception_time_convention};
+                    model.whitening->condition_number(),epoch_time,time_status};
                 result.status=SppStatus::Success;return result;
             }
             if(iteration==policy.max_iterations) {result.status=SppStatus::NonConvergence;return result;}

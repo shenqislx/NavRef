@@ -116,8 +116,8 @@ struct SppSolution {
     std::string receiver_id;
     std::map<SignalId,SppReceiverBiasCalibration> applied_receiver_bias_calibration;
     double measurement_correlation_condition;
-    GnssTime nominal_reception_time;
-    ReceptionTimeConvention reception_time_convention{ReceptionTimeConvention::PhysicalGpst};
+    GnssTime epoch_time;
+    gnss::ReceptionTimeStatus reception_time_status{gnss::ReceptionTimeStatus::CallerAttestedPhysicalGpst};
 };
 
 struct SppResult {
