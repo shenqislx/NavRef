@@ -1,5 +1,6 @@
 #pragma once
 
+#include "navref/gnss/beidou_ephemeris.hpp"
 #include "navref/gnss/galileo_ephemeris.hpp"
 #include "navref/gnss/gps_cnav_ephemeris.hpp"
 #include "navref/gnss/gps_lnav_ephemeris.hpp"
@@ -19,8 +20,12 @@ inline constexpr double kGpsRelativitySPerSqrtM = -4.442807633e-10;
 inline constexpr double kGalileoGravitationalParameterM3ps2 = 3.986004418e14;
 inline constexpr double kGalileoEarthRotationRadps = 7.2921151467e-5;
 inline constexpr double kGalileoRelativitySPerSqrtM = -4.442807309e-10;
+inline constexpr double kBeidouGravitationalParameterM3ps2 = 3.986004418e14;
+inline constexpr double kBeidouEarthRotationRadps = 7.2921150e-5;
+inline constexpr double kBeidouRelativitySPerSqrtM = -4.442807309e-10;
 
-using GpsBroadcastEphemeris = std::variant<GpsLnavEphemeris, GpsCnavEphemeris, GalileoEphemeris>;
+using GpsBroadcastEphemeris =
+    std::variant<GpsLnavEphemeris, GpsCnavEphemeris, GalileoEphemeris, BeidouEphemeris>;
 using BroadcastEphemeris = GpsBroadcastEphemeris;
 
 struct SatelliteState {
@@ -50,8 +55,10 @@ struct EphemerisSelectionPolicy {
     double lnav_max_age_s{7200.0};
     double modern_max_age_s{5400.0};
     double galileo_max_age_s{14400.0};
+    double beidou_max_age_s{7200.0};
     double max_clock_age_s{7200.0};
     double galileo_max_clock_age_s{14400.0};
+    double beidou_max_clock_age_s{7200.0};
     bool allow_cnav_fallback{false};
     EphemerisAvailability availability{EphemerisAvailability::ReportedTransmission};
 };
@@ -59,7 +66,8 @@ struct EphemerisSelectionPolicy {
 class Oracle {
 public:
     Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris> modern,
-           std::vector<GalileoEphemeris> galileo = {});
+           std::vector<GalileoEphemeris> galileo = {},
+           std::vector<BeidouEphemeris> beidou = {});
 
     [[nodiscard]] std::optional<GpsBroadcastEphemeris> select(
         SatelliteId satellite, GnssTime time,

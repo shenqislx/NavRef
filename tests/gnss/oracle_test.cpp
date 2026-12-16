@@ -554,5 +554,115 @@ TEST(OracleSelection, GalileoInavFnavSignalCompatibility) {
     EXPECT_FALSE(gps_store.select_for_signal(gps.satellite, SignalId::Unknown, gps.toe, gps.toe));
 }
 
+/**
+ * @brief Verify BeiDou GEO (C01) and IGSO/MEO (C06) propagation against independent CGCS2000 reference values and analytic rates.
+ */
+TEST(OracleOrbit, BeidouGeoAndMeoPropagation) {
+    /* 2026-12-15 00:00:00 BDT = BDT week 1093, TOW 172800 s = GPS week 2449, TOW 172814 s. */
+    const auto t0_gpst = GnssTime::from_week_tow(2449, 172814000000000LL);
+    const BeidouEphemeris c01{
+        {Constellation::Beidou, 1}, t0_gpst, t0_gpst, 1093, 172800.0,
+        -8.812639862299e-07, 5.240252676231e-14, 0.0, 1,
+        -352.0, 4.037311027353e-09, -1.846755511294e-01,
+        -1.171231269836e-05, 4.941619699821e-04, -2.289190888405e-06, 6.493509794235e+03,
+        2.468004822731e-08, -3.011584257647e+00, 2.002343535423e-08, 8.323485998030e-02,
+        71.609375, -6.092967034476e-01, -2.905478167685e-09, -3.575148919303e-10,
+        2.0, 0, 4.5e-9, 4.5e-9, 1, 172800.0, t0_gpst, "bds", 1};
+
+    const BeidouEphemeris c06{
+        {Constellation::Beidou, 6}, t0_gpst, t0_gpst, 1093, 172800.0,
+        3.233751049265e-04, 1.790567694115e-12, 0.0, 1,
+        25.40625, 1.075401937664e-09, -1.185227140622e+00,
+        5.713663995266e-07, 2.902780775912e-03, -1.219101250172e-06, 6.493068340302e+03,
+        -8.661299943924e-08, -8.001828933437e-01, -5.820766091347e-08, 1.028753475529e+00,
+        293.078125, -2.191778476074e+00, -2.311882013451e-09, 1.421487782100e-10,
+        2.0, 0, 2.3e-9, 2.3e-9, 1, 172800.0, t0_gpst, "bds", 2};
+
+    const auto t = t0_gpst.add_ns(1200000000000LL);
+    const auto r_geo = propagate_gps(c01, t);
+    const auto r_igso = propagate_gps(c06, t);
+    ASSERT_EQ(r_geo.status, OrbitStatus::Success);
+    ASSERT_EQ(r_igso.status, OrbitStatus::Success);
+    ASSERT_TRUE(r_geo.state && r_igso.state);
+
+    EXPECT_LT((r_geo.state->position_ecef_m -
+        Eigen::Vector3d(-32266000.976059955, 27112777.308005050, -167214.295420456)).norm(), 1e-4);
+    EXPECT_LT((r_geo.state->velocity_ecef_mps -
+        Eigen::Vector3d(-1.586667401, -2.268917843, -25.102516457)).norm(), 1e-7);
+    EXPECT_NEAR(r_geo.state->clock_bias_s, -8.8106272475683560e-07, 1e-17);
+    EXPECT_NEAR(r_geo.state->relativistic_bias_s, 1.3837844094971447e-10, 1e-20);
+    EXPECT_NEAR(r_geo.state->clock_drift_sps, -5.1116173508172837e-14, 1e-21);
+
+    EXPECT_LT((r_igso.state->position_ecef_m -
+        Eigen::Vector3d(-22501098.067468412, 35160543.232635684, 5499543.209784634)).norm(), 1e-4);
+    EXPECT_LT((r_igso.state->velocity_ecef_mps -
+        Eigen::Vector3d(1033.734634013, 1059.909155253, -2607.769686892)).norm(), 1e-7);
+    EXPECT_NEAR(r_igso.state->clock_bias_s, 3.2338471750340035e-04, 1e-17);
+    EXPECT_NEAR(r_igso.state->relativistic_bias_s, 7.4638956674460370e-09, 1e-20);
+    EXPECT_NEAR(r_igso.state->clock_drift_sps, 1.5133399067928199e-12, 1e-21);
+
+    /* Finite-difference verification of GEO analytic ECEF velocity and clock drift. */
+    const auto gp = propagate_gps(c01, t.add_ns(50000000LL));
+    const auto gm = propagate_gps(c01, t.add_ns(-50000000LL));
+    ASSERT_TRUE(gp.state && gm.state);
+    EXPECT_LT((r_geo.state->velocity_ecef_mps -
+        (gp.state->position_ecef_m - gm.state->position_ecef_m) / 0.1).norm(), 1e-6);
+    EXPECT_NEAR(r_geo.state->clock_drift_sps,
+        (gp.state->clock_bias_s - gm.state->clock_bias_s) / 0.1, 1e-13);
+
+    /* Verify BDT week-boundary rollover (toe_bdt_s = 604790 s -> next GPS week + 4 s). */
+    auto rollover = c06;
+    rollover.bdt_week = 1092;
+    rollover.toe_bdt_s = 604790.0;
+    rollover.toe = GnssTime::from_week_tow(2449, 4000000000LL);
+    rollover.toc = rollover.toe;
+    EXPECT_EQ(propagate_gps(rollover, rollover.toe).status, OrbitStatus::Success);
+}
+
+/**
+ * @brief Verify BeiDou D1/D2 selection, SatH1 health gating, TGD1 code bias and 2-hour age window.
+ */
+TEST(OracleSelection, BeidouSelectionAndCodeBias) {
+    const auto t0 = GnssTime::from_week_tow(2449, 172814000000000LL);
+    BeidouEphemeris healthy_bds{
+        {Constellation::Beidou, 27}, t0, t0, 1093, 172800.0,
+        1.0e-4, 0.0, 0.0, 1, 0.0, 0.0, 0.5, 0.0, 1.0e-3, 0.0, 5282.6,
+        0.0, 1.2, 0.0, 0.96, 0.0, 0.4, 0.0, 0.0,
+        2.0, 0, -6.5e-9, -3.0e-9, 1, 172800.0, t0, "bds", 10};
+
+    const Oracle store({}, {}, {}, {healthy_bds});
+    EXPECT_TRUE(store.select(healthy_bds.satellite, t0, t0));
+    EXPECT_TRUE(store.select_for_signal(healthy_bds.satellite, SignalId::BeidouB1I, t0, t0));
+    EXPECT_TRUE(store.select_for_signal(healthy_bds.satellite, SignalId::BeidouB3I, t0, t0));
+    EXPECT_FALSE(store.select_for_signal(healthy_bds.satellite, SignalId::BeidouB1CPilot, t0, t0));
+    EXPECT_FALSE(store.select_for_signal(healthy_bds.satellite, SignalId::BeidouB2aPilot, t0, t0));
+    EXPECT_FALSE(store.select_for_signal(healthy_bds.satellite, SignalId::GpsL1Ca, t0, t0));
+
+    const auto b_b1i = beidou_code_bias_m(healthy_bds, SignalId::BeidouB1I);
+    const auto b_b3i = beidou_code_bias_m(healthy_bds, SignalId::BeidouB3I);
+    ASSERT_TRUE(b_b1i && b_b3i);
+    EXPECT_NEAR(*b_b1i, -6.5e-9 * kSpeedOfLightMps, 1e-12);
+    EXPECT_DOUBLE_EQ(*b_b3i, 0.0);
+
+    auto missing_tgd = healthy_bds;
+    missing_tgd.tgd1_s.reset();
+    EXPECT_FALSE(beidou_code_bias_m(missing_tgd, SignalId::BeidouB1I));
+    EXPECT_TRUE(beidou_code_bias_m(missing_tgd, SignalId::BeidouB3I));
+
+    auto bad_tgd = healthy_bds;
+    bad_tgd.tgd1_s = 1.0e-6;
+    EXPECT_FALSE(beidou_code_bias_m(bad_tgd, SignalId::BeidouB1I));
+
+    auto unhealthy = healthy_bds;
+    unhealthy.sat_h1 = 1;
+    EXPECT_FALSE(Oracle({}, {}, {}, {unhealthy}).select_for_signal(
+        unhealthy.satellite, SignalId::BeidouB1I, t0, t0));
+
+    const auto t_2h = t0.add_ns(7200LL * kNanosecondsPerSecond);
+    const auto t_over = t0.add_ns(7201LL * kNanosecondsPerSecond);
+    EXPECT_TRUE(store.select_for_signal(healthy_bds.satellite, SignalId::BeidouB1I, t_2h, t_2h));
+    EXPECT_FALSE(store.select_for_signal(healthy_bds.satellite, SignalId::BeidouB1I, t_over, t_over));
+}
+
 }
 }

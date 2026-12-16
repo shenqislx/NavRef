@@ -134,15 +134,23 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
         result.status=DopplerStatus::InvalidInput;
         return result;
     }
-    bool has_gps=false,has_galileo=false;
+    bool has_gps=false,has_galileo=false,has_beidou=false;
     for(const auto& row:rows) {
         has_gps=has_gps || row.satellite.constellation==Constellation::Gps;
         has_galileo=has_galileo || row.satellite.constellation==Constellation::Galileo;
+        has_beidou=has_beidou || row.satellite.constellation==Constellation::Beidou;
     }
-    const std::string frame=precise?precise->link.context->frame:(has_gps?"WGS84":"GTRF");
-    const std::string datum=precise?plan.transition().current_datum:
-        ((has_gps && has_galileo)?"gps-galileo-broadcast-if-reference":
-         (has_galileo?"galileo-broadcast-if-reference":"gps-broadcast-if-reference"));
+    const std::string frame=precise?precise->link.context->frame:
+        (has_gps?"WGS84":(has_galileo?"GTRF":"CGCS2000"));
+    std::string datum;
+    if(precise) datum=plan.transition().current_datum;
+    else if(has_gps && has_galileo && has_beidou) datum="gps-galileo-beidou-broadcast-reference";
+    else if(has_gps && has_galileo) datum="gps-galileo-broadcast-if-reference";
+    else if(has_gps && has_beidou) datum="gps-beidou-broadcast-reference";
+    else if(has_galileo && has_beidou) datum="galileo-beidou-broadcast-reference";
+    else if(has_galileo) datum="galileo-broadcast-if-reference";
+    else if(has_beidou) datum="beidou-broadcast-b3i-reference";
+    else datum="gps-broadcast-if-reference";
     result.solution=DopplerSolution{seed.position_ecef_m,velocity,delta(3),*fit.covariance,
         plan.mode(),frame,datum,plan.reception_time(),
         std::move(rows),cost,n-4,plan.epoch_time(),plan.reception_time_status()};

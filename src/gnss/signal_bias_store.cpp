@@ -299,4 +299,30 @@ std::optional<double> galileo_code_bias_m(
     }
 }
 
+/**
+ * @brief Compute BeiDou D1/D2 broadcast satellite code range bias in metres from TGD1.
+ * @param orbit Selected BeiDou D1/D2 ephemeris record (broadcast clock referenced to B3I).
+ * @param signal BeiDou B1I or B3I catalog signal.
+ * @return Additive pseudorange bias in metres (+c*TGD1 for B1I, 0 for B3I), or nullopt if incompatible or TGD1 missing.
+ * @see BDS-SIS-ICD-B1I-3.0, Section 5.2.4.10.
+ */
+std::optional<double> beidou_code_bias_m(
+    const BeidouEphemeris& orbit, SignalId signal) {
+    if (orbit.satellite.constellation != Constellation::Beidou ||
+        orbit.satellite.number < 1 || orbit.satellite.number > 63) {
+        return std::nullopt;
+    }
+    switch (signal) {
+        case SignalId::BeidouB3I:
+            return 0.0;
+        case SignalId::BeidouB1I:
+            if (beidou_valid_tgd(orbit.tgd1_s)) {
+                return kSpeedOfLightMps * *orbit.tgd1_s;
+            }
+            return std::nullopt;
+        default:
+            return std::nullopt;
+    }
+}
+
 }

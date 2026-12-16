@@ -76,4 +76,7 @@ private:
 [[nodiscard]] std::optional<double> galileo_code_bias_m(
     const GalileoEphemeris& orbit, SignalId signal);
 
+[[nodiscard]] std::optional<double> beidou_code_bias_m(
+    const BeidouEphemeris& orbit, SignalId signal);
+
 }

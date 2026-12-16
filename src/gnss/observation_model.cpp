@@ -14,10 +14,12 @@ constexpr double kL1FrequencyHz = 1575420000.0;
  * @brief Rotate a transmit-epoch ECEF vector into reception-epoch ECEF axes.
  * @param vector Transmit-epoch ECEF vector.
  * @param transit_s Physical signal transit time in seconds.
+ * @param omega_e_radps Constellation Earth rotation rate in rad/s.
  * @return Rotated vector; no additional Sagnac term is needed.
  */
-Eigen::Vector3d rotate_to_reception(const Eigen::Vector3d& vector, double transit_s) {
-    const double angle = kGpsEarthRotationRadps * transit_s;
+Eigen::Vector3d rotate_to_reception(const Eigen::Vector3d& vector, double transit_s,
+                                    double omega_e_radps) {
+    const double angle = omega_e_radps * transit_s;
     const double co = std::cos(angle);
     const double si = std::sin(angle);
     return {co * vector.x() + si * vector.y(),
@@ -27,11 +29,12 @@ Eigen::Vector3d rotate_to_reception(const Eigen::Vector3d& vector, double transi
 /**
  * @brief Form the cross product of the Earth rotation vector with an ECEF position.
  * @param position ECEF position in meters.
+ * @param omega_e_radps Constellation Earth rotation rate in rad/s.
  * @return Rotational velocity in meters per second.
  */
-Eigen::Vector3d earth_cross(const Eigen::Vector3d& position) {
-    return {-kGpsEarthRotationRadps * position.y(),
-             kGpsEarthRotationRadps * position.x(), 0.0};
+Eigen::Vector3d earth_cross(const Eigen::Vector3d& position, double omega_e_radps) {
+    return {-omega_e_radps * position.y(),
+             omega_e_radps * position.x(), 0.0};
 }
 
 /**
@@ -150,11 +153,14 @@ LinkGeometryResult solve_gps_link_geometry(SatelliteId satellite,GnssTime recept
         satellite.number >= 1 && satellite.number <= 32;
     const bool gal_sat = satellite.constellation == Constellation::Galileo &&
         satellite.number >= 1 && satellite.number <= 36;
-    if ((!gps_sat && !gal_sat) || !evaluate || !antenna.position_ecef_m.allFinite() ||
+    const bool bds_sat = satellite.constellation == Constellation::Beidou &&
+        satellite.number >= 1 && satellite.number <= 63;
+    if ((!gps_sat && !gal_sat && !bds_sat) || !evaluate || !antenna.position_ecef_m.allFinite() ||
         !antenna.velocity_ecef_mps.allFinite() ||
         antenna.velocity_ecef_mps.stableNorm() >= kSpeedOfLightMps * 0.01) {
         return {GeometryStatus::InvalidInput, std::nullopt};
     }
+    const double omega_e = bds_sat ? kBeidouEarthRotationRadps : kGpsEarthRotationRadps;
     double transit = 0.075;
     for (int iteration = 0; iteration < 20; ++iteration) {
         if (!std::isfinite(transit) || transit <= 0.0 || transit >= kMaxTransitS) {
@@ -187,8 +193,8 @@ LinkGeometryResult solve_gps_link_geometry(SatelliteId satellite,GnssTime recept
         }
         const double fraction_s = static_cast<double>(ns) / kNanosecondsPerSecond - transit;
         const Eigen::Vector3d q = rotate_to_reception(
-            sv.position_ecef_m + sv.velocity_ecef_mps * fraction_s, transit);
-        const Eigen::Vector3d w = rotate_to_reception(sv.velocity_ecef_mps, transit);
+            sv.position_ecef_m + sv.velocity_ecef_mps * fraction_s, transit, omega_e);
+        const Eigen::Vector3d w = rotate_to_reception(sv.velocity_ecef_mps, transit, omega_e);
         const Eigen::Vector3d delta = q - antenna.position_ecef_m;
         const double range = delta.stableNorm();
         if (!std::isfinite(range) || range <= 1.0 || !w.allFinite()) {
@@ -197,7 +203,7 @@ LinkGeometryResult solve_gps_link_geometry(SatelliteId satellite,GnssTime recept
         const double next = range / kSpeedOfLightMps;
         if (std::abs(next - transit) <= kTransitToleranceS) {
             const Eigen::Vector3d u = delta / range;
-            const double denominator = 1.0 + u.dot(w + earth_cross(q)) / kSpeedOfLightMps;
+            const double denominator = 1.0 + u.dot(w + earth_cross(q, omega_e)) / kSpeedOfLightMps;
             if (!std::isfinite(denominator) || denominator <= 0.5) {
                 return {GeometryStatus::InvalidInput,std::nullopt};
             }
@@ -270,7 +276,9 @@ LinkObservationPrediction predict_gps_link_observation(
         observation.signal==SignalId::GalileoE1C || observation.signal==SignalId::GalileoE5aI ||
         observation.signal==SignalId::GalileoE5aQ || observation.signal==SignalId::GalileoE5bI ||
         observation.signal==SignalId::GalileoE5bQ;
-    if((!gps_sig && !gal_sig) || !observation.has_supported_signal())
+    const bool bds_sig = observation.signal==SignalId::BeidouB1I ||
+        observation.signal==SignalId::BeidouB3I;
+    if((!gps_sig && !gal_sig && !bds_sig) || !observation.has_supported_signal())
         return rejected_all(ObservationStatus::UnsupportedSignal);
     if(!(observation.satellite==geometry.satellite.satellite))
         return rejected_all(ObservationStatus::SatelliteMismatch);
@@ -405,12 +413,16 @@ GpsObservationPrediction predict_gps_observation(
     const auto& s=geometry.satellite;
     const auto source=std::visit([](const auto& e){return e.source_id;},geometry.ephemeris);
     const bool is_galileo=std::holds_alternative<GalileoEphemeris>(geometry.ephemeris);
+    const bool is_beidou=std::holds_alternative<BeidouEphemeris>(geometry.ephemeris);
     ObservationModelContext context{ProductMode::Broadcast,s.satellite,observation.signal,s.time,
-        is_galileo?"galileo-broadcast":"gps-broadcast",
-        is_galileo?"galileo-broadcast-if-reference":"gps-broadcast-if-reference",
+        is_galileo?"galileo-broadcast":(is_beidou?"beidou-broadcast":"gps-broadcast"),
+        is_galileo?"galileo-broadcast-if-reference":
+            (is_beidou?"beidou-broadcast-b3i-reference":"gps-broadcast-if-reference"),
         geometry.antenna_reference,{source},{source}};
-    context.product_family=is_galileo?"Galileo broadcast":"GPS broadcast";
-    context.frame=is_galileo?"GTRF broadcast":"WGS84 broadcast";
+    context.product_family=is_galileo?"Galileo broadcast":
+        (is_beidou?"BeiDou broadcast":"GPS broadcast");
+    context.frame=is_galileo?"GTRF broadcast":
+        (is_beidou?"CGCS2000 broadcast":"WGS84 broadcast");
     context.broadcast_record_id=std::visit([](const auto& e){
         return e.source_id+":"+std::to_string(e.source_line);
     },geometry.ephemeris);
@@ -426,6 +438,11 @@ GpsObservationPrediction predict_gps_observation(
         if(const auto bgd_m=galileo_code_bias_m(std::get<GalileoEphemeris>(geometry.ephemeris),
                                                 observation.signal)) {
             bias=LinkCodeBias{*bgd_m,0,context};
+        }
+    } else if(is_beidou) {
+        if(const auto tgd_m=beidou_code_bias_m(std::get<BeidouEphemeris>(geometry.ephemeris),
+                                               observation.signal)) {
+            bias=LinkCodeBias{*tgd_m,0,context};
         }
     } else {
         b=gps_code_bias(geometry.ephemeris,observation.signal,l5_bias);

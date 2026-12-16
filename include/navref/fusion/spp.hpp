@@ -59,6 +59,10 @@ struct SppPolicy {
      * when Galileo observations are present alongside GPS (or into the four-state
      * receiver clock for Galileo-only epochs). */
     SignalId galileo_clock_reference_signal{SignalId::GalileoE1C};
+    /* Reference BeiDou signal absorbed into the BeiDou ISB state when BeiDou
+     * observations are present alongside GPS or Galileo (or into the four-state
+     * receiver clock for BeiDou-only epochs). */
+    SignalId beidou_clock_reference_signal{SignalId::BeidouB1I};
     std::string receiver_id;
     std::map<SignalId,SppReceiverBiasCalibration> receiver_bias_calibration;
     /* Number of additional outer solves after the initial solve. Zero freezes
@@ -122,13 +126,20 @@ struct SppSolution {
     double measurement_correlation_condition;
     GnssTime epoch_time;
     gnss::ReceptionTimeStatus reception_time_status{gnss::ReceptionTimeStatus::CallerAttestedPhysicalGpst};
-    /* Galileo-minus-GPS inter-system clock bias in metres (present for 5-state GPS+Galileo solves). */
+    /* Galileo-minus-GPS inter-system clock bias in metres (present when both GPS and Galileo are used). */
     std::optional<double> galileo_isb_m{};
     std::optional<double> galileo_isb_sigma_m{};
     /* Galileo reference signal whose receiver bias is absorbed into galileo_isb_m (mixed)
-     * or clock_bias_m (Galileo-only); absent for GPS-only solves. */
+     * or clock_bias_m (Galileo-only / Galileo+BeiDou); absent when no Galileo rows are used. */
     std::optional<SignalId> galileo_clock_reference_signal{};
-    /* Full 4x4 (single-constellation) or 5x5 (GPS+Galileo) conditional covariance. */
+    /* BeiDou-minus-base-clock inter-system clock bias in metres (present when BeiDou is paired
+     * with GPS or Galileo). */
+    std::optional<double> beidou_isb_m{};
+    std::optional<double> beidou_isb_sigma_m{};
+    /* BeiDou reference signal whose receiver bias is absorbed into beidou_isb_m (mixed)
+     * or clock_bias_m (BeiDou-only); absent when no BeiDou rows are used. */
+    std::optional<SignalId> beidou_clock_reference_signal{};
+    /* Full conditional covariance (4x4 single-, 5x5 dual-, or 6x6 triple-constellation). */
     std::optional<Eigen::MatrixXd> full_covariance{};
 };
 
