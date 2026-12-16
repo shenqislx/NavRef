@@ -121,35 +121,6 @@ ClockLayout make_clock_layout(bool has_gps,bool has_galileo,bool has_beidou) {
 }
 
 /**
- * @brief Resolve the broadcast clock datum label from active constellations.
- * @param has_gps True if GPS rows are present.
- * @param has_galileo True if Galileo rows are present.
- * @param has_beidou True if BeiDou rows are present.
- * @return Canonical broadcast clock datum identifier.
- */
-std::string broadcast_clock_datum(bool has_gps,bool has_galileo,bool has_beidou) {
-    if(has_gps && has_galileo && has_beidou) return "gps-galileo-beidou-broadcast-reference";
-    if(has_gps && has_galileo) return "gps-galileo-broadcast-if-reference";
-    if(has_gps && has_beidou) return "gps-beidou-broadcast-reference";
-    if(has_galileo && has_beidou) return "galileo-beidou-broadcast-reference";
-    if(has_galileo) return "galileo-broadcast-if-reference";
-    if(has_beidou) return "beidou-broadcast-b3i-reference";
-    return "gps-broadcast-if-reference";
-}
-
-/**
- * @brief Resolve the broadcast coordinate frame label from active constellations.
- * @param has_gps True if GPS rows are present.
- * @param has_galileo True if Galileo rows are present.
- * @return WGS84 when GPS is present, GTRF for Galileo without GPS, CGCS2000 for BeiDou-only.
- */
-std::string broadcast_frame(bool has_gps,bool has_galileo) {
-    if(has_gps) return "WGS84";
-    if(has_galileo) return "GTRF";
-    return "CGCS2000";
-}
-
-/**
  * @brief Resolve a calibrated additive receiver bias relative to the constellation clock reference.
  * @param signal Exact tracking signal.
  * @param time Reception GPST.

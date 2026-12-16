@@ -1213,6 +1213,120 @@ TEST(Spp, BeidouOnlyFourStateAndCalibratedB3I) {
     EXPECT_EQ(r.solution->degrees_of_freedom,6);
 }
 
+/**
+ * @brief Dual-constellation GPS+BeiDou (G+C) and Galileo+BeiDou (E+C) solve as five-state SPP with correct datums and frames.
+ */
+TEST(Spp, DualConstellationWithBeidouFiveState) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double gps_clock_m=1500.0;
+    constexpr double gal_clock_m=1518.5;
+    constexpr double bds_clock_m=1491.2;
+
+    std::vector<GpsLnavEphemeris> gps_records;
+    std::vector<GalileoEphemeris> gal_records;
+    std::vector<BeidouEphemeris> bds_records;
+    std::vector<EpochLinkRequest> gps_reqs,gal_reqs,bds_reqs;
+
+    for(int i=0;i<4;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.85*i;e.omega0_rad+=0.9*i;e.source_line=i+1;
+        const auto g=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::GpsL1Ca);r.observation.satellite=e.satellite;
+        const auto p=predict_gps_observation(*g.geometry,r.observation,{gps_clock_m},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p.pseudorange.value);
+        r.observation.pseudorange_m.value=p.pseudorange.value->predicted;
+        gps_records.push_back(e);gps_reqs.push_back(r);
+    }
+    for(int i=0;i<4;++i) {
+        const auto t0=at(0);
+        const GalileoEphemeris e{{Constellation::Galileo,static_cast<std::uint16_t>(i+1)},
+            t0,t0,t0.week_tow().week,static_cast<double>(t0.week_tow().tow_ns)/1e9,
+            8.0e-5,2.0e-12,0.0,1,0.0,0.0,0.2+0.95*i,0.0,5.0e-4,0.0,5440.6,
+            0.0,0.4+1.1*i,0.0,0.96,0.0,0.7,0.0,0.0,
+            517,3.12,0,-3.0e-9,-4.1e-9,0.0,t0,"gal",static_cast<std::uint64_t>(600+i)};
+        const auto g=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::GalileoE1C);r.observation.satellite=e.satellite;
+        const auto p=predict_gps_observation(*g.geometry,r.observation,{gal_clock_m},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p.pseudorange.value);
+        r.observation.pseudorange_m.value=p.pseudorange.value->predicted;
+        gal_records.push_back(e);gal_reqs.push_back(r);
+    }
+    for(int i=0;i<4;++i) {
+        const auto t0_bdt=at(0);
+        const auto t0_gpst=t0_bdt.add_ns(kBdtToGpstOffsetNs);
+        const BeidouEphemeris e{{Constellation::Beidou,static_cast<std::uint16_t>(19+i)},
+            t0_gpst,t0_gpst,t0_bdt.week_tow().week-kBdtWeekOffset,
+            static_cast<double>(t0_bdt.week_tow().tow_ns)/1e9,
+            1.1e-4,1.0e-12,0.0,1,0.0,0.0,0.3+0.88*i,0.0,1.0e-3,0.0,5282.6,
+            0.0,0.5+0.98*i,0.0,0.96,0.0,0.6,0.0,0.0,
+            2.0,0,4.2e-9,-1.5e-9,1,0.0,t0_gpst,"bds",static_cast<std::uint64_t>(700+i)};
+        const auto g=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::BeidouB1I);r.observation.satellite=e.satellite;
+        const auto p=predict_gps_observation(*g.geometry,r.observation,{bds_clock_m},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p.pseudorange.value);
+        r.observation.pseudorange_m.value=p.pseudorange.value->predicted;
+        bds_records.push_back(e);bds_reqs.push_back(r);
+    }
+
+    auto seed=antenna_states();seed.precise.reset();
+    seed.broadcast->position_ecef_m+=Eigen::Vector3d(110,-80,60);
+    const auto path=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    const auto sigma=[](const EpochProductLink&){return 2.0;};
+
+    /* G + C: 5 states [r, b_GPS, b_BDS - b_GPS], WGS84, gps-beidou-broadcast-reference. */
+    std::vector<EpochLinkRequest> gc_reqs=gps_reqs;
+    gc_reqs.insert(gc_reqs.end(),bds_reqs.begin(),bds_reqs.end());
+    EpochProductSelector gc_sel(Oracle(gps_records,{},{},bds_records),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{},std::nullopt);
+    const auto gc=fusion::solve_pseudorange_position_epoch(gc_sel,t,t,seed,0.0,gc_reqs,path,sigma);
+    ASSERT_EQ(gc.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(gc.solution && gc.solution->beidou_isb_m && gc.solution->full_covariance);
+    EXPECT_LT((gc.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    EXPECT_NEAR(gc.solution->clock_bias_m,gps_clock_m,1e-3);
+    EXPECT_FALSE(gc.solution->galileo_isb_m);
+    EXPECT_NEAR(*gc.solution->beidou_isb_m,bds_clock_m-gps_clock_m,1e-3);
+    EXPECT_EQ(gc.solution->clock_reference_signal,SignalId::GpsL1Ca);
+    EXPECT_FALSE(gc.solution->galileo_clock_reference_signal);
+    ASSERT_TRUE(gc.solution->beidou_clock_reference_signal);
+    EXPECT_EQ(*gc.solution->beidou_clock_reference_signal,SignalId::BeidouB1I);
+    EXPECT_EQ(gc.solution->frame,"WGS84");
+    EXPECT_EQ(gc.solution->clock_datum,"gps-beidou-broadcast-reference");
+    EXPECT_EQ(gc.solution->full_covariance->rows(),5);
+    EXPECT_EQ(gc.solution->degrees_of_freedom,3);
+
+    /* E + C: 5 states [r, b_GAL, b_BDS - b_GAL], GTRF, galileo-beidou-broadcast-reference. */
+    std::vector<EpochLinkRequest> ec_reqs=gal_reqs;
+    ec_reqs.insert(ec_reqs.end(),bds_reqs.begin(),bds_reqs.end());
+    EpochProductSelector ec_sel(Oracle({},{},gal_records,bds_records),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{},std::nullopt);
+    const auto ec=fusion::solve_pseudorange_position_epoch(ec_sel,t,t,seed,0.0,ec_reqs,path,sigma);
+    ASSERT_EQ(ec.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(ec.solution && ec.solution->beidou_isb_m && ec.solution->full_covariance);
+    EXPECT_LT((ec.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    EXPECT_NEAR(ec.solution->clock_bias_m,gal_clock_m,1e-3);
+    EXPECT_FALSE(ec.solution->galileo_isb_m);
+    EXPECT_NEAR(*ec.solution->beidou_isb_m,bds_clock_m-gal_clock_m,1e-3);
+    EXPECT_EQ(ec.solution->clock_reference_signal,SignalId::GalileoE1C);
+    ASSERT_TRUE(ec.solution->galileo_clock_reference_signal && ec.solution->beidou_clock_reference_signal);
+    EXPECT_EQ(*ec.solution->galileo_clock_reference_signal,SignalId::GalileoE1C);
+    EXPECT_EQ(*ec.solution->beidou_clock_reference_signal,SignalId::BeidouB1I);
+    EXPECT_EQ(ec.solution->frame,"GTRF");
+    EXPECT_EQ(ec.solution->clock_datum,"galileo-beidou-broadcast-reference");
+    EXPECT_EQ(ec.solution->full_covariance->rows(),5);
+    EXPECT_TRUE(ec.solution->covariance.isApprox(ec.solution->full_covariance->topLeftCorner<4,4>(),1e-12));
+    EXPECT_EQ(ec.solution->degrees_of_freedom,3);
+}
+
 }
 }
 

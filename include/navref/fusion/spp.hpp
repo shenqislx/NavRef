@@ -167,12 +167,12 @@ struct SppResult {
     std::vector<gnss::EpochLinkDiagnostic> reception_time_diagnostics;
 };
 
-/* GPS/Galileo code-only SPP (four-state single-constellation or five-state
- * GPS+Galileo with ISB), with caller-provided seed, corrections and noise.
- * One begin_epoch per call. ReceptionTimeConvention defaults to PhysicalGpst
- * (no time-tag shift); ReceiverLocalTag performs bounded outer fixed-point
- * refinement t_phys = t_rcv - b_m / c. No automatic cold start, product switch,
- * outlier rejection or inter-epoch state carry-over. */
+/* Multi-constellation GPS/Galileo/BeiDou code-only SPP (4-state single-,
+ * 5-state dual-, or 6-state triple-constellation with ISBs), with caller-provided
+ * seed, corrections and noise. One begin_epoch per call. ReceptionTimeConvention
+ * defaults to PhysicalGpst (no time-tag shift); ReceiverLocalTag performs bounded
+ * outer fixed-point refinement t_phys = t_rcv - b_m / c. No automatic cold start,
+ * product switch, outlier rejection or inter-epoch state carry-over. */
 [[nodiscard]] SppResult solve_pseudorange_position_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
@@ -189,7 +189,7 @@ struct SppResult {
     const SppPolicy& policy = {});
 
 
-/** @brief Solve GPS/Galileo pseudorange position using the built-in code error model.
+/** @brief Solve GPS/Galileo/BeiDou pseudorange position using the built-in code error model.
  * @param selector Session selector. @param reception GPST. @param available_at Cutoff.
  * @param seed Initial antenna. @param clock_seed_m Initial clock metres. @param requests Code links.
  * @param path Corrections with provenance. @param policy Solver and noise policy.

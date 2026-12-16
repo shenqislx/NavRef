@@ -141,16 +141,9 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
         has_beidou=has_beidou || row.satellite.constellation==Constellation::Beidou;
     }
     const std::string frame=precise?precise->link.context->frame:
-        (has_gps?"WGS84":(has_galileo?"GTRF":"CGCS2000"));
-    std::string datum;
-    if(precise) datum=plan.transition().current_datum;
-    else if(has_gps && has_galileo && has_beidou) datum="gps-galileo-beidou-broadcast-reference";
-    else if(has_gps && has_galileo) datum="gps-galileo-broadcast-if-reference";
-    else if(has_gps && has_beidou) datum="gps-beidou-broadcast-reference";
-    else if(has_galileo && has_beidou) datum="galileo-beidou-broadcast-reference";
-    else if(has_galileo) datum="galileo-broadcast-if-reference";
-    else if(has_beidou) datum="beidou-broadcast-b3i-reference";
-    else datum="gps-broadcast-if-reference";
+        gnss::broadcast_frame(has_gps,has_galileo);
+    const std::string datum=precise?plan.transition().current_datum:
+        gnss::broadcast_clock_datum(has_gps,has_galileo,has_beidou);
     result.solution=DopplerSolution{seed.position_ecef_m,velocity,delta(3),*fit.covariance,
         plan.mode(),frame,datum,plan.reception_time(),
         std::move(rows),cost,n-4,plan.epoch_time(),plan.reception_time_status()};

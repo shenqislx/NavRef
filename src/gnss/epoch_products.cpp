@@ -464,13 +464,7 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
             has_galileo=has_galileo || constellation==Constellation::Galileo;
             has_beidou=has_beidou || constellation==Constellation::Beidou;
         }
-        if(has_gps && has_galileo && has_beidou) datum="gps-galileo-beidou-broadcast-reference";
-        else if(has_gps && has_galileo) datum="gps-galileo-broadcast-if-reference";
-        else if(has_gps && has_beidou) datum="gps-beidou-broadcast-reference";
-        else if(has_galileo && has_beidou) datum="galileo-beidou-broadcast-reference";
-        else if(has_galileo) datum="galileo-broadcast-if-reference";
-        else if(has_beidou) datum="beidou-broadcast-b3i-reference";
-        else datum="gps-broadcast-if-reference";
+        datum=broadcast_clock_datum(has_gps,has_galileo,has_beidou);
     } else {
         datum=precise_->binding.clock_datum.datum_id;
     }

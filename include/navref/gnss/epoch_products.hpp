@@ -226,6 +226,52 @@ private:
     std::vector<EpochProductLink> code_history_;
 };
 
+/**
+ * @brief Resolve the canonical broadcast clock datum identifier from active constellations.
+ * @param has_gps True if GPS rows are present.
+ * @param has_galileo True if Galileo rows are present.
+ * @param has_beidou True if BeiDou rows are present.
+ * @return Canonical broadcast clock datum identifier for the constellation subset.
+ */
+[[nodiscard]] inline std::string broadcast_clock_datum(
+    bool has_gps, bool has_galileo, bool has_beidou) {
+    if (has_gps && has_galileo && has_beidou) {
+        return "gps-galileo-beidou-broadcast-reference";
+    }
+    if (has_gps && has_galileo) {
+        return "gps-galileo-broadcast-if-reference";
+    }
+    if (has_gps && has_beidou) {
+        return "gps-beidou-broadcast-reference";
+    }
+    if (has_galileo && has_beidou) {
+        return "galileo-beidou-broadcast-reference";
+    }
+    if (has_galileo) {
+        return "galileo-broadcast-if-reference";
+    }
+    if (has_beidou) {
+        return "beidou-broadcast-b3i-reference";
+    }
+    return "gps-broadcast-if-reference";
+}
+
+/**
+ * @brief Resolve the broadcast coordinate frame identifier from active constellations.
+ * @param has_gps True if GPS rows are present.
+ * @param has_galileo True if Galileo rows are present.
+ * @return WGS84 when GPS is present, GTRF for Galileo without GPS, CGCS2000 for BeiDou-only.
+ */
+[[nodiscard]] inline std::string broadcast_frame(bool has_gps, bool has_galileo) {
+    if (has_gps) {
+        return "WGS84";
+    }
+    if (has_galileo) {
+        return "GTRF";
+    }
+    return "CGCS2000";
+}
+
 /* Predict requested eligible rows only; corrections must be evaluated for
  * this link's actual mode, antenna reference and current geometry. */
 [[nodiscard]] LinkObservationPrediction predict_epoch_link(
