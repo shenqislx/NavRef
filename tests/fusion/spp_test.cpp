@@ -520,6 +520,286 @@ TEST(Spp, BuiltInNoiseOverload) {
     EXPECT_TRUE(a.solution->measurement_covariance_m2.isApprox(b.solution->measurement_covariance_m2,1e-12));
 }
 
+/**
+ * @brief ReceiverLocalTag recovers physical reception GPST, antenna position and clock bias for +21 ms and -38 ms offsets.
+ */
+TEST(Spp, ReceiverLocalTagConvergesForLargeClockBias) {
+    const auto truth=receiver();
+    const auto t_phys=at(150);
+    for(const double bias_s:{0.021,-0.038}) {
+        const double clock_m=bias_s*kSpeedOfLightMps;
+        const auto shift_ns=static_cast<std::int64_t>(std::llround(bias_s*1e9));
+        const auto t_rcv=t_phys.add_ns(shift_ns);
+        std::vector<GpsLnavEphemeris> records;
+        std::vector<EpochLinkRequest> requests;
+        for(int i=0;i<8;++i) {
+            auto e=broadcast_record();
+            e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+            e.m0_rad+=0.85*i;
+            e.omega0_rad+=0.9*i;
+            e.source_line=i+1;
+            const auto geometry=solve_gps_geometry(e,t_phys,truth);
+            ASSERT_TRUE(geometry.geometry);
+            auto r=code();r.observation.satellite=e.satellite;
+            const auto predicted=predict_gps_observation(*geometry.geometry,r.observation,
+                {clock_m},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+            ASSERT_TRUE(predicted.pseudorange.value);
+            r.observation.pseudorange_m.value=predicted.pseudorange.value->predicted;
+            records.push_back(e);requests.push_back(r);
+        }
+        auto seed=antenna_states();seed.precise.reset();
+        seed.broadcast->position_ecef_m+=Eigen::Vector3d(200,-150,120);
+        const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+            return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+        };
+        const auto sigma=[](const EpochProductLink&){return 2.0;};
+
+        /* Passing raw t_rcv under PhysicalGpst leaves large satellite-motion error. */
+        EpochProductSelector naive_sel(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+            EpochProductPolicy{},std::nullopt);
+        const auto naive=fusion::solve_pseudorange_position_epoch(
+            naive_sel,t_rcv,t_rcv,seed,0.0,requests,evaluate,sigma);
+        ASSERT_EQ(naive.status,fusion::SppStatus::Success);
+        ASSERT_TRUE(naive.solution);
+        EXPECT_GT((naive.solution->position_ecef_m-truth.position_ecef_m).norm(),5.0);
+        EXPECT_EQ(naive.reception_time_updates,0u);
+        EXPECT_EQ(naive.solution->epoch_time,t_rcv);
+        EXPECT_EQ(naive.solution->reception_time,t_rcv);
+        EXPECT_EQ(naive.solution->reception_time_status,ReceptionTimeStatus::CallerAttestedPhysicalGpst);
+
+        /* Under ReceiverLocalTag, outer refinement recovers physical reception GPST and truth. */
+        EpochProductSelector tag_sel(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+            EpochProductPolicy{},std::nullopt);
+        fusion::SppPolicy tag_policy;
+        tag_policy.reception_time_convention=fusion::ReceptionTimeConvention::ReceiverLocalTag;
+        const auto refined=fusion::solve_pseudorange_position_epoch(
+            tag_sel,t_rcv,t_rcv,seed,0.0,requests,evaluate,sigma,tag_policy);
+        ASSERT_EQ(refined.status,fusion::SppStatus::Success);
+        ASSERT_TRUE(refined.solution);
+        EXPECT_GE(refined.reception_time_updates,1u);
+        EXPECT_LE(refined.reception_time_updates,3u);
+        EXPECT_LT((refined.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+        EXPECT_NEAR(refined.solution->clock_bias_m,clock_m,1e-3);
+        EXPECT_LE(std::abs(refined.solution->reception_time.difference_ns(t_phys)),10);
+        EXPECT_EQ(refined.solution->epoch_time,t_rcv);
+        EXPECT_EQ(refined.solution->reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
+    }
+}
+
+/**
+ * @brief Physical reception GPST and position remain continuous across a +21 ms RAWX clock reset.
+ */
+TEST(Spp, ReceiverLocalTagContinuousAcrossRawxClockReset) {
+    const auto truth=receiver();
+    const auto t_phys_0=at(150);
+    const auto t_phys_1=t_phys_0.add_ns(100000000);
+    constexpr double bias_0_s=-0.022;
+    constexpr double bias_1_s=-0.001;
+    const auto t_rcv_0=t_phys_0.add_ns(-22000000);
+    const auto t_rcv_1=t_phys_1.add_ns(-1000000);
+    EXPECT_EQ(t_rcv_1.difference_ns(t_rcv_0),121000000);
+
+    std::vector<GpsLnavEphemeris> records;
+    for(int i=0;i<8;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.85*i;
+        e.omega0_rad+=0.9*i;
+        e.source_line=i+1;
+        records.push_back(e);
+    }
+    const auto make_requests=[&](GnssTime t_phys,double bias_s) {
+        std::vector<EpochLinkRequest> reqs;
+        for(const auto& e:records) {
+            const auto g=solve_gps_geometry(e,t_phys,truth);
+            EXPECT_TRUE(g.geometry);
+            auto r=code();r.observation.satellite=e.satellite;
+            const auto p=predict_gps_observation(*g.geometry,r.observation,
+                {bias_s*kSpeedOfLightMps},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+            EXPECT_TRUE(p.pseudorange.value);
+            r.observation.pseudorange_m.value=p.pseudorange.value->predicted;
+            reqs.push_back(r);
+        }
+        return reqs;
+    };
+    EpochProductSelector sel(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        EpochProductPolicy{},std::nullopt);
+    auto seed=antenna_states();seed.precise.reset();
+    seed.broadcast->position_ecef_m+=Eigen::Vector3d(150,-100,80);
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    const auto sigma=[](const EpochProductLink&){return 2.0;};
+    fusion::SppPolicy policy;
+    policy.reception_time_convention=fusion::ReceptionTimeConvention::ReceiverLocalTag;
+
+    const auto r0=fusion::solve_pseudorange_position_epoch(
+        sel,t_rcv_0,t_rcv_0,seed,0.0,make_requests(t_phys_0,bias_0_s),evaluate,sigma,policy);
+    const auto r1=fusion::solve_pseudorange_position_epoch(
+        sel,t_rcv_1,t_rcv_1,seed,0.0,make_requests(t_phys_1,bias_1_s),evaluate,sigma,policy);
+    ASSERT_EQ(r0.status,fusion::SppStatus::Success);
+    ASSERT_EQ(r1.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(r0.solution && r1.solution);
+    EXPECT_LT((r0.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    EXPECT_LT((r1.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    EXPECT_NEAR(r1.solution->clock_bias_m-r0.solution->clock_bias_m,0.021*kSpeedOfLightMps,1e-2);
+    EXPECT_LE(std::abs(r1.solution->reception_time.difference_ns(r0.solution->reception_time)-100000000),10);
+}
+
+/**
+ * @brief ReceiverLocalTag enforces correction magnitude, update budget and policy validation bounds.
+ */
+TEST(Spp, ReceiverLocalTagRejectsExcessiveClockCorrectionAndBudget) {
+    fusion::SppPolicy bad_tol;bad_tol.reception_time_tolerance_s=0.0;
+    EXPECT_FALSE(fusion::valid_spp_policy(bad_tol));
+    fusion::SppPolicy bad_sub_ns;bad_sub_ns.reception_time_tolerance_s=0.5e-9;
+    EXPECT_FALSE(fusion::valid_spp_policy(bad_sub_ns));
+    fusion::SppPolicy bad_max;bad_max.max_reception_time_correction_s=-0.1;
+    EXPECT_FALSE(fusion::valid_spp_policy(bad_max));
+    fusion::SppPolicy bad_updates;bad_updates.max_reception_time_updates=11;
+    EXPECT_FALSE(fusion::valid_spp_policy(bad_updates));
+
+    const auto truth=receiver();
+    const auto t_phys=at(150);
+    constexpr double bias_s=0.021;
+    const auto t_rcv=t_phys.add_ns(21000000);
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<7;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.85*i;
+        e.omega0_rad+=0.9*i;
+        e.source_line=i+1;
+        const auto g=solve_gps_geometry(e,t_phys,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code();r.observation.satellite=e.satellite;
+        const auto p=predict_gps_observation(*g.geometry,r.observation,
+            {bias_s*kSpeedOfLightMps},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p.pseudorange.value);
+        r.observation.pseudorange_m.value=p.pseudorange.value->predicted;
+        records.push_back(e);requests.push_back(r);
+    }
+    auto seed=antenna_states();seed.precise.reset();
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    const auto sigma=[](const EpochProductLink&){return 2.0;};
+
+    EpochProductSelector s1(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        EpochProductPolicy{},std::nullopt);
+    fusion::SppPolicy tight_bound;
+    tight_bound.reception_time_convention=fusion::ReceptionTimeConvention::ReceiverLocalTag;
+    tight_bound.max_reception_time_correction_s=0.010;
+    const auto r_bound=fusion::solve_pseudorange_position_epoch(
+        s1,t_rcv,t_rcv,seed,0.0,requests,evaluate,sigma,tight_bound);
+    EXPECT_EQ(r_bound.status,fusion::SppStatus::ReceptionTimeNonConvergence);
+    EXPECT_FALSE(r_bound.solution);
+
+    EpochProductSelector s2(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        EpochProductPolicy{},std::nullopt);
+    fusion::SppPolicy zero_budget;
+    zero_budget.reception_time_convention=fusion::ReceptionTimeConvention::ReceiverLocalTag;
+    zero_budget.max_reception_time_updates=0;
+    const auto r_budget=fusion::solve_pseudorange_position_epoch(
+        s2,t_rcv,t_rcv,seed,0.0,requests,evaluate,sigma,zero_budget);
+    EXPECT_EQ(r_budget.status,fusion::SppStatus::ReceptionTimeNonConvergence);
+    EXPECT_FALSE(r_budget.solution);
+}
+
+/**
+ * @brief Precise mode under ReceiverLocalTag refines satellite SP3/CLK geometry to physical GPST for a +21 ms offset.
+ */
+TEST(Spp, PreciseReceiverLocalTagConvergesForLargeClockBias) {
+    const auto truth=receiver();
+    const auto t_phys=at(150);
+    constexpr double bias_s=0.021;
+    constexpr double rx_clock_m=bias_s*kSpeedOfLightMps;
+    constexpr double sv_clock=2e-4;
+    const auto t_rcv=t_phys.add_ns(21000000);
+    const std::array<Eigen::Vector3d,6> directions{{
+        Eigen::Vector3d(1,0,0),Eigen::Vector3d(0,1,0),Eigen::Vector3d(0,0,1),
+        Eigen::Vector3d(-1,0,0),Eigen::Vector3d(0,-1,0),Eigen::Vector3d(0,0,-1)}};
+    Sp3Data orbit{"sp3","IGS20","COD",30,{},{},"FIT",{}};
+    ClockData clk{"clk",false,{},{}};
+    BiasSinexData bia{};
+    bia.source_id="bia";bia.agency="COD";bia.mode=BiasMode::Absolute;bia.time_system="G";
+    bia.gps_clock_reference=std::make_pair(std::string("C1W"),std::string("C2W"));
+    std::vector<EpochLinkRequest> requests;
+    for(std::size_t i=0;i<directions.size();++i) {
+        auto r=code();
+        r.observation.satellite.number=static_cast<decltype(kSat.number)>(i+1);
+        const auto sat=r.observation.satellite;
+        const Eigen::Vector3d base_pos=truth.position_ecef_m+directions[i]*22000000.0;
+        /* Radial plus tangential motion so a +21 ms reception-time shift creates a >10 m LOS offset. */
+        const Eigen::Vector3d vel=directions[i]*(800.0*(i%2==0?1.0:-1.0))+
+            directions[(i+1)%directions.size()]*2800.0;
+        for(int j=0;j<=12;++j) {
+            const auto tj=at(j*30);
+            const double dt=tj.difference_seconds(t_phys);
+            orbit.satellites[sat].push_back({tj,base_pos+vel*dt,false,false,false,"sp3"});
+            clk.satellites[sat].push_back({tj,sv_clock,{},"clk"});
+        }
+        for(auto record:{osb("C1W",0,{},3*i+1),osb("C2W",0,{},3*i+2),osb("C1C",1.25+i*0.1,{},3*i+3)}) {
+            record.satellite=sat;
+            record.svn="G"+std::to_string(100+i);
+            bia.records.push_back(record);
+        }
+        requests.push_back(r);
+    }
+    PreciseInterpolationPolicy ip;ip.orbit_nodes=9;ip.rotate_orbit_nodes=false;
+    auto model=binding();
+    model.orbit_reference=OrbitReference::AntennaPhaseCenter;
+    model.native_apc_signal=SignalId::GpsL1Ca;
+    model.periodic_relativity=PeriodicRelativity::Included;
+    model.antenna_model_id.clear();
+    const auto make_bundle=[&]() {
+        return PreciseProductBundle{PreciseProducts({orbit},{clk},ip,{"test",false,datum()}),
+            PreciseBiasStore(bia,{"test-if",{"clk"},"C1W","C2W",0.2,"COD-test"}),model,{}};
+    };
+
+    /* Synthesize exact pseudoranges at t_phys using the precise product geometry. */
+    auto gen_sel=selector(ProductMode::Precise,make_bundle());
+    auto truth_kin=antenna_states();truth_kin.broadcast.reset();truth_kin.precise=truth;
+    const auto gen=gen_sel.begin_epoch(t_phys,t_phys,truth_kin,requests);
+    ASSERT_TRUE(gen.context);
+    ASSERT_EQ(gen.context->links().size(),requests.size());
+    for(std::size_t i=0;i<requests.size();++i) {
+        const auto pred=predict_epoch_link(gen.context->links()[i],{rx_clock_m},corrections(),std::nullopt);
+        ASSERT_TRUE(pred.pseudorange.value);
+        requests[i].observation.pseudorange_m.value=pred.pseudorange.value->predicted;
+    }
+
+    auto seed=truth_kin;
+    seed.precise->position_ecef_m+=Eigen::Vector3d(200,-150,100);
+    const auto path=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    const auto sigma=[](const EpochProductLink&){return 2.0;};
+
+    auto naive_sel=selector(ProductMode::Precise,make_bundle());
+    const auto naive=fusion::solve_pseudorange_position_epoch(
+        naive_sel,t_rcv,t_rcv,seed,0.0,requests,path,sigma);
+    ASSERT_EQ(naive.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(naive.solution);
+    EXPECT_GT((naive.solution->position_ecef_m-truth.position_ecef_m).norm(),5.0);
+
+    auto tag_sel=selector(ProductMode::Precise,make_bundle());
+    fusion::SppPolicy tag_policy;
+    tag_policy.reception_time_convention=fusion::ReceptionTimeConvention::ReceiverLocalTag;
+    const auto refined=fusion::solve_pseudorange_position_epoch(
+        tag_sel,t_rcv,t_rcv,seed,0.0,requests,path,sigma,tag_policy);
+    ASSERT_EQ(refined.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(refined.solution);
+    EXPECT_GE(refined.reception_time_updates,1u);
+    EXPECT_EQ(refined.solution->mode,ProductMode::Precise);
+    EXPECT_EQ(refined.solution->epoch_time,t_rcv);
+    EXPECT_EQ(refined.solution->reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
+    EXPECT_LE(std::abs(refined.solution->reception_time.difference_ns(t_phys)),10);
+    EXPECT_LT((refined.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    EXPECT_NEAR(refined.solution->clock_bias_m,rx_clock_m,1e-3);
+}
+
 }
 }
 

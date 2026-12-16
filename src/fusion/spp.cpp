@@ -2,9 +2,11 @@
 
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <set>
 #include <map>
+#include <stdexcept>
 #include <utility>
 
 namespace navref::fusion {
@@ -294,16 +296,25 @@ SppStatus map_status(estimation::WlsStatus status) {
 
 }
 
-/** @brief Validate solver policy independent of noise callback. @param policy Policy. @return Validity. */
+/**
+ * @brief Validate solver policy independent of noise callback.
+ * @param policy Policy.
+ * @return Validity.
+ */
 static bool valid_spp_solver_policy(const SppPolicy& policy) noexcept {
-    return !(policy.max_iterations==0 ||
+    const bool valid_convention=policy.reception_time_convention==ReceptionTimeConvention::PhysicalGpst ||
+        policy.reception_time_convention==ReceptionTimeConvention::ReceiverLocalTag;
+    return valid_convention && !(policy.max_iterations==0 ||
        policy.max_backtracks>30 || !std::isfinite(policy.position_tolerance_m) ||
        policy.position_tolerance_m<=0 || !std::isfinite(policy.clock_tolerance_m) ||
        policy.clock_tolerance_m<=0 || !estimation::valid_wls_policy(policy.wls) ||
        !estimation::valid_covariance_policy(policy.wls.measurement_covariance) ||
        band(policy.clock_reference_signal)==0 || policy.max_outer_reweights>20 ||
        !std::isfinite(policy.relative_covariance_tolerance) || policy.relative_covariance_tolerance<=0 ||
-       policy.relative_covariance_tolerance>=1);
+       policy.relative_covariance_tolerance>=1 || policy.max_reception_time_updates>10 ||
+       !std::isfinite(policy.reception_time_tolerance_s) || policy.reception_time_tolerance_s<1e-9 ||
+       !std::isfinite(policy.max_reception_time_correction_s) ||
+       policy.max_reception_time_correction_s<=0);
 }
 
 /** @brief Validate built-in SPP policy. @param policy Policy. @return Validity. */
@@ -354,9 +365,13 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
     }
     const auto initial=*initial_context;
     const auto mode=initial.mode();
+    const auto epoch_time=initial.epoch_time();
+    auto active_initial=initial;
+    auto current_reception=initial.reception_time();
     auto antenna=seed;
     double clock=clock_seed_m;
-    auto model=screen(selector,initial,clock,path,noise,multicode,policy);
+    std::size_t reweights_this_time=0;
+    auto model=screen(selector,active_initial,clock,path,noise,multicode,policy);
     for(;;) {
         result.accepted_noise=model.noise;
         result.accepted_correction_contexts=model.contexts;
@@ -377,7 +392,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
             const Eigen::Vector4d delta=*fit.increment;
             if(delta.head<3>().norm()<=policy.position_tolerance_m &&
                std::abs(delta(3))<=policy.clock_tolerance_m) {
-                auto refreshed=selector.refresh_available_links(initial,antenna);
+                auto refreshed=selector.refresh_available_links(active_initial,antenna);
                 result.outer_product_diagnostics=refreshed.diagnostics;
                 ScreenedEpoch final_model;
                 if(refreshed.context) final_model=screen(selector,*refreshed.context,clock,path,noise,multicode,policy);
@@ -388,22 +403,63 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 result.final_weight_consistent=result.final_relative_covariance_change &&
                     *result.final_relative_covariance_change<=policy.relative_covariance_tolerance;
                 if(!*result.final_weight_consistent && policy.max_outer_reweights>0) {
-                    if(result.outer_reweights>=policy.max_outer_reweights || final_model.status!=SppStatus::Success) {
+                    if(reweights_this_time>=policy.max_outer_reweights || final_model.status!=SppStatus::Success) {
                         result.status=SppStatus::ReweightingNonConvergence;return result;
                     }
-                    model=std::move(final_model);++result.outer_reweights;break;
+                    model=std::move(final_model);++reweights_this_time;++result.outer_reweights;break;
+                }
+                if(policy.reception_time_convention==ReceptionTimeConvention::ReceiverLocalTag) {
+                    const double clock_bias_s=clock/kSpeedOfLightMps;
+                    if(!std::isfinite(clock_bias_s) ||
+                       std::abs(clock_bias_s)>policy.max_reception_time_correction_s) {
+                        result.status=SppStatus::ReceptionTimeNonConvergence;return result;
+                    }
+                    const double shift_ns_d=clock_bias_s*static_cast<double>(kNanosecondsPerSecond);
+                    if(!std::isfinite(shift_ns_d) ||
+                       std::abs(shift_ns_d)>=static_cast<double>(std::numeric_limits<std::int64_t>::max()/2)) {
+                        result.status=SppStatus::ReceptionTimeNonConvergence;return result;
+                    }
+                    GnssTime target_reception=epoch_time;
+                    try {
+                        target_reception=epoch_time.add_ns(-static_cast<std::int64_t>(std::llround(shift_ns_d)));
+                    } catch(const std::overflow_error&) {
+                        result.status=SppStatus::ReceptionTimeNonConvergence;return result;
+                    }
+                    if(std::abs(target_reception.difference_seconds(current_reception))>
+                       policy.reception_time_tolerance_s) {
+                        if(result.reception_time_updates>=policy.max_reception_time_updates) {
+                            result.status=SppStatus::ReceptionTimeNonConvergence;return result;
+                        }
+                        auto time_refreshed=selector.refresh_available_links_at_reception(
+                            initial,antenna,target_reception,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
+                        result.reception_time_diagnostics=time_refreshed.diagnostics;
+                        if(!time_refreshed.context) {
+                            result.status=time_refreshed.status==EpochProductStatus::GeometryFailure?
+                                SppStatus::GeometryFailure:SppStatus::ReceptionTimeNonConvergence;
+                            return result;
+                        }
+                        active_initial=*time_refreshed.context;
+                        current_reception=target_reception;
+                        reweights_this_time=0;
+                        ++result.reception_time_updates;
+                        model=screen(selector,active_initial,clock,path,noise,multicode,policy);
+                        break;
+                    }
                 }
                 const auto& state=selected_antenna(antenna,mode);
                 std::map<SignalId,SppReceiverBiasCalibration> applied;
                 for(const auto& row:model.noise)
                     if(row.signal!=policy.clock_reference_signal)
                         applied.emplace(row.signal,policy.receiver_bias_calibration.at(row.signal));
+                const auto time_status=policy.reception_time_convention==ReceptionTimeConvention::ReceiverLocalTag?
+                    ReceptionTimeStatus::ClockCorrectedPhysicalGpst:
+                    ReceptionTimeStatus::CallerAttestedPhysicalGpst;
                 result.solution=SppSolution{state.position_ecef_m,clock,*fit.covariance,mode,
                     mode==ProductMode::Broadcast?"WGS84":antenna.precise_frame,
-                    plan.transition().current_datum,reception,current->rows,current->cost,
+                    plan.transition().current_datum,current_reception,current->rows,current->cost,
                     current->H.rows()-4,current->frozen_path_jacobian,model.distinct_satellites,*model.R,
                     policy.clock_reference_signal,policy.receiver_id,std::move(applied),
-                    model.whitening->condition_number()};
+                    model.whitening->condition_number(),epoch_time,time_status};
                 result.status=SppStatus::Success;return result;
             }
             if(iteration==policy.max_iterations) {result.status=SppStatus::NonConvergence;return result;}

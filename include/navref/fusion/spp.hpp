@@ -40,6 +40,11 @@ struct SppReceiverBiasCalibration {
     double residual_sigma_m;
 };
 
+enum class ReceptionTimeConvention {
+    PhysicalGpst,
+    ReceiverLocalTag
+};
+
 struct SppPolicy {
     estimation::WlsPolicy wls;
     std::size_t max_iterations{15};
@@ -56,13 +61,21 @@ struct SppPolicy {
      * the initial model but still reports final consistency diagnostics. */
     std::size_t max_outer_reweights{2};
     double relative_covariance_tolerance{1e-3};
-    gnss::CodeNoisePolicy noise; // Built-in noise model.
+    gnss::CodeNoisePolicy noise; /* Built-in noise model. */
+    /* Declares whether the caller-supplied reception epoch is already physical
+     * reception GPST or a receiver-local tag t_rcv requiring outer fixed-point
+     * refinement t_phys = t_rcv - b_m / c. */
+    ReceptionTimeConvention reception_time_convention{ReceptionTimeConvention::PhysicalGpst};
+    std::size_t max_reception_time_updates{3};
+    double reception_time_tolerance_s{1e-8};
+    double max_reception_time_correction_s{1.0};
 };
 
 enum class SppStatus {
     Success, InvalidInput, ProductSelectionFailed, InsufficientCode,
     RankDeficient, IllConditioned, NumericalFailure, InvalidCovariance, ModelUnavailable,
-    LocalContextChanged, GeometryFailure, NoDescent, NonConvergence, ReweightingNonConvergence
+    LocalContextChanged, GeometryFailure, NoDescent, NonConvergence, ReweightingNonConvergence,
+    ReceptionTimeNonConvergence
 };
 
 struct SppRow {
@@ -103,6 +116,8 @@ struct SppSolution {
     std::string receiver_id;
     std::map<SignalId,SppReceiverBiasCalibration> applied_receiver_bias_calibration;
     double measurement_correlation_condition;
+    GnssTime epoch_time;
+    gnss::ReceptionTimeStatus reception_time_status{gnss::ReceptionTimeStatus::CallerAttestedPhysicalGpst};
 };
 
 struct SppResult {
@@ -111,7 +126,7 @@ struct SppResult {
     std::vector<SppExclusion> exclusions;
     std::vector<gnss::EpochLinkDiagnostic> local_diagnostics;
     std::optional<estimation::WlsResult> linear_diagnostics;
-    std::size_t iterations{0}; // Total accepted inner updates across outer solves.
+    std::size_t iterations{0}; /* Total accepted inner updates across outer solves. */
     std::size_t context_refreshes{0};
     std::optional<SppSolution> solution;
     std::vector<gnss::CodeNoiseTerms> accepted_noise;
@@ -125,11 +140,15 @@ struct SppResult {
     std::optional<bool> final_weight_consistent;
     std::optional<double> final_relative_covariance_change;
     std::size_t outer_reweights{0};
+    std::size_t reception_time_updates{0};
+    std::vector<gnss::EpochLinkDiagnostic> reception_time_diagnostics;
 };
 
 /* GPS code-only four-state SPP, with caller-provided seed, corrections and
- * noise. One begin_epoch per call. No automatic cold start, product switch,
- * outlier rejection, time-tag adjustment or state carry-over. */
+ * noise. One begin_epoch per call. ReceptionTimeConvention defaults to
+ * PhysicalGpst (no time-tag shift); ReceiverLocalTag performs bounded outer
+ * fixed-point refinement t_phys = t_rcv - b_m / c. No automatic cold start,
+ * product switch, outlier rejection or inter-epoch state carry-over. */
 [[nodiscard]] SppResult solve_pseudorange_position_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
