@@ -146,8 +146,11 @@ bool correction_available(CorrectionAvailability status,double value,bool precis
  */
 LinkGeometryResult solve_gps_link_geometry(SatelliteId satellite,GnssTime reception_time,
     const AntennaKinematics& antenna,const LinkStateEvaluator& evaluate) {
-    if (satellite.constellation!=Constellation::Gps || satellite.number<1 ||
-        satellite.number>32 || !evaluate || !antenna.position_ecef_m.allFinite() ||
+    const bool gps_sat = satellite.constellation == Constellation::Gps &&
+        satellite.number >= 1 && satellite.number <= 32;
+    const bool gal_sat = satellite.constellation == Constellation::Galileo &&
+        satellite.number >= 1 && satellite.number <= 36;
+    if ((!gps_sat && !gal_sat) || !evaluate || !antenna.position_ecef_m.allFinite() ||
         !antenna.velocity_ecef_mps.allFinite() ||
         antenna.velocity_ecef_mps.stableNorm() >= kSpeedOfLightMps * 0.01) {
         return {GeometryStatus::InvalidInput, std::nullopt};
@@ -261,8 +264,13 @@ LinkObservationPrediction predict_gps_link_observation(
     const ReceiverClock& clock,const PathCorrections& corrections,
     SignalHealth health,const std::optional<LinkCodeBias>& code_bias,
     std::optional<double> ambiguity_cycles) {
-    const bool l5=observation.signal==SignalId::GpsL5I || observation.signal==SignalId::GpsL5Q;
-    if((!l5 && observation.signal!=SignalId::GpsL1Ca) || !observation.has_supported_signal())
+    const bool gps_sig = observation.signal==SignalId::GpsL1Ca ||
+        observation.signal==SignalId::GpsL5I || observation.signal==SignalId::GpsL5Q;
+    const bool gal_sig = observation.signal==SignalId::GalileoE1B ||
+        observation.signal==SignalId::GalileoE1C || observation.signal==SignalId::GalileoE5aI ||
+        observation.signal==SignalId::GalileoE5aQ || observation.signal==SignalId::GalileoE5bI ||
+        observation.signal==SignalId::GalileoE5bQ;
+    if((!gps_sig && !gal_sig) || !observation.has_supported_signal())
         return rejected_all(ObservationStatus::UnsupportedSignal);
     if(!(observation.satellite==geometry.satellite.satellite))
         return rejected_all(ObservationStatus::SatelliteMismatch);
@@ -396,10 +404,13 @@ GpsObservationPrediction predict_gps_observation(
     }
     const auto& s=geometry.satellite;
     const auto source=std::visit([](const auto& e){return e.source_id;},geometry.ephemeris);
+    const bool is_galileo=std::holds_alternative<GalileoEphemeris>(geometry.ephemeris);
     ObservationModelContext context{ProductMode::Broadcast,s.satellite,observation.signal,s.time,
-        "gps-broadcast","gps-broadcast-if-reference",geometry.antenna_reference,{source},{source}};
-    context.product_family="GPS broadcast";
-    context.frame="WGS84 broadcast";
+        is_galileo?"galileo-broadcast":"gps-broadcast",
+        is_galileo?"galileo-broadcast-if-reference":"gps-broadcast-if-reference",
+        geometry.antenna_reference,{source},{source}};
+    context.product_family=is_galileo?"Galileo broadcast":"GPS broadcast";
+    context.frame=is_galileo?"GTRF broadcast":"WGS84 broadcast";
     context.broadcast_record_id=std::visit([](const auto& e){
         return e.source_id+":"+std::to_string(e.source_line);
     },geometry.ephemeris);
@@ -409,9 +420,17 @@ GpsObservationPrediction predict_gps_observation(
         geometry.rotated_satellite_velocity_ecef_mps,geometry.line_of_sight_ecef,geometry.range_m,
         geometry.range_rate_mps,geometry.light_time_denominator,geometry.range_position_gradient,
         geometry.transmission_time_rate,context};
-    const auto b=gps_code_bias(geometry.ephemeris,observation.signal,l5_bias);
+    std::optional<GpsCodeBias> b;
     std::optional<LinkCodeBias> bias;
-    if(b) bias=LinkCodeBias{b->predicted_range_bias_m,0,context};
+    if(is_galileo) {
+        if(const auto bgd_m=galileo_code_bias_m(std::get<GalileoEphemeris>(geometry.ephemeris),
+                                                observation.signal)) {
+            bias=LinkCodeBias{*bgd_m,0,context};
+        }
+    } else {
+        b=gps_code_bias(geometry.ephemeris,observation.signal,l5_bias);
+        if(b) bias=LinkCodeBias{b->predicted_range_bias_m,0,context};
+    }
     const auto p=predict_gps_link_observation(link,observation,clock,corrections,health,bias,
         ambiguity_cycles);
     return {p.pseudorange,p.carrier_phase,p.range_rate,

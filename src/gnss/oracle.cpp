@@ -40,6 +40,9 @@ struct OrbitParameters {
     double af0;
     double af1;
     double af2;
+    double mu_m3ps2;
+    double earth_rotation_radps;
+    double relativity_s_per_sqrt_m;
 };
 
 /**
@@ -53,6 +56,16 @@ bool gps_satellite(SatelliteId satellite) {
 }
 
 /**
+ * @brief Verify Galileo satellite identity.
+ * @param satellite Constellation and satellite number.
+ * @return True for Galileo SVIDs 1 through 36.
+ */
+bool galileo_satellite(SatelliteId satellite) {
+    return satellite.constellation == Constellation::Galileo &&
+           satellite.number >= 1 && satellite.number <= 36;
+}
+
+/**
  * @brief Normalize LNAV parameters to the common broadcast orbit equations.
  * @param e GPS LNAV record.
  * @return Orbit and clock parameters; modern rates set to zero.
@@ -62,7 +75,8 @@ OrbitParameters orbit_parameters(const GpsLnavEphemeris& e) {
             e.eccentricity, e.m0_rad, e.delta_n_radps, 0.0, e.omega0_rad,
             e.omega_dot_radps, e.i0_rad, e.idot_radps, e.argument_of_perigee_rad,
             e.cuc_rad, e.cus_rad, e.crc_m, e.crs_m, e.cic_rad, e.cis_rad,
-            e.af0_s, e.af1_sps, e.af2_sps2};
+            e.af0_s, e.af1_sps, e.af2_sps2,
+            kGpsGravitationalParameterM3ps2, kGpsEarthRotationRadps, kGpsRelativitySPerSqrtM};
 }
 
 /**
@@ -77,7 +91,23 @@ OrbitParameters orbit_parameters(const GpsCnavEphemeris& e) {
             e.delta_n0_radps, e.delta_n0_dot_radps2, e.omega0_rad,
             e.omega_dot_radps, e.i0_rad, e.idot_radps, e.argument_of_perigee_rad,
             e.cuc_rad, e.cus_rad, e.crc_m, e.crs_m, e.cic_rad, e.cis_rad,
-            e.af0_s, e.af1_sps, e.af2_sps2};
+            e.af0_s, e.af1_sps, e.af2_sps2,
+            kGpsGravitationalParameterM3ps2, kGpsEarthRotationRadps, kGpsRelativitySPerSqrtM};
+}
+
+/**
+ * @brief Normalize Galileo INAV/FNAV parameters with Galileo physical constants.
+ * @param e Galileo broadcast record.
+ * @return Orbit and clock parameters using Galileo mu and relativity constants.
+ */
+OrbitParameters orbit_parameters(const GalileoEphemeris& e) {
+    return {e.satellite, e.toe, e.toc, e.toe_s, e.sqrt_a_sqrt_m, 0.0,
+            e.eccentricity, e.m0_rad, e.delta_n_radps, 0.0, e.omega0_rad,
+            e.omega_dot_radps, e.i0_rad, e.idot_radps, e.argument_of_perigee_rad,
+            e.cuc_rad, e.cus_rad, e.crc_m, e.crs_m, e.cic_rad, e.cis_rad,
+            e.af0_s, e.af1_sps, e.af2_sps2,
+            kGalileoGravitationalParameterM3ps2, kGalileoEarthRotationRadps,
+            kGalileoRelativitySPerSqrtM};
 }
 
 /**
@@ -107,7 +137,7 @@ bool valid_parameters(const OrbitParameters& p) {
         p.crc, p.crs, p.cic, p.cis, p.af0, p.af1, p.af2};
     const double canonical_toe =
         static_cast<double>(p.toe.week_tow().tow_ns) / kNanosecondsPerSecond;
-    return gps_satellite(p.satellite) &&
+    return (gps_satellite(p.satellite) || galileo_satellite(p.satellite)) &&
            std::all_of(values.begin(), values.end(), [](double x) { return std::isfinite(x); }) &&
            p.sqrt_a0 > 0.0 && p.eccentricity >= 0.0 && p.eccentricity < 1.0 &&
            p.toe_s >= 0.0 && p.toe_s < 604800.0 &&
@@ -168,7 +198,7 @@ OrbitResult evaluate(const OrbitParameters& p, GnssTime time) {
     if (!std::isfinite(a0) || !std::isfinite(a) || a0 <= 0.0 || a <= 0.0) {
         return {OrbitStatus::InvalidEphemeris, std::nullopt};
     }
-    const double n0 = std::sqrt(kGpsGravitationalParameterM3ps2 / a0) / a0;
+    const double n0 = std::sqrt(p.mu_m3ps2 / a0) / a0;
     const double mean = p.m0 + (n0 + p.delta_n + 0.5 * p.delta_n_dot * tk) * tk;
     const double mean_rate = n0 + p.delta_n + p.delta_n_dot * tk;
     if (!std::isfinite(mean) || !std::isfinite(mean_rate)) {
@@ -196,8 +226,8 @@ OrbitResult evaluate(const OrbitParameters& p, GnssTime time) {
                           2.0 * nu_rate * (p.crs * c2 - p.crc * s2);
     const double i = p.i0 + p.idot * tk + p.cis * s2 + p.cic * c2;
     const double i_rate = p.idot + 2.0 * nu_rate * (p.cis * c2 - p.cic * s2);
-    const double node_rate = p.omega_dot - kGpsEarthRotationRadps;
-    const double node = p.omega0 + node_rate * tk - kGpsEarthRotationRadps * p.toe_s;
+    const double node_rate = p.omega_dot - p.earth_rotation_radps;
+    const double node = p.omega0 + node_rate * tk - p.earth_rotation_radps * p.toe_s;
     const double x = r * std::cos(u);
     const double y = r * std::sin(u);
     const double vx = r_rate * std::cos(u) - y * u_rate;
@@ -215,8 +245,8 @@ OrbitResult evaluate(const OrbitParameters& p, GnssTime time) {
             y * si * i_rate * cn - y * ci * sn * node_rate,
         vy * si + y * ci * i_rate);
     const double sqrt_a = std::sqrt(a);
-    const double relativity = kGpsRelativitySPerSqrtM * p.eccentricity * sqrt_a * se;
-    const double relativity_rate = kGpsRelativitySPerSqrtM * p.eccentricity *
+    const double relativity = p.relativity_s_per_sqrt_m * p.eccentricity * sqrt_a * se;
+    const double relativity_rate = p.relativity_s_per_sqrt_m * p.eccentricity *
         (0.5 * p.a_dot / sqrt_a * se + sqrt_a * ce * e_rate);
     const double clock = p.af0 + tc * (p.af1 + tc * p.af2) + relativity;
     const double clock_rate = p.af1 + 2.0 * tc * p.af2 + relativity_rate;
@@ -276,13 +306,60 @@ double orbit_age_limit(const GpsCnavEphemeris&, const EphemerisSelectionPolicy& 
 }
 
 /**
+ * @brief Return the configured Galileo orbit age limit.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOE age in seconds.
+ */
+double orbit_age_limit(const GalileoEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.galileo_max_age_s;
+}
+
+/**
+ * @brief Return the configured clock age limit for GPS broadcast records.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOC age in seconds.
+ */
+double clock_age_limit(const GpsLnavEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.max_clock_age_s;
+}
+
+/**
+ * @brief Return the configured clock age limit for modern GPS broadcast records.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOC age in seconds.
+ */
+double clock_age_limit(const GpsCnavEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.max_clock_age_s;
+}
+
+/**
+ * @brief Return the configured clock age limit for Galileo broadcast records.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOC age in seconds.
+ */
+double clock_age_limit(const GalileoEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.galileo_max_clock_age_s;
+}
+
+/**
+ * @brief Check whether a catalog signal belongs to GPS.
+ * @param signal Requested tracking signal.
+ * @return True if the catalog defines the signal as a GPS signal.
+ */
+bool gps_signal(SignalId signal) noexcept {
+    const auto definition = signal_definition(signal);
+    return definition && definition->constellation == Constellation::Gps;
+}
+
+/**
  * @brief Validate configurable age caps.
  * @param policy Selection policy.
  * @throws std::invalid_argument For invalid caps or availability policy.
  */
 void validate_policy(const EphemerisSelectionPolicy& policy) {
     for (const double limit : {policy.lnav_max_age_s, policy.modern_max_age_s,
-                               policy.max_clock_age_s}) {
+                               policy.galileo_max_age_s, policy.max_clock_age_s,
+                               policy.galileo_max_clock_age_s}) {
         if (!std::isfinite(limit) || limit <= 0.0 || limit >= kHalfWeekS) {
             throw std::invalid_argument("Oracle age limits must be finite and within (0, half week)");
         }
@@ -296,11 +373,11 @@ void validate_policy(const EphemerisSelectionPolicy& policy) {
 }
 
 /**
- * @brief Evaluate one explicitly supplied GPS LNAV/CNAV/CNV2 broadcast record.
+ * @brief Evaluate one explicitly supplied GPS or Galileo broadcast record.
  * @param ephemeris Record with full GPST epochs and SI orbit parameters.
  * @param time GPST evaluation instant, normally satellite signal transmission.
  * @return Native-time ECEF antenna phase center state and common clock, or failure.
- * @note Does not establish health, fit validity, information availability or apply TGD/ISC.
+ * @note Does not establish health, fit validity, information availability or apply TGD/ISC/BGD.
  * @see docs/mathematical-reference.md, Section 7, Oracle.
  */
 OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris, GnssTime time) {
@@ -311,8 +388,12 @@ OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris, GnssTime time)
                                     e.message != GpsCnavMessage::Cnav2)) {
                 return {OrbitStatus::InvalidEphemeris, std::nullopt};
             }
-        } else {
+        } else if constexpr (std::is_same_v<Record, GpsLnavEphemeris>) {
             if (e.gps_week != e.toe.week_tow().week) {
+                return {OrbitStatus::InvalidEphemeris, std::nullopt};
+            }
+        } else {
+            if (e.gal_week != e.toe.week_tow().week) {
                 return {OrbitStatus::InvalidEphemeris, std::nullopt};
             }
         }
@@ -321,12 +402,14 @@ OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris, GnssTime time)
 }
 
 /**
- * @brief Build an owning GPS broadcast record index by satellite.
- * @param lnav Legacy records; consumed by value.
- * @param modern Modern records; consumed by value.
- * @throws std::invalid_argument For an invalid GPS satellite identity.
+ * @brief Build an owning broadcast record index by satellite.
+ * @param lnav GPS LNAV records; consumed by value.
+ * @param modern Modern GPS records; consumed by value.
+ * @param galileo Galileo INAV/FNAV records; consumed by value.
+ * @throws std::invalid_argument For an invalid satellite identity.
  */
-Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris> modern) {
+Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris> modern,
+               std::vector<GalileoEphemeris> galileo) {
     for (auto& e : lnav) {
         if (!gps_satellite(e.satellite)) {
             throw std::invalid_argument("Invalid LNAV satellite identity");
@@ -339,21 +422,43 @@ Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris>
         }
         records_[e.satellite].emplace_back(std::move(e));
     }
+    for (auto& e : galileo) {
+        if (!galileo_satellite(e.satellite)) {
+            throw std::invalid_argument("Invalid Galileo satellite identity");
+        }
+        records_[e.satellite].emplace_back(std::move(e));
+    }
 }
 
 /**
- * @brief Select one common GPS orbit/clock record per satellite, preferring LNAV.
- * @param satellite Requested GPS satellite.
+ * @brief Select one common orbit/clock record per satellite (GpsL1Ca for GPS, GalileoE1C I/NAV for Galileo).
+ * @param satellite Requested GPS or Galileo satellite.
  * @param time GPST evaluation instant.
  * @param available_at Information cutoff for reported message transmission time.
  * @param policy Age caps, optional CNAV fallback and availability mode.
  * @return Owning copy of the selected record, or absence if none is eligible.
  * @throws std::invalid_argument If the policy is invalid.
- * @note This is not a real-time integrity service. TTM is reported broadcast metadata,
- * not proven reception of all required pages. Offline mode may use future/unknown TTM.
  */
 std::optional<GpsBroadcastEphemeris> Oracle::select(
     SatelliteId satellite, GnssTime time, GnssTime available_at,
+    const EphemerisSelectionPolicy& policy) const {
+    const SignalId default_signal = satellite.constellation == Constellation::Galileo ?
+        SignalId::GalileoE1C : SignalId::GpsL1Ca;
+    return select_for_signal(satellite, default_signal, time, available_at, policy);
+}
+
+/**
+ * @brief Select one orbit/clock record compatible with the requested satellite and signal.
+ * @param satellite Requested GPS or Galileo satellite.
+ * @param signal Requested tracking signal (validated against satellite constellation and Galileo I/NAV vs F/NAV).
+ * @param time GPST evaluation instant.
+ * @param available_at Information cutoff for reported message transmission time.
+ * @param policy Age caps, optional CNAV fallback and availability mode.
+ * @return Owning copy of the selected record, or absence if none is eligible.
+ * @throws std::invalid_argument If the policy is invalid.
+ */
+std::optional<BroadcastEphemeris> Oracle::select_for_signal(
+    SatelliteId satellite, SignalId signal, GnssTime time, GnssTime available_at,
     const EphemerisSelectionPolicy& policy) const {
     validate_policy(policy);
     const auto it = records_.find(satellite);
@@ -366,13 +471,22 @@ std::optional<GpsBroadcastEphemeris> Oracle::select(
     for (const auto& record : it->second) {
         std::visit([&](const auto& e) {
             using Record = std::decay_t<decltype(e)>;
-            constexpr bool legacy = std::is_same_v<Record, GpsLnavEphemeris>;
-            if ((!legacy && !policy.allow_cnav_fallback) || !healthy(e)) {
-                return;
+            int family = 0;
+            if constexpr (std::is_same_v<Record, GalileoEphemeris>) {
+                if (!galileo_record_compatible(e, signal)) {
+                    return;
+                }
+                family = galileo_inav_clock(e.data_sources) ? 0 : 1;
+            } else {
+                constexpr bool legacy = std::is_same_v<Record, GpsLnavEphemeris>;
+                if (!gps_signal(signal) || (!legacy && !policy.allow_cnav_fallback) || !healthy(e)) {
+                    return;
+                }
+                family = legacy ? 0 : 1;
             }
             const double age = std::abs(elapsed(time, e.toe));
             const double clock_age = std::abs(elapsed(time, e.toc));
-            if (age > orbit_age_limit(e, policy) || clock_age > policy.max_clock_age_s) {
+            if (age > orbit_age_limit(e, policy) || clock_age > clock_age_limit(e, policy)) {
                 return;
             }
             if (policy.availability == EphemerisAvailability::ReportedTransmission &&
@@ -382,7 +496,6 @@ std::optional<GpsBroadcastEphemeris> Oracle::select(
             if (!valid_parameters(orbit_parameters(e))) {
                 return;
             }
-            const int family = legacy ? 0 : 1;
             /* Prefer the most recent TOE on an exact age tie, without negating int64_min. */
             const auto week_time = e.toe.gpst_ns();
             const auto reverse_time =

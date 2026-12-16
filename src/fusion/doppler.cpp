@@ -134,9 +134,17 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
         result.status=DopplerStatus::InvalidInput;
         return result;
     }
-    const std::string frame=precise?precise->link.context->frame:"WGS84";
+    bool has_gps=false,has_galileo=false;
+    for(const auto& row:rows) {
+        has_gps=has_gps || row.satellite.constellation==Constellation::Gps;
+        has_galileo=has_galileo || row.satellite.constellation==Constellation::Galileo;
+    }
+    const std::string frame=precise?precise->link.context->frame:(has_gps?"WGS84":"GTRF");
+    const std::string datum=precise?plan.transition().current_datum:
+        ((has_gps && has_galileo)?"gps-galileo-broadcast-if-reference":
+         (has_galileo?"galileo-broadcast-if-reference":"gps-broadcast-if-reference"));
     result.solution=DopplerSolution{seed.position_ecef_m,velocity,delta(3),*fit.covariance,
-        plan.mode(),frame,plan.transition().current_datum,plan.reception_time(),
+        plan.mode(),frame,datum,plan.reception_time(),
         std::move(rows),cost,n-4,plan.epoch_time(),plan.reception_time_status()};
     return result;
 }

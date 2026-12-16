@@ -76,6 +76,47 @@ std::string gps_record(const std::string& epoch = "G12 2020 01 05 00 00 00",
 }
 
 /**
+ * @brief Construct a Galileo INAV or FNAV broadcast fixture.
+ * @param epoch First 23 characters including satellite and calendar.
+ * @param week Full GAL week aligned to GPS week.
+ * @param toe Seconds of week.
+ * @param data_sources RINEX data sources bitmask (517 for INAV, 258 for FNAV).
+ * @param sisa SISA in metres (-1.0 for NAPA).
+ * @param sv_health Nine-bit Galileo health word.
+ * @param bgd_e5a Optional BGD E5a/E1 field text.
+ * @param bgd_e5b Optional BGD E5b/E1 field text.
+ * @param transmission Optional transmission time field text.
+ * @return Eight Galileo navigation lines.
+ */
+std::string galileo_record(const std::string& epoch = "E02 2020 01 05 00 00 00",
+                           int week = 2087, double toe = 0.0, int data_sources = 517,
+                           double sisa = 3.12, int sv_health = 0,
+                           const std::string& bgd_e5a = number(-3.0e-9, 'E'),
+                           const std::string& bgd_e5b = number(-4.2e-9, 'E'),
+                           const std::string& transmission = number(-10.0, 'E')) {
+    std::string result = epoch + number(8.9e-5, 'E') + number(2.5e-12, 'E') + number(0.0, 'E') + "\n";
+    const std::array<std::array<double, 4>, 4> rows{{
+        {{34, 31.4, 3.4e-9, -1.26}},
+        {{1.5e-6, 5.5e-4, 6.1e-6, 5440.615}},
+        {{toe, -9.3e-9, 2.35, -2.6e-8}},
+        {{0.96, 209.3, 0.71, -5.7e-9}}
+    }};
+    for (const auto& row : rows) {
+        result += "    ";
+        for (const auto value : row) {
+            result += number(value, 'E');
+        }
+        result += "\n";
+    }
+    result += "    " + number(1.5e-10, 'E') + number(static_cast<double>(data_sources), 'E') +
+              number(static_cast<double>(week), 'E') + "\n";
+    result += "    " + number(sisa, 'E') + number(static_cast<double>(sv_health), 'E') +
+              bgd_e5a + bgd_e5b + "\n";
+    result += "    " + transmission + "\n";
+    return result;
+}
+
+/**
  * @brief Parse a synthetic navigation file.
  * @param text File content.
  * @return Decoded data.
@@ -188,32 +229,105 @@ TEST(RinexNav, GpsLnavFields) {
     EXPECT_EQ(e.source_line, 3u);
 }
 
-/** @brief Verify version-dependent GLONASS row counts and mixed constellation skipping. */
+/** @brief Verify version-dependent GLONASS row counts, Galileo decoding and mixed skipping. */
 TEST(RinexNav, MixedRinex3) {
     for (const std::string version : {"3.04", "3.05"}) {
         const auto result = parse(header(version) +
             opaque_record("R01", version == "3.05" ? 5 : 4) +
             opaque_record("S20", 4) + opaque_record("C01", 8) +
-            opaque_record("E01", 8) + opaque_record("J01", 8) +
+            galileo_record("E01 2020 01 05 00 00 00") + opaque_record("J01", 8) +
             opaque_record("I01", 8) + gps_record());
-        EXPECT_EQ(result.skipped_records, 6u);
+        EXPECT_EQ(result.skipped_records, 5u);
+        ASSERT_EQ(result.galileo.size(), 1u);
+        EXPECT_EQ(result.galileo.front().satellite, (SatelliteId{Constellation::Galileo, 1}));
         ASSERT_EQ(result.gps_lnav.size(), 1u);
         EXPECT_EQ(result.gps_lnav.front().satellite.number, 12);
         EXPECT_EQ(result.gps_lnav.front().source_line, version == "3.05" ? 44u : 43u);
     }
 }
 
-/** @brief Verify RINEX 4 explicit records, system-only sources and unsupported message skipping. */
+/** @brief Verify RINEX 4 explicit records, Galileo INAV/FNAV decoding and unsupported skipping. */
 TEST(RinexNav, MixedRinex4) {
     for (const std::string version : {"4.00", "4.01", "4.02"}) {
         const auto result = parse(header(version) + "> ION G   LNAV\n    opaque\n" +
             "> EPH J01 CNAV\n" + opaque_record("J01", 9) +
-            "> EPH E01 INAV\n" + opaque_record("E01", 8) +
+            "> EPH E01 INAV\n" + galileo_record("E01 2020 01 05 00 00 00") +
             "> EPH G12 LNAV\n" + gps_record());
-        EXPECT_EQ(result.skipped_records, 3u);
+        EXPECT_EQ(result.skipped_records, 2u);
+        ASSERT_EQ(result.galileo.size(), 1u);
+        EXPECT_EQ(result.galileo.front().satellite, (SatelliteId{Constellation::Galileo, 1}));
         ASSERT_EQ(result.gps_lnav.size(), 1u);
         EXPECT_EQ(result.gps_lnav.front().satellite.number, 12);
     }
+}
+
+/**
+ * @brief Verify Galileo INAV and FNAV field mappings, NAPA SISA handling and optional BGD fields.
+ */
+TEST(RinexNav, GalileoInavAndFnavFields) {
+    for (const std::string version : {"3.04", "3.05"}) {
+        const auto result = parse(header(version, 'E') +
+            galileo_record("E02 2020 01 05 00 00 00", 2087, 0.0, 517, 3.12, 0,
+                           number(-3.0e-9, 'E'), number(-4.2e-9, 'E'), number(-10.0, 'E')) +
+            galileo_record("E36 2020 01 05 00 10 00", 2087, 600.0, 258, -1.0, 16,
+                           number(-2.5e-9, 'E'), "                   ", "                   "));
+        EXPECT_EQ(result.skipped_records, 0u);
+        ASSERT_EQ(result.galileo.size(), 2u);
+        const auto& inav = result.galileo[0];
+        EXPECT_EQ(inav.satellite, (SatelliteId{Constellation::Galileo, 2}));
+        EXPECT_EQ(inav.gal_week, 2087);
+        EXPECT_EQ(inav.iod_nav, 34u);
+        EXPECT_EQ(inav.data_sources, 517u);
+        ASSERT_TRUE(inav.sisa_m);
+        EXPECT_DOUBLE_EQ(*inav.sisa_m, 3.12);
+        EXPECT_EQ(inav.sv_health, 0u);
+        ASSERT_TRUE(inav.bgd_e5a_e1_s && inav.bgd_e5b_e1_s);
+        EXPECT_DOUBLE_EQ(*inav.bgd_e5a_e1_s, -3.0e-9);
+        EXPECT_DOUBLE_EQ(*inav.bgd_e5b_e1_s, -4.2e-9);
+        ASSERT_TRUE(inav.transmission_time);
+        EXPECT_EQ(*inav.transmission_time, GnssTime::from_week_tow(2086, 604790000000000LL));
+
+        const auto& fnav = result.galileo[1];
+        EXPECT_EQ(fnav.satellite, (SatelliteId{Constellation::Galileo, 36}));
+        EXPECT_EQ(fnav.data_sources, 258u);
+        EXPECT_FALSE(fnav.sisa_m);
+        EXPECT_EQ(fnav.sv_health, 16u);
+        ASSERT_TRUE(fnav.bgd_e5a_e1_s);
+        EXPECT_DOUBLE_EQ(*fnav.bgd_e5a_e1_s, -2.5e-9);
+        EXPECT_FALSE(fnav.bgd_e5b_e1_s);
+        EXPECT_FALSE(fnav.transmission_time);
+    }
+    const auto v4 = parse(header("4.02", 'M') +
+        "> EPH E05 FNAV\n" +
+        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 258, -5.0, 0,
+                       number(-2.5e-9, 'E'), "                   ", number(10.0, 'E')));
+    ASSERT_EQ(v4.galileo.size(), 1u);
+    EXPECT_EQ(v4.galileo[0].satellite, (SatelliteId{Constellation::Galileo, 5}));
+    EXPECT_EQ(v4.galileo[0].data_sources, 258u);
+    EXPECT_FALSE(v4.galileo[0].sisa_m);
+}
+
+/**
+ * @brief Reject malformed Galileo PRN, week, health, data sources, BGD range and RINEX 4 message mismatches.
+ */
+TEST(RinexNav, RejectMalformedGalileo) {
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'E') +
+        galileo_record("E37 2020 01 05 00 00 00"))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'E') +
+        galileo_record("E02 2020 01 05 00 00 00", 2087, 0.0, 1024))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'E') +
+        galileo_record("E02 2020 01 05 00 00 00", 2087, 0.0, 517, 3.12, 512))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'E') +
+        galileo_record("E02 2020 01 05 00 00 00", 2089, 0.0))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'E') +
+        galileo_record("E02 2020 01 05 00 00 00", 2087, 0.0, 517, 3.12, 0,
+                       number(1.0e-6, 'E')))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH E05 INAV\n" +
+        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 258))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH E05 FNAV\n" +
+        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 517))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("4.02", 'M') + "> EPH E05 INAV\n" +
+        galileo_record("E05 2020 01 05 00 00 00", 2087, 0.0, 768))), std::runtime_error);
 }
 
 /** @brief Verify modern GPS field mappings and distinct TOC, TOP and message transmission epochs. */

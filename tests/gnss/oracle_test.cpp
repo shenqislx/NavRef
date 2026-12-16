@@ -436,5 +436,123 @@ TEST(OracleSelection, RankingAndOwnership) {
     EXPECT_FALSE(store.select({Constellation::Gps, 11}, t, t));
 }
 
+/**
+ * @brief Verify Galileo propagation uses Galileo gravitational/relativity constants and exact analytic rates.
+ */
+TEST(OracleOrbit, GalileoPropagationAndConstants) {
+    const auto t0 = GnssTime::from_week_tow(2449, 172800000000000LL);
+    GalileoEphemeris e{{Constellation::Galileo, 2}, t0, t0, 2449, 172800.0,
+        8.9e-5, 2.5e-12, 0.0, 34, 31.4, 3.4e-9, -1.26, 1.5e-6, 5.5e-4, 6.1e-6,
+        5440.615, -9.3e-9, 2.35, -2.6e-8, 0.96, 209.3, 0.71, -5.7e-9, 1.5e-10,
+        517, 3.12, 0, -3.0e-9, -4.2e-9, 172800.0, t0, "gal", 1};
+
+    const auto t = t0.add_ns(1200000000000LL);
+    const auto r = propagate_gps(e, t);
+    ASSERT_EQ(r.status, OrbitStatus::Success);
+    ASSERT_TRUE(r.state);
+    EXPECT_LT((r.state->position_ecef_m -
+        Eigen::Vector3d(-11377944.000847090, 25617180.837181453, -9489990.875686632)).norm(), 1e-5);
+    EXPECT_LT((r.state->velocity_ecef_mps -
+        Eigen::Vector3d(-542.645008942, 782.200281597, 2767.572937129)).norm(), 1e-7);
+    EXPECT_NEAR(r.state->clock_bias_s, 8.9004191792341900e-05, 1e-17);
+    EXPECT_NEAR(r.state->relativistic_bias_s, 1.1917923419039710e-09, 1e-20);
+    EXPECT_NEAR(r.state->clock_drift_sps, 2.4269482596889992e-12, 1e-21);
+    const auto rp = propagate_gps(e, t.add_ns(50000000LL));
+    const auto rm = propagate_gps(e, t.add_ns(-50000000LL));
+    ASSERT_TRUE(rp.state && rm.state);
+    const Eigen::Vector3d fd_vel = (rp.state->position_ecef_m - rm.state->position_ecef_m) / 0.1;
+    const double fd_clk = (rp.state->clock_bias_s - rm.state->clock_bias_s) / 0.1;
+    EXPECT_LT((r.state->velocity_ecef_mps - fd_vel).norm(), 1e-6);
+    EXPECT_NEAR(r.state->clock_drift_sps, fd_clk, 1e-13);
+
+    /* Confirm Galileo mu produces a measurably distinct mean motion from GPS mu. */
+    GpsLnavEphemeris gps_equiv{{Constellation::Gps, 2}, t0, t0, 2449, 172800.0,
+        8.9e-5, 2.5e-12, 0.0, 34, 31.4, 3.4e-9, -1.26, 1.5e-6, 5.5e-4, 6.1e-6,
+        5440.615, -9.3e-9, 2.35, -2.6e-8, 0.96, 209.3, 0.71, -5.7e-9, 1.5e-10,
+        0, 0, 2.4, 0, 0.0, 34, 172800.0, t0, 4.0, "gps", 1};
+    const auto rg = propagate_gps(gps_equiv, t);
+    ASSERT_TRUE(rg.state);
+    EXPECT_GT((r.state->position_ecef_m - rg.state->position_ecef_m).norm(), 0.2);
+}
+
+/**
+ * @brief Verify Galileo I/NAV vs F/NAV compatibility, real-world health isolation, NAPA, BGD bounds and 4-hour age window.
+ */
+TEST(OracleSelection, GalileoInavFnavSignalCompatibility) {
+    const auto t0 = GnssTime::from_week_tow(2449, 172800000000000LL);
+    GalileoEphemeris inav{{Constellation::Galileo, 7}, t0, t0, 2449, 172800.0,
+        0.0, 0.0, 0.0, 1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5440.6,
+        0.0, 0.0, 0.0, 0.96, 0.0, 0.0, 0.0, 0.0,
+        517, 3.12, 0, -3.0e-9, -4.0e-9, 172800.0, t0, "gal", 10};
+
+    auto fnav = inav;
+    fnav.data_sources = 258;
+    fnav.bgd_e5b_e1_s.reset();
+    fnav.source_line = 20;
+
+    const Oracle store({}, {}, {fnav, inav});
+    const auto e1 = store.select_for_signal(inav.satellite, SignalId::GalileoE1C, t0, t0);
+    const auto e5a = store.select_for_signal(inav.satellite, SignalId::GalileoE5aQ, t0, t0);
+    const auto e5b = store.select_for_signal(inav.satellite, SignalId::GalileoE5bI, t0, t0);
+    ASSERT_TRUE(e1 && e5a && e5b);
+    EXPECT_EQ(std::get<GalileoEphemeris>(*e1).source_line, 10u);
+    EXPECT_EQ(std::get<GalileoEphemeris>(*e5a).source_line, 20u);
+    EXPECT_EQ(std::get<GalileoEphemeris>(*e5b).source_line, 10u);
+
+    const auto b_e1 = galileo_code_bias_m(std::get<GalileoEphemeris>(*e1), SignalId::GalileoE1C);
+    const auto b_e5a = galileo_code_bias_m(std::get<GalileoEphemeris>(*e5a), SignalId::GalileoE5aQ);
+    const auto b_e5b = galileo_code_bias_m(std::get<GalileoEphemeris>(*e5b), SignalId::GalileoE5bI);
+    ASSERT_TRUE(b_e1 && b_e5a && b_e5b);
+    EXPECT_NEAR(*b_e1, -4.0e-9 * kSpeedOfLightMps, 1e-12);
+    const double gamma_e5a = std::pow(1575.42 / 1176.45, 2);
+    const double gamma_e5b = std::pow(1575.42 / 1207.14, 2);
+    EXPECT_NEAR(*b_e5a, -3.0e-9 * gamma_e5a * kSpeedOfLightMps, 1e-9);
+    EXPECT_NEAR(*b_e5b, -4.0e-9 * gamma_e5b * kSpeedOfLightMps, 1e-9);
+
+    /* Real BRDM outage pattern (e.g. E09/E14/E18): I/NAV has sv_health=130 (E1B+E5b bad)
+     * while F/NAV has sv_health=16 (E5a bad, E1B bits zero because F/NAV lacks E1B health).
+     * E1C must NOT fall back to F/NAV. */
+    auto unhealthy_inav = inav;
+    unhealthy_inav.sv_health = 130;
+    auto unhealthy_fnav = fnav;
+    unhealthy_fnav.sv_health = 16;
+    const Oracle outage_store({}, {}, {unhealthy_inav, unhealthy_fnav});
+    EXPECT_FALSE(outage_store.select_for_signal(inav.satellite, SignalId::GalileoE1C, t0, t0));
+    EXPECT_FALSE(outage_store.select_for_signal(inav.satellite, SignalId::GalileoE5aQ, t0, t0));
+    EXPECT_FALSE(outage_store.select_for_signal(inav.satellite, SignalId::GalileoE5bI, t0, t0));
+
+    /* Even a healthy F/NAV record alone does not establish E1B/E1C health. */
+    const Oracle fnav_only({}, {}, {fnav});
+    EXPECT_FALSE(fnav_only.select_for_signal(inav.satellite, SignalId::GalileoE1C, t0, t0));
+    EXPECT_TRUE(fnav_only.select_for_signal(inav.satellite, SignalId::GalileoE5aQ, t0, t0));
+
+    /* Contradictory data_sources (both bits 8 and 9 set) and NAPA SISA must be rejected. */
+    auto ambiguous_ds = inav;
+    ambiguous_ds.data_sources = 768;
+    EXPECT_FALSE(Oracle({}, {}, {ambiguous_ds}).select_for_signal(inav.satellite, SignalId::GalileoE1C, t0, t0));
+    EXPECT_FALSE(galileo_code_bias_m(ambiguous_ds, SignalId::GalileoE1C));
+
+    auto napa = inav;
+    napa.sisa_m.reset();
+    EXPECT_FALSE(Oracle({}, {}, {napa}).select_for_signal(inav.satellite, SignalId::GalileoE1C, t0, t0));
+
+    /* Out-of-range BGD is rejected by galileo_code_bias_m. */
+    auto bad_bgd = inav;
+    bad_bgd.bgd_e5b_e1_s = 1.0e-5;
+    EXPECT_FALSE(galileo_code_bias_m(bad_bgd, SignalId::GalileoE1C));
+
+    /* Galileo 4-hour default orbit and clock age window (10800 s accepted, 14401 s rejected). */
+    const auto t_3h = t0.add_ns(10800LL * kNanosecondsPerSecond);
+    const auto t_over_4h = t0.add_ns(14401LL * kNanosecondsPerSecond);
+    EXPECT_TRUE(store.select_for_signal(inav.satellite, SignalId::GalileoE1C, t_3h, t_3h));
+    EXPECT_FALSE(store.select_for_signal(inav.satellite, SignalId::GalileoE1C, t_over_4h, t_over_4h));
+
+    /* GPS record must reject non-GPS signal queries. */
+    const auto gps = lnav();
+    const Oracle gps_store({gps}, {});
+    EXPECT_FALSE(gps_store.select_for_signal(gps.satellite, SignalId::GalileoE1C, gps.toe, gps.toe));
+    EXPECT_FALSE(gps_store.select_for_signal(gps.satellite, SignalId::Unknown, gps.toe, gps.toe));
+}
+
 }
 }

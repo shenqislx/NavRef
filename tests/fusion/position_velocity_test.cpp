@@ -190,5 +190,107 @@ TEST(PositionVelocity, ReceiverLocalTagAlignsBothPositionAndDopplerToPhysicalGps
     EXPECT_NEAR(v.clock_drift_mps,drift_mps,1e-4);
 }
 
+/**
+ * @brief Mixed GPS+Galileo sequential solve recovers 5-state SPP (with ISB) and shared-drift 4-state Doppler velocity.
+ */
+TEST(PositionVelocity, MixedGpsGalileoSequential) {
+    auto truth=receiver();
+    truth.velocity_ecef_mps=Eigen::Vector3d(-9.4,11.2,0.8);
+    const auto t_phys=at(150);
+    constexpr double bias_s=0.021;
+    constexpr double gps_bias_m=bias_s*kSpeedOfLightMps;
+    constexpr double gal_isb_m=15.25;
+    constexpr double drift_mps=-198.4;
+    const auto t_rcv=t_phys.add_ns(21000000);
+
+    std::vector<GpsLnavEphemeris> gps_records;
+    std::vector<GalileoEphemeris> gal_records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<16;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.91*i;e.omega0_rad+=0.51*i;e.source_line=i+1;
+        const auto g=solve_gps_geometry(e,t_phys,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::GpsL1Ca);r.observation.satellite=e.satellite;
+        r.required={true,false,true};
+        const auto z=predict_gps_observation(*g.geometry,r.observation,{gps_bias_m,drift_mps},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(z.pseudorange.value && z.range_rate.value);
+        r.observation.pseudorange_m.value=z.pseudorange.value->predicted;
+        r.observation.pseudorange_m.standard_deviation=0.7;
+        r.observation.doppler_hz.value=-z.range_rate.value->predicted/ *wavelength_m(r.observation.signal);
+        r.observation.doppler_hz.standard_deviation=0.1;
+        r.observation.cn0_dbhz={42.0,MeasurementStatus::Valid,{}};
+        gps_records.push_back(e);requests.push_back(r);
+    }
+    for(int i=0;i<16;++i) {
+        const auto t0=at(0);
+        const GalileoEphemeris e{{Constellation::Galileo,static_cast<std::uint16_t>(i+1)},
+            t0,t0,t0.week_tow().week,static_cast<double>(t0.week_tow().tow_ns)/1e9,
+            8.0e-5,2.0e-12,0.0,1,0.0,0.0,0.25+0.87*i,0.0,5.0e-4,0.0,5440.6,
+            0.0,0.35+0.48*i,0.0,0.96,0.0,0.7,0.0,0.0,
+            517,3.12,0,-3.0e-9,-4.1e-9,0.0,t0,"gal",static_cast<std::uint64_t>(100+i)};
+        const auto g=solve_gps_geometry(e,t_phys,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::GalileoE1C);r.observation.satellite=e.satellite;
+        r.required={true,false,true};
+        const auto z=predict_gps_observation(*g.geometry,r.observation,{gps_bias_m+gal_isb_m,drift_mps},
+            corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(z.pseudorange.value && z.range_rate.value);
+        r.observation.pseudorange_m.value=z.pseudorange.value->predicted;
+        r.observation.pseudorange_m.standard_deviation=0.7;
+        r.observation.doppler_hz.value=-z.range_rate.value->predicted/ *wavelength_m(r.observation.signal);
+        r.observation.doppler_hz.standard_deviation=0.1;
+        r.observation.cn0_dbhz={42.0,MeasurementStatus::Valid,{}};
+        gal_records.push_back(e);requests.push_back(r);
+    }
+    EpochProductSelector s(Oracle(gps_records,{},gal_records),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    auto seed=antenna_states();
+    seed.broadcast->position_ecef_m+=Eigen::Vector3d(180,-120,90);
+    seed.broadcast->velocity_ecef_mps.setZero();
+    const auto code_path=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    const auto rate_path=[](const EpochProductLink&)->std::optional<fusion::DopplerPathTerms> {
+        return fusion::DopplerPathTerms{corrections()};
+    };
+    fusion::PositionVelocityPolicy policy;
+    policy.position.reception_time_convention=fusion::ReceptionTimeConvention::ReceiverLocalTag;
+    const auto out=fusion::solve_position_velocity_epoch(
+        s,t_rcv,t_rcv,seed,0.0,requests,code_path,rate_path,policy);
+    ASSERT_EQ(out.status,fusion::PositionVelocityStatus::Success);
+    ASSERT_TRUE(out.position.solution && out.velocity.solution);
+    const auto& p=*out.position.solution;
+    const auto& v=*out.velocity.solution;
+    ASSERT_TRUE(p.galileo_isb_m);
+    EXPECT_LT((p.position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    EXPECT_NEAR(p.clock_bias_m,gps_bias_m,1e-3);
+    EXPECT_NEAR(*p.galileo_isb_m,gal_isb_m,1e-3);
+    EXPECT_LT((v.velocity_ecef_mps-truth.velocity_ecef_mps).norm(),1e-4);
+    EXPECT_NEAR(v.clock_drift_mps,drift_mps,1e-4);
+    EXPECT_EQ(v.reception_time,p.reception_time);
+    EXPECT_EQ(p.epoch_time,t_rcv);
+    EXPECT_EQ(v.epoch_time,t_rcv);
+    EXPECT_EQ(p.reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
+    EXPECT_EQ(v.reception_time_status,ReceptionTimeStatus::ClockCorrectedPhysicalGpst);
+    EXPECT_EQ(p.clock_datum,"gps-galileo-broadcast-if-reference");
+    EXPECT_EQ(v.clock_datum,"gps-galileo-broadcast-if-reference");
+    EXPECT_LE(std::abs(p.reception_time.difference_ns(t_phys)),10);
+
+    /* Missing Galileo BGD must drop only code while keeping its Doppler row selectable. */
+    auto no_bgd=gal_records.front();
+    no_bgd.bgd_e5b_e1_s.reset();
+    EpochProductSelector doppler_sel(Oracle({},{},{no_bgd}),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    auto gal_req=requests[16];
+    const auto sel_res=doppler_sel.begin_epoch(t_phys,t_phys,seed,{gal_req});
+    ASSERT_TRUE(sel_res.context);
+    ASSERT_EQ(sel_res.context->links().size(),1u);
+    EXPECT_FALSE(sel_res.context->links().front().request.required.code);
+    EXPECT_TRUE(sel_res.context->links().front().request.required.doppler);
+}
+
 }
 }

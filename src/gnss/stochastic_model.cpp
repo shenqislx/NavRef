@@ -30,11 +30,22 @@ bool valid_budget(const CodeErrorBudget& b) {
     return nonnegative(b.orbit_clock_sigma_m) && nonnegative(b.independent_bias_sigma_m);
 }
 
-/** @brief Check GPS code row identity. @param sat Satellite. @param signal Tracking code.
- * @return Supported GPS L1 C/A or L5 I/Q. */
+/**
+ * @brief Check supported GPS or Galileo code row identity.
+ * @param sat Satellite.
+ * @param signal Tracking code.
+ * @return True for supported GPS L1/L5 or Galileo E1/E5a/E5b signals.
+ */
 bool supported(SatelliteId sat,SignalId signal) {
-    return sat.constellation==Constellation::Gps && sat.number>=1 && sat.number<=32 &&
-        (signal==SignalId::GpsL1Ca || signal==SignalId::GpsL5I || signal==SignalId::GpsL5Q);
+    if(sat.constellation==Constellation::Gps && sat.number>=1 && sat.number<=32) {
+        return signal==SignalId::GpsL1Ca || signal==SignalId::GpsL5I || signal==SignalId::GpsL5Q;
+    }
+    if(sat.constellation==Constellation::Galileo && sat.number>=1 && sat.number<=36) {
+        return signal==SignalId::GalileoE1B || signal==SignalId::GalileoE1C ||
+               signal==SignalId::GalileoE5aI || signal==SignalId::GalileoE5aQ ||
+               signal==SignalId::GalileoE5bI || signal==SignalId::GalileoE5bQ;
+    }
+    return false;
 }
 
 /** @brief Evaluate a configured geometric mapping.
@@ -115,7 +126,9 @@ bool valid_code_noise_policy(const CodeNoisePolicy& p) noexcept {
         !noise_detail::valid_mapping(p.iono_mapping) || !noise_detail::positive(p.iono_earth_radius_m) ||
         !noise_detail::positive(p.iono_shell_height_m)) return false;
     for(const auto& item:p.signal_tracking) {
-        if(!supported({Constellation::Gps,1},item.first) || !valid_tracking(item.second)) return false;
+        const bool ok=supported({Constellation::Gps,1},item.first) ||
+            supported({Constellation::Galileo,1},item.first);
+        if(!ok || !valid_tracking(item.second)) return false;
     }
     return true;
 }

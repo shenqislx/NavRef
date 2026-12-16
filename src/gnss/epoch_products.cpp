@@ -27,12 +27,24 @@ bool same_link(const EpochProductLink& a,const EpochProductLink& b) {
         a.request.observation.signal==b.request.observation.signal;
 }
 
-/** @brief Identify the supported GPS link subset. @param o Observation.
- * @return True for GPS L1 C/A or L5 I/Q. */
+/**
+ * @brief Identify the supported GPS and Galileo link subset.
+ * @param o Observation.
+ * @return True for GPS L1 C/A or L5 I/Q, or Galileo E1B/E1C/E5a/E5b.
+ */
 bool supported(const GnssObservation& o) {
-    return o.satellite.constellation==Constellation::Gps && o.satellite.number>=1 &&
-        o.satellite.number<=32 && o.has_supported_signal() &&
-        (o.signal==SignalId::GpsL1Ca || o.signal==SignalId::GpsL5I || o.signal==SignalId::GpsL5Q);
+    if(!o.has_supported_signal()) return false;
+    if(o.satellite.constellation==Constellation::Gps && o.satellite.number>=1 &&
+       o.satellite.number<=32) {
+        return o.signal==SignalId::GpsL1Ca || o.signal==SignalId::GpsL5I || o.signal==SignalId::GpsL5Q;
+    }
+    if(o.satellite.constellation==Constellation::Galileo && o.satellite.number>=1 &&
+       o.satellite.number<=36) {
+        return o.signal==SignalId::GalileoE1B || o.signal==SignalId::GalileoE1C ||
+               o.signal==SignalId::GalileoE5aI || o.signal==SignalId::GalileoE5aQ ||
+               o.signal==SignalId::GalileoE5bI || o.signal==SignalId::GalileoE5bQ;
+    }
+    return false;
 }
 
 /** @brief Create a diagnostic tied to one requested link. @param r Request.
@@ -103,7 +115,7 @@ BuiltLink build_broadcast(const Oracle& oracle,const SignalBiasStore& biases,
     const auto seed=reception.add_ns(-75000000);
     const auto e=frozen?std::optional<GpsBroadcastEphemeris>(
         std::get<GpsSignalGeometry>(frozen->geometry).ephemeris):
-        oracle.select(o.satellite,seed,cutoff,policy.ephemeris);
+        oracle.select_for_signal(o.satellite,o.signal,seed,cutoff,policy.ephemeris);
     if(!e) return {d,std::nullopt};
     auto g=solve_gps_geometry(*e,reception,antenna);
     d.geometry_status=g.status;d.broadcast_orbit_status=g.orbit_failure;
@@ -114,18 +126,22 @@ BuiltLink build_broadcast(const Oracle& oracle,const SignalBiasStore& biases,
     const auto t=g.geometry->satellite.time;
     /* Conservative final-time eligibility/ranking check, never replace a record
      * inside the link or across a locked local linearization. */
-    const auto final=oracle.select(o.satellite,t,cutoff,policy.ephemeris);
+    const auto final=oracle.select_for_signal(o.satellite,o.signal,t,cutoff,policy.ephemeris);
     if(!final || !same_ephemeris(*e,*final)) {
         d.status=EpochLinkStatus::BroadcastBoundary;return {d,std::nullopt};
     }
     std::optional<L5BiasRecord> isc;
-    if(r.required.code && o.signal!=SignalId::GpsL1Ca)
+    const bool is_galileo=std::holds_alternative<GalileoEphemeris>(*e);
+    if(!is_galileo && r.required.code && o.signal!=SignalId::GpsL1Ca)
         isc=biases.select_l5(o.satellite,o.signal,t,cutoff,policy.signal_bias);
     if(frozen && !same_isc(isc,frozen->broadcast_l5_bias)) {
         d.status=EpochLinkStatus::LocalContextChanged;return {d,std::nullopt};
     }
     auto accepted=r;
-    if(r.required.code && !gps_code_bias(*e,o.signal,isc)) {
+    const bool has_bias=is_galileo?
+        galileo_code_bias_m(std::get<GalileoEphemeris>(*e),o.signal).has_value():
+        gps_code_bias(*e,o.signal,isc).has_value();
+    if(r.required.code && !has_bias) {
         d.code_rejection=EpochLinkStatus::MissingBroadcastBias;
         accepted.required.code=false;
         isc.reset();
@@ -432,8 +448,20 @@ EpochSelectionResult EpochProductSelector::begin_epoch(GnssTime reception,GnssTi
         result.status=a.geometry_failure?EpochProductStatus::GeometryFailure:EpochProductStatus::ProductsUnavailable;
         outage_=true;last_links_.clear();return result;
     }
-    const std::string datum=mode==ProductMode::Broadcast?"gps-broadcast-if-reference":
-        precise_->binding.clock_datum.datum_id;
+    std::string datum;
+    if(mode==ProductMode::Broadcast) {
+        bool has_gps=false,has_galileo=false;
+        for(const auto& link:a.links) {
+            const auto constellation=link.request.observation.satellite.constellation;
+            has_gps=has_gps || constellation==Constellation::Gps;
+            has_galileo=has_galileo || constellation==Constellation::Galileo;
+        }
+        if(has_gps && has_galileo) datum="gps-galileo-broadcast-if-reference";
+        else if(has_galileo) datum="galileo-broadcast-if-reference";
+        else datum="gps-broadcast-if-reference";
+    } else {
+        datum=precise_->binding.clock_datum.datum_id;
+    }
     ProductTransition kind=ProductTransition::Initial;
     if(last_mode_ && last_datum_!=datum) kind=ProductTransition::DatumChanged;
     else if(outage_) kind=ProductTransition::AfterOutage;

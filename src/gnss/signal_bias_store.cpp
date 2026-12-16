@@ -225,8 +225,10 @@ std::optional<GpsCodeBias> gps_code_bias(
         using Record = std::decay_t<decltype(e)>;
         if constexpr (std::is_same_v<Record, GpsLnavEphemeris>) {
             return e.tgd_s;
-        } else {
+        } else if constexpr (std::is_same_v<Record, GpsCnavEphemeris>) {
             return e.code_biases.tgd_s;
+        } else {
+            return std::nullopt;
         }
     }, orbit);
     if (satellite.constellation != Constellation::Gps ||
@@ -248,6 +250,53 @@ std::optional<GpsCodeBias> gps_code_bias(
     }
     return GpsCodeBias{CodeBiasConvention::L5TgdAndIsc,
                        kSpeedOfLightMps * (*tgd - l5->isc_s), *tgd, l5, difference};
+}
+
+/**
+ * @brief Compute Galileo broadcast satellite code range bias in metres from BGD.
+ * @param orbit Selected Galileo INAV or FNAV ephemeris record.
+ * @param signal Galileo E1B/E1C, E5aI/E5aQ, or E5bI/E5bQ signal.
+ * @return Additive pseudorange bias in metres, or nullopt if incompatible or BGD missing.
+ * @see Galileo OS SIS ICD v2.1, Section 5.1.5.
+ */
+std::optional<double> galileo_code_bias_m(
+    const GalileoEphemeris& orbit, SignalId signal) {
+    if (orbit.satellite.constellation != Constellation::Galileo ||
+        orbit.satellite.number < 1 || orbit.satellite.number > 36) {
+        return std::nullopt;
+    }
+    const auto freq = carrier_frequency_hz(signal);
+    const auto e1_freq = carrier_frequency_hz(SignalId::GalileoE1C);
+    if (!freq || !e1_freq || *freq <= 0.0) {
+        return std::nullopt;
+    }
+    const double ratio = *e1_freq / *freq;
+    const double gamma = ratio * ratio;
+    switch (signal) {
+        case SignalId::GalileoE1B:
+        case SignalId::GalileoE1C:
+            if (galileo_inav_clock(orbit.data_sources) && galileo_valid_bgd(orbit.bgd_e5b_e1_s)) {
+                return kSpeedOfLightMps * *orbit.bgd_e5b_e1_s;
+            }
+            if (galileo_fnav_clock(orbit.data_sources) && galileo_valid_bgd(orbit.bgd_e5a_e1_s)) {
+                return kSpeedOfLightMps * *orbit.bgd_e5a_e1_s;
+            }
+            return std::nullopt;
+        case SignalId::GalileoE5aI:
+        case SignalId::GalileoE5aQ:
+            if (galileo_fnav_clock(orbit.data_sources) && galileo_valid_bgd(orbit.bgd_e5a_e1_s)) {
+                return kSpeedOfLightMps * gamma * *orbit.bgd_e5a_e1_s;
+            }
+            return std::nullopt;
+        case SignalId::GalileoE5bI:
+        case SignalId::GalileoE5bQ:
+            if (galileo_inav_clock(orbit.data_sources) && galileo_valid_bgd(orbit.bgd_e5b_e1_s)) {
+                return kSpeedOfLightMps * gamma * *orbit.bgd_e5b_e1_s;
+            }
+            return std::nullopt;
+        default:
+            return std::nullopt;
+    }
 }
 
 }

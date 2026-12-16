@@ -1,5 +1,6 @@
 #pragma once
 
+#include "navref/gnss/galileo_ephemeris.hpp"
 #include "navref/gnss/gps_cnav_ephemeris.hpp"
 #include "navref/gnss/gps_lnav_ephemeris.hpp"
 
@@ -16,6 +17,7 @@ struct RinexNavData {
     std::vector<std::string> header_lines;
     std::vector<gnss::GpsLnavEphemeris> gps_lnav;
     std::vector<gnss::GpsCnavEphemeris> gps_cnav;
+    std::vector<gnss::GalileoEphemeris> galileo;
     std::uint64_t skipped_records{0};
 };
 
