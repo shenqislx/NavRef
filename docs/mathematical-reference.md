@@ -881,6 +881,16 @@ In SPP, the state generalizes across all non-empty subsets of `{GPS, Galileo, Be
   $$
   where $\mathbf{q}_{k,i}$ is the Sagnac-rotated ECEF satellite position at reception $t_k$, $\Delta\mathbf{r} = \mathbf{r}_1 - \mathbf{r}_0$ is the 3D antenna displacement in ECEF metres, and $\Delta b = b_1 - b_0$ is the single shared receiver clock-bias increment in metres (constant inter-system biases cancel identically in time differences; integer receiver clock resets such as a $+21\ \mathrm{ms}$ RAWX reset are absorbed cleanly into $\Delta b$ without biasing $\Delta\mathbf{r}$). Gauss-Newton holds $\mathbf{q}_{1,i}$ fixed at the current link's solved transmit epoch ($< 0.1\ \mathrm{mm}$ error for $< 10\ \mathrm{m}$ initial seed error) with exact analytic Jacobian $[-\mathbf{u}_{1,i}^T,\; 1]$, and optional outer Huber-IRLS for unflagged cycle slips (exposing explicit `irls_converged` diagnostics). In Precise mode, per-link `clock_datum_id` / `clock_sources` mismatches and `PreciseClockDiscontinuity` transitions are explicitly excluded via `ClockDiscontinuity`. Returns $\Delta\mathbf{r}$, mean velocity $\bar{\mathbf{v}} = \Delta\mathbf{r} / \Delta t$, $\Delta b$, conditional $4 \times 4$ covariance, explicit exclusions, and propagated `ReceptionTimeStatus` metadata.
 
+#### Phase 1.9b: Chronos two-state bias-drift clock tracker (`ChronosClockTracker`)
+
+`ChronosClockTracker` (`include/navref/core/chronos_clock_tracker.hpp`) maps monotonic unwrapped native sensor ticks $s$ to GPST using a two-state bias-drift Kalman filter $\mathbf{x} = [b,\; d]^T$ over nominal elapsed time $\tau(s) = (s - s_0) / r_{\mathrm{nom}}$ (with caller-supplied $r_{\mathrm{nom}} > 0$):
+$$
+\hat{t}_{\mathrm{anchor}}(s) = t_0 + \tau(s) + b(s), \qquad
+b_{k|k-1} = b_{k-1} + \big(d_{\mathrm{ff}}(\bar{T}) + d_{k-1}\big)\Delta\tau, \qquad
+d_{k|k-1} = d_{k-1},
+$$
+with integrated-Wiener process covariance $Q(\Delta\tau) = q_d \begin{bmatrix} \Delta\tau^3/3 & \Delta\tau^2/2 \\ \Delta\tau^2/2 & \Delta\tau \end{bmatrix} + \mathrm{diag}(q_b\Delta\tau, 0)$ (supporting optional cold-start `warmup_q_multiplier`) and Joseph-form scalar updates ($H = [1, 0]$) from single or multi-anchor-averaged observations (`update_averaged`). Optional linear thermal feedforward (`ThermalFeedforwardModel`, disabled by default) computes $d_{\mathrm{ff}}(T) = r_{\mathrm{nom}} / \big(r_{\mathrm{ref}} + k_T (T - T_{\mathrm{ref}})\big) - 1$. On an explicit `receiver_clock_reset`, `ClockResetMode::BiasOnly` preserves residual drift $d$ while inflating $P_{bb} = \sigma_{b,\mathrm{reset}}^2$, zeroing $P_{bd}$, and incrementing `segment_id`. Physical time-offset calibration (`PhysicalOffsetCalibration`: $t_{\mathrm{phys}} = \hat{t}_{\mathrm{anchor}} + \delta t_{\mathrm{off}}$ with quadrature uncertainty $\sqrt{\sigma_{\mathrm{kf}}^2 + \sigma_{\mathrm{off}}^2}$) is stored separately from the tracked anchor timeline and governed by explicit `ClockSyncStatus::{Unresolved, RelativeRateTracked, PhysicalOffsetCalibrated}`.
+
 
 
 ### Phase 1.6b: GPS code stochastic model and correlated WLS

@@ -18,6 +18,7 @@ add_library(navref_core STATIC
     src/core/version.cpp
     src/core/gnss_time.cpp
     src/core/chronos_clock_mapper.cpp
+    src/core/chronos_clock_tracker.cpp
     src/core/signal_id.cpp
     src/core/nav_state.cpp
     src/math/atlas.cpp
@@ -110,6 +111,7 @@ if(BUILD_TESTING)
     add_executable(navref_tests
         tests/core/smoke_test.cpp
         tests/core/gnss_time_test.cpp
+        tests/core/chronos_clock_tracker_test.cpp
         tests/core/observations_test.cpp
         tests/math/atlas_test.cpp
         tests/math/so3_test.cpp
