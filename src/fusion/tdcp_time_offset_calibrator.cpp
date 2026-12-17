@@ -384,11 +384,18 @@ InitialEskfState resolve_initial_state(
     if (have_static) {
         init.b_g = w_sum / static_cast<double>(static_count);
     } else {
-        /* Fallback to first 1 second of IMU samples for leveling only (no gyro bias subtraction). */
-        const double t_end = imu.t_s.front() + 1.0;
-        for (std::size_t i = 0; i < imu.t_s.size() && imu.t_s[i] <= t_end; ++i) {
-            f_sum += imu.accel[i];
+        /* Fallback to 1 second of IMU samples starting at intervals.front().t0_s for leveling only. */
+        const double t_anchor0 =
+            !intervals.empty()
+                ? std::clamp(intervals.front().t0_s - ref_offset_s, imu.t_s.front(), imu.t_s.back())
+                : imu.t_s.front();
+        const double t_end = std::min(imu.t_s.back(), t_anchor0 + 1.0);
+        auto it = std::lower_bound(imu.t_s.begin(), imu.t_s.end(), t_anchor0);
+        while (it != imu.t_s.end() && *it <= t_end) {
+            const auto idx = static_cast<std::size_t>(it - imu.t_s.begin());
+            f_sum += imu.accel[idx];
             ++static_count;
+            ++it;
         }
     }
 
@@ -896,10 +903,35 @@ bool fit_local_quadratic(
         return false;
     }
     const double dx_opt = -coeff(1) / (2.0 * coeff(0));
-    const double step_guard = xs[best_idx + 1] - xs[best_idx - 1];
-    out_opt = x0 + std::clamp(dx_opt, -step_guard, step_guard);
+    out_opt = std::clamp(x0 + dx_opt, xs[best_idx - 1], xs[best_idx + 1]);
     out_curvature = 2.0 * coeff(0);
     return std::isfinite(out_opt) && std::isfinite(out_curvature) && out_curvature > 0.0;
+}
+
+/**
+ * @brief Build a strictly increasing uniform grid covering both exact endpoints [lo, hi].
+ * @param lo Lower endpoint in seconds.
+ * @param hi Upper endpoint in seconds (must exceed lo).
+ * @param target_step Nominal step spacing in seconds.
+ * @return Vector of at least 3 uniformly spaced offsets starting at lo and ending at hi.
+ */
+std::vector<double> make_uniform_grid(double lo, double hi, double target_step) {
+    const double span = hi - lo;
+    const auto segments = std::max<std::size_t>(
+        2, static_cast<std::size_t>(std::ceil((span / target_step) - 1e-9)));
+    const std::size_t count = segments + 1;
+    std::vector<double> grid;
+    grid.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i == 0) {
+            grid.push_back(lo);
+        } else if (i + 1 == count) {
+            grid.push_back(hi);
+        } else {
+            grid.push_back(lo + span * (static_cast<double>(i) / static_cast<double>(segments)));
+        }
+    }
+    return grid;
 }
 
 /**
@@ -989,6 +1021,7 @@ std::optional<TdcpCalibrationInterval> make_tdcp_calibration_interval(
  * @return True if all bounds, noise densities, priors and identifiability gates are valid.
  */
 bool valid_tdcp_time_offset_policy(const TdcpTimeOffsetPolicy& policy) noexcept {
+    constexpr double kMaxGridSegments = 10000.0;
     const bool valid_w = policy.weighting == CalibrationWeighting::StudentT ||
                          policy.weighting == CalibrationWeighting::SmoothHuber;
     const bool valid_q = !policy.initial_attitude_body_to_ned ||
@@ -996,14 +1029,21 @@ bool valid_tdcp_time_offset_policy(const TdcpTimeOffsetPolicy& policy) noexcept 
                           policy.initial_attitude_body_to_ned->norm() > 1e-6);
     const bool valid_win = !policy.evaluation_start_time || !policy.evaluation_end_time ||
                            (*policy.evaluation_end_time > *policy.evaluation_start_time);
-    return valid_w && valid_q && valid_win &&
+    const double span = policy.max_offset_s - policy.min_offset_s;
+    const bool valid_grid =
+        std::isfinite(policy.min_offset_s) && std::isfinite(policy.max_offset_s) &&
+        std::isfinite(span) && span > 0.0 &&
+        std::isfinite(policy.coarse_step_s) && policy.coarse_step_s > 0.0 &&
+        std::isfinite(policy.fine_half_window_s) && policy.fine_half_window_s > 0.0 &&
+        std::isfinite(policy.fine_step_s) && policy.fine_step_s > 0.0 &&
+        policy.fine_step_s <= policy.coarse_step_s &&
+        span >= 2.0 * policy.coarse_step_s - 1e-12 &&
+        policy.fine_half_window_s >= policy.fine_step_s - 1e-12 &&
+        (span / policy.coarse_step_s) <= kMaxGridSegments &&
+        ((2.0 * policy.fine_half_window_s) / policy.fine_step_s) <= kMaxGridSegments;
+    const bool valid_boot = policy.bootstrap_samples == 0 || policy.bootstrap_samples >= 2;
+    return valid_w && valid_q && valid_win && valid_grid && valid_boot &&
            std::isfinite(policy.gravity_mps2) && policy.gravity_mps2 > 0.0 &&
-           std::isfinite(policy.min_offset_s) && std::isfinite(policy.max_offset_s) &&
-           policy.max_offset_s > policy.min_offset_s &&
-           std::isfinite(policy.coarse_step_s) && policy.coarse_step_s > 0.0 &&
-           std::isfinite(policy.fine_half_window_s) && policy.fine_half_window_s > 0.0 &&
-           std::isfinite(policy.fine_step_s) && policy.fine_step_s > 0.0 &&
-           policy.fine_step_s <= policy.coarse_step_s &&
            std::isfinite(policy.gyro_noise_radps_per_sqrt_hz) &&
            policy.gyro_noise_radps_per_sqrt_hz > 0.0 &&
            std::isfinite(policy.accel_noise_mps2_per_sqrt_hz) &&
@@ -1106,16 +1146,15 @@ TdcpTimeOffsetCalibrationResult calibrate_tdcp_time_offset(
     const double mid_offset = 0.5 * (policy.min_offset_s + policy.max_offset_s);
     const InitialEskfState init = resolve_initial_state(imu, intervals, mid_offset, policy);
 
-    /* Stage 1: Coarse profile sweep across [min_offset_s, max_offset_s]. */
-    const auto n_coarse = static_cast<std::size_t>(
-        std::floor((policy.max_offset_s - policy.min_offset_s) / policy.coarse_step_s + 1e-9)) + 1;
-    result.coarse_profile.reserve(n_coarse);
+    /* Stage 1: Coarse uniform profile sweep covering exact [min_offset_s, max_offset_s]. */
+    const std::vector<double> coarse_grid =
+        make_uniform_grid(policy.min_offset_s, policy.max_offset_s, policy.coarse_step_s);
+    result.coarse_profile.reserve(coarse_grid.size());
     std::size_t best_coarse = 0;
     double best_coarse_nll = std::numeric_limits<double>::infinity();
 
-    for (std::size_t i = 0; i < n_coarse; ++i) {
-        const double dt = std::min(
-            policy.max_offset_s, policy.min_offset_s + static_cast<double>(i) * policy.coarse_step_s);
+    for (std::size_t i = 0; i < coarse_grid.size(); ++i) {
+        const double dt = coarse_grid[i];
         const auto ev = run_eskf_pass(imu, intervals, init, dt, policy);
         if (!ev) {
             result.status = TimeOffsetCalibrationStatus::NumericalFailure;
@@ -1138,17 +1177,15 @@ TdcpTimeOffsetCalibrationResult calibrate_tdcp_time_offset(
         return result;
     }
 
-    /* Stage 2: Fine profile sweep around coarse minimum, collecting per-epoch NLL matrix for bootstrap. */
+    /* Stage 2: Fine uniform profile sweep around coarse minimum, collecting per-epoch NLL matrix. */
     const double coarse_opt = result.coarse_profile[best_coarse].offset_s;
     const double fine_lo = std::max(policy.min_offset_s, coarse_opt - policy.fine_half_window_s);
     const double fine_hi = std::min(policy.max_offset_s, coarse_opt + policy.fine_half_window_s);
-    const auto n_fine = static_cast<std::size_t>(
-        std::floor((fine_hi - fine_lo) / policy.fine_step_s + 1e-9)) + 1;
+    const std::vector<double> fine_xs = make_uniform_grid(fine_lo, fine_hi, policy.fine_step_s);
+    const std::size_t n_fine = fine_xs.size();
 
     result.fine_profile.reserve(n_fine);
-    std::vector<double> fine_xs;
     std::vector<double> fine_ys;
-    fine_xs.reserve(n_fine);
     fine_ys.reserve(n_fine);
     std::vector<double> epoch_nll_matrix;
     epoch_nll_matrix.reserve(n_fine * eval_count);
@@ -1158,7 +1195,7 @@ TdcpTimeOffsetCalibrationResult calibrate_tdcp_time_offset(
     std::vector<double> row_nlls;
 
     for (std::size_t i = 0; i < n_fine; ++i) {
-        const double dt = std::min(fine_hi, fine_lo + static_cast<double>(i) * policy.fine_step_s);
+        const double dt = fine_xs[i];
         const auto ev = run_eskf_pass(imu, intervals, init, dt, policy, &row_nlls);
         if (!ev || row_nlls.size() != eval_count) {
             result.status = TimeOffsetCalibrationStatus::NumericalFailure;
@@ -1169,7 +1206,6 @@ TdcpTimeOffsetCalibrationResult calibrate_tdcp_time_offset(
             ev->horizontal_median_m, ev->horizontal_rms_m, ev->final_lever_arm_body_m};
         result.fine_profile.push_back(pt);
         const double obj = primary_nll(pt, policy.weighting);
-        fine_xs.push_back(dt);
         fine_ys.push_back(obj);
         epoch_nll_matrix.insert(epoch_nll_matrix.end(), row_nlls.begin(), row_nlls.end());
         if (obj < best_fine_nll) {

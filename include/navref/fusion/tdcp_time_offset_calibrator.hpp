@@ -159,8 +159,8 @@ struct TdcpTimeOffsetCalibrationResult {
 
 /**
  * @brief Compute WGS-84 Somigliana normal gravity with free-air altitude correction.
- * @param latitude_rad Geodetic latitude in radians.
- * @param ellipsoidal_height_m Ellipsoidal height in metres.
+ * @param latitude_rad Finite geodetic latitude in radians.
+ * @param ellipsoidal_height_m Finite ellipsoidal height in metres.
  * @return Local normal gravity magnitude in m/s^2.
  */
 [[nodiscard]] double normal_gravity_mps2(

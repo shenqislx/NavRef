@@ -145,6 +145,22 @@ TEST(TdcpTimeOffsetCalibrator, PolicyValidationAndGravityHelpers) {
     bad_dof.student_t_dof = 0.0;
     EXPECT_FALSE(valid_tdcp_time_offset_policy(bad_dof));
 
+    TdcpTimeOffsetPolicy bad_coarse = p;
+    bad_coarse.min_offset_s = 0.0;
+    bad_coarse.max_offset_s = 0.05;
+    bad_coarse.coarse_step_s = 0.04; /* Span < 2 * coarse_step_s -> cannot have interior minimum. */
+    EXPECT_FALSE(valid_tdcp_time_offset_policy(bad_coarse));
+
+    TdcpTimeOffsetPolicy bad_huge = p;
+    bad_huge.coarse_step_s = 1e-6; /* Exceeds maximum grid segment bound. */
+    EXPECT_FALSE(valid_tdcp_time_offset_policy(bad_huge));
+
+    TdcpTimeOffsetPolicy bad_boot = p;
+    bad_boot.bootstrap_samples = 1;
+    EXPECT_FALSE(valid_tdcp_time_offset_policy(bad_boot));
+    bad_boot.bootstrap_samples = 0;
+    EXPECT_TRUE(valid_tdcp_time_offset_policy(bad_boot));
+
     /* WGS-84 normal gravity reference values at equator, 45 deg, pole and 1 km height. */
     EXPECT_NEAR(normal_gravity_mps2(0.0, 0.0), 9.7803253, 1e-6);
     EXPECT_NEAR(normal_gravity_mps2(45.0 * kPi / 180.0, 0.0), 9.8061978, 1e-6);
@@ -214,6 +230,16 @@ TEST(TdcpTimeOffsetCalibrator, SyntheticRoadManeuverRecoversExactOffsetAndShiftI
     EXPECT_LT(res.profile_sigma_s, 0.02);
     ASSERT_TRUE(res.optimal_evaluation);
     EXPECT_LT(res.optimal_evaluation->horizontal_median_m, 0.015);
+    /* Coarse grid covers exact lower and upper bounds even when span / step is non-integer. */
+    ASSERT_GE(res.coarse_profile.size(), 3u);
+    EXPECT_DOUBLE_EQ(res.coarse_profile.front().offset_s, policy.min_offset_s);
+    EXPECT_DOUBLE_EQ(res.coarse_profile.back().offset_s, policy.max_offset_s);
+
+    /* Direct single-point API agrees closely with optimal_evaluation. */
+    const auto direct_eval = evaluate_tdcp_eskf_offset(ds.imu, ds.tdcp, res.optimal_offset_s, policy);
+    ASSERT_TRUE(direct_eval);
+    EXPECT_EQ(direct_eval->evaluated_intervals, res.optimal_evaluation->evaluated_intervals);
+    EXPECT_LT(direct_eval->horizontal_median_m, 0.015);
 
     /* Synthetic shift invariance: shifting IMU anchor times by -37.5 ms must shift offset by +37.5 ms. */
     constexpr double kInjectedShiftS = 0.0375;
@@ -292,11 +318,16 @@ TEST(TdcpTimeOffsetCalibrator, ContinuousWeightingResistsOutliersSmoothly) {
     }
     EXPECT_LT(max_abs_second_diff, 5.0);
 
-    /* Also verify SmoothHuber weighting recovers the same offset accurately. */
+    /* Also verify SmoothHuber weighting with bootstrap_samples == 0 recovers the same offset accurately. */
     policy.weighting = CalibrationWeighting::SmoothHuber;
+    policy.bootstrap_samples = 0;
     const auto res_h = calibrate_tdcp_time_offset(ds.imu, corrupted_tdcp, policy);
     ASSERT_EQ(res_h.status, TimeOffsetCalibrationStatus::Success);
     EXPECT_NEAR(res_h.optimal_offset_s, kTrueOffsetS, 0.0025);
+    EXPECT_DOUBLE_EQ(res_h.bootstrap_sigma_s, 0.0);
+    const auto cal_h = res_h.to_physical_offset_calibration("huber-no-boot");
+    ASSERT_TRUE(cal_h);
+    EXPECT_DOUBLE_EQ(cal_h->sigma_s, res_h.profile_sigma_s);
 }
 
 /**
