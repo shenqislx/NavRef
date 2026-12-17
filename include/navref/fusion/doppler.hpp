@@ -1,6 +1,7 @@
 #pragma once
 
 #include "navref/estimation/wls.hpp"
+#include "navref/fusion/robust_weighting.hpp"
 #include "navref/gnss/epoch_products.hpp"
 #include "navref/gnss/doppler_noise.hpp"
 
@@ -23,6 +24,7 @@ using DopplerPathEvaluator = std::function<std::optional<DopplerPathTerms>(const
 struct DopplerPolicy {
     estimation::WlsPolicy wls;
     gnss::DopplerNoisePolicy noise;
+    RobustWeightingPolicy robust;
 };
 /** Caller-supplied total independent range-rate standard deviation, in m/s.
  * Raw receiver tracking sigma alone is not a calibrated total error budget. */
@@ -52,6 +54,7 @@ struct DopplerRow {
     SignalId signal;
     double residual_mps;
     double sigma_mps;
+    double weight{1.0};
 };
 
 struct DopplerSolution {
@@ -73,6 +76,9 @@ struct DopplerSolution {
      * ClockCorrectedPhysicalGpst in sequential position/velocity, and
      * UnrefinedEpochTag for standalone velocity solves. */
     gnss::ReceptionTimeStatus reception_time_status{gnss::ReceptionTimeStatus::UnrefinedEpochTag};
+    std::size_t irls_iterations{0};
+    std::size_t downweighted_count{0};
+    bool irls_converged{true};
 };
 
 struct DopplerResult {
@@ -84,6 +90,13 @@ struct DopplerResult {
     std::vector<DopplerNoiseDiagnostic> noise_diagnostics;
     std::vector<gnss::DopplerNoiseTerms> accepted_noise;
 };
+
+/**
+ * @brief Validate a Doppler velocity policy including WLS, noise and robust weighting fields.
+ * @param policy Doppler policy.
+ * @return True if all policy parameters are valid.
+ */
+[[nodiscard]] bool valid_doppler_policy(const DopplerPolicy& policy) noexcept;
 
 /** @brief Convert receiver-reported Doppler tracking sigma in Hz to range-rate sigma in m/s.
  * @param link Product-available observation link.

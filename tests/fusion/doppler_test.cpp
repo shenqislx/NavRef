@@ -394,5 +394,96 @@ TEST(Doppler, IonosphereRateAdapter) {
     EXPECT_EQ(budget.terms->iono_rate_sigma_mps,0.02);
 }
 
+/**
+ * @brief Huber-IRLS downweights a large multipath Doppler outlier while preserving exact velocity and clock drift.
+ */
+TEST(Doppler, RobustHuberDownweightsOutlier) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double drift=-12.5;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<10;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.62*i;
+        e.omega0_rad+=0.63*i;
+        e.source_line=i+1;
+        const auto g=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(g.geometry);
+        auto r=code(SignalId::GpsL1Ca);r.required={false,false,true};
+        r.observation.satellite=e.satellite;
+        const auto z=predict_gps_observation(*g.geometry,r.observation,{0.0,drift},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(z.range_rate.value);
+        double rate=z.range_rate.value->predicted;
+        if(i==0) rate+=18.0; /* Inject 18 m/s urban multipath Doppler outlier. */
+        r.observation.doppler_hz.value=-rate/ *wavelength_m(SignalId::GpsL1Ca);
+        r.observation.doppler_hz.standard_deviation=0.1;
+        records.push_back(e);requests.push_back(r);
+    }
+    const auto path=[](const EpochProductLink&){return std::optional<PathCorrections>(corrections());};
+    const auto sigma=[](const EpochProductLink&){return 0.05;};
+    auto seed=antenna_states();seed.broadcast->velocity_ecef_mps.setZero();
+
+    /* Plain L2 WLS is strongly corrupted by the 18 m/s outlier. */
+    EpochProductSelector s_l2(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    const auto l2=fusion::solve_doppler_velocity_epoch(s_l2,t,t,seed,requests,path,sigma);
+    ASSERT_EQ(l2.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(l2.solution);
+    EXPECT_GT((l2.solution->velocity_ecef_mps-truth.velocity_ecef_mps).norm(),1.0);
+    EXPECT_EQ(l2.solution->irls_iterations,0u);
+    EXPECT_EQ(l2.solution->downweighted_count,0u);
+
+    /* Explicit Huber-IRLS suppresses the outlier (>15x error reduction vs L2) and recovers truth. */
+    fusion::DopplerPolicy robust_policy;
+    robust_policy.robust.method=fusion::RobustWeighting::Huber;
+    robust_policy.robust.huber_threshold=2.0;
+    robust_policy.robust.max_iterations=12;
+    robust_policy.robust.min_weight=1e-6;
+    EpochProductSelector s_huber(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    const auto huber=fusion::solve_doppler_velocity_epoch(s_huber,t,t,seed,requests,path,sigma,robust_policy);
+    ASSERT_EQ(huber.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(huber.solution);
+    const double l2_err=(l2.solution->velocity_ecef_mps-truth.velocity_ecef_mps).norm();
+    const double huber_err=(huber.solution->velocity_ecef_mps-truth.velocity_ecef_mps).norm();
+    EXPECT_LT(huber_err,0.10);
+    EXPECT_LT(huber_err,0.06*l2_err);
+    EXPECT_NEAR(huber.solution->clock_drift_mps,drift,0.10);
+    EXPECT_GE(huber.solution->irls_iterations,1u);
+    EXPECT_EQ(huber.solution->downweighted_count,1u);
+    EXPECT_TRUE(huber.solution->irls_converged);
+    EXPECT_LT(huber.solution->rows[0].weight,0.02);
+    for(std::size_t i=1;i<huber.solution->rows.size();++i) {
+        EXPECT_DOUBLE_EQ(huber.solution->rows[i].weight,1.0);
+    }
+
+    /* Nonfinite normalized residuals map to min_weight rather than full weight 1.0. */
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(2.0, 2.0, 1e-4), 1.0);
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(4.0, 2.0, 1e-4), 0.5);
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(std::numeric_limits<double>::infinity(), 2.0, 1e-4), 1e-4);
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(-std::numeric_limits<double>::infinity(), 2.0, 1e-4), 1e-4);
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(std::numeric_limits<double>::quiet_NaN(), 2.0, 1e-4), 1e-4);
+
+    /* Hitting max_iterations before step_tolerance reports irls_converged == false. */
+    auto tight_budget=robust_policy;
+    tight_budget.robust.max_iterations=1;
+    tight_budget.robust.step_tolerance=1e-9;
+    EpochProductSelector s_tight(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    const auto nonconv=fusion::solve_doppler_velocity_epoch(s_tight,t,t,seed,requests,path,sigma,tight_budget);
+    ASSERT_EQ(nonconv.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(nonconv.solution);
+    EXPECT_FALSE(nonconv.solution->irls_converged);
+
+    /* Invalid robust policy fails before epoch consumption. */
+    fusion::DopplerPolicy bad_robust=robust_policy;
+    bad_robust.robust.huber_threshold=0.0;
+    EXPECT_FALSE(fusion::valid_doppler_policy(bad_robust));
+    EpochProductSelector s_bad(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    const auto bad=fusion::solve_doppler_velocity_epoch(s_bad,t,t,seed,requests,path,sigma,bad_robust);
+    EXPECT_EQ(bad.status,fusion::DopplerStatus::InvalidInput);
+    EXPECT_FALSE(bad.selection);
+}
+
 }
 }

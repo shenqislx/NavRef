@@ -33,6 +33,17 @@ DopplerStatus translate(estimation::WlsStatus status) {
 
 }
 
+/**
+ * @brief Validate a Doppler velocity policy including WLS, noise and robust weighting fields.
+ * @param policy Doppler policy.
+ * @return True if all policy parameters are valid.
+ */
+bool valid_doppler_policy(const DopplerPolicy& policy) noexcept {
+    return estimation::valid_wls_policy(policy.wls) &&
+           gnss::valid_doppler_noise_policy(policy.noise) &&
+           valid_robust_weighting_policy(policy.robust);
+}
+
 /** @brief Convert the receiver-reported tracking sigma, not a full error budget.
  * @param link Selected observation. @return Positive range-rate sigma or absence. */
 std::optional<double> raw_doppler_sigma(const gnss::EpochProductLink& link) {
@@ -52,7 +63,7 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
     const DopplerPathEvaluator& path,const BudgetEvaluator& noise,
     const DopplerPolicy& policy) {
     DopplerResult result;
-    if(!path || !noise || !estimation::valid_wls_policy(policy.wls) || !gnss::valid_doppler_noise_policy(policy.noise) || plan.links().empty()) return result;
+    if(!path || !noise || !valid_doppler_policy(policy) || plan.links().empty()) return result;
     const auto& seed=kinematics(plan.links().front());
     const auto capacity=static_cast<Eigen::Index>(plan.links().size());
     Eigen::MatrixXd H(capacity,4);
@@ -111,24 +122,71 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
     H.conservativeResize(n,4);
     residual.conservativeResize(n);
     sigma.conservativeResize(n);
-    result.linear_diagnostics=estimation::solve_wls(H,residual,sigma,policy.wls);
-    const auto& fit=*result.linear_diagnostics;
-    result.status=translate(fit.status);
-    if(fit.status!=estimation::WlsStatus::Success) return result;
-    if(!fit.increment || !fit.covariance) {
-        result.status=DopplerStatus::NumericalFailure;
-        return result;
+    Eigen::VectorXd weights=Eigen::VectorXd::Ones(n);
+    Eigen::VectorXd effective_sigma=sigma;
+    Eigen::Vector4d delta=Eigen::Vector4d::Zero();
+    std::size_t irls_iterations=0;
+    const bool use_huber=policy.robust.method==RobustWeighting::Huber;
+    bool irls_converged=!use_huber;
+    const std::size_t max_passes=use_huber?(policy.robust.max_iterations+1):1;
+    for(std::size_t pass=0;pass<max_passes;++pass) {
+        result.linear_diagnostics=estimation::solve_wls(H,residual,effective_sigma,policy.wls);
+        const auto& fit=*result.linear_diagnostics;
+        result.status=translate(fit.status);
+        if(fit.status!=estimation::WlsStatus::Success) return result;
+        if(!fit.increment || !fit.covariance) {
+            result.status=DopplerStatus::NumericalFailure;
+            return result;
+        }
+        const Eigen::Vector4d next_delta=*fit.increment;
+        const bool converged=pass>0 &&
+            (next_delta-delta).head<3>().norm()<=policy.robust.step_tolerance &&
+            std::abs(next_delta(3)-delta(3))<=policy.robust.step_tolerance;
+        delta=next_delta;
+        if(!use_huber) break;
+        if(converged) {
+            irls_converged=true;
+            break;
+        }
+        if(pass+1==max_passes) {
+            irls_converged=false;
+            break;
+        }
+        const Eigen::VectorXd trial_post=residual-H*delta;
+        if(!trial_post.allFinite()) {
+            result.status=DopplerStatus::NumericalFailure;
+            return result;
+        }
+        bool any_changed=false;
+        for(Eigen::Index i=0;i<n;++i) {
+            const double w=huber_weight(trial_post(i)/sigma(i),
+                policy.robust.huber_threshold,policy.robust.min_weight);
+            if(std::abs(w-weights(i))>1e-12) any_changed=true;
+            weights(i)=w;
+            effective_sigma(i)=sigma(i)/std::sqrt(w);
+        }
+        if(!any_changed) {
+            irls_converged=true;
+            break;
+        }
+        ++irls_iterations;
     }
-    const Eigen::Vector4d delta=*fit.increment;
+    const auto& fit=*result.linear_diagnostics;
     const Eigen::Vector3d velocity=seed.velocity_ecef_mps+delta.head<3>();
     const Eigen::VectorXd post=residual-H*delta;
-    const double cost=post.cwiseQuotient(sigma).squaredNorm();
+    const double cost=post.cwiseQuotient(effective_sigma).squaredNorm();
     if(!velocity.allFinite() || velocity.stableNorm()>=kSpeedOfLightMps*0.01 ||
         !post.allFinite() || !std::isfinite(cost)) {
         result.status=DopplerStatus::NumericalFailure;
         return result;
     }
-    for(Eigen::Index i=0;i<n;++i) rows[static_cast<std::size_t>(i)].residual_mps=post(i);
+    std::size_t downweighted_count=0;
+    for(Eigen::Index i=0;i<n;++i) {
+        auto& row=rows[static_cast<std::size_t>(i)];
+        row.residual_mps=post(i);
+        row.weight=weights(i);
+        if(weights(i)<1.0) ++downweighted_count;
+    }
     const auto* precise=std::get_if<gnss::PreciseLinkGeometry>(&plan.links().front().geometry);
     if(precise && !precise->link.context) {
         result.status=DopplerStatus::InvalidInput;
@@ -146,7 +204,8 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
         gnss::broadcast_clock_datum(has_gps,has_galileo,has_beidou);
     result.solution=DopplerSolution{seed.position_ecef_m,velocity,delta(3),*fit.covariance,
         plan.mode(),frame,datum,plan.reception_time(),
-        std::move(rows),cost,n-4,plan.epoch_time(),plan.reception_time_status()};
+        std::move(rows),cost,n-4,plan.epoch_time(),plan.reception_time_status(),
+        irls_iterations,downweighted_count,irls_converged};
     return result;
 }
 
@@ -159,7 +218,7 @@ static DopplerResult solve_epoch_impl(gnss::EpochProductSelector& selector,GnssT
     GnssTime available_at,const gnss::EpochAntennaKinematics& antenna,
     const std::vector<gnss::EpochLinkRequest>& requests,const DopplerPathEvaluator& path,
     const BudgetEvaluator& noise,const DopplerPolicy& policy) {
-    if(!path || !noise || !estimation::valid_wls_policy(policy.wls) || !gnss::valid_doppler_noise_policy(policy.noise)) return {};
+    if(!path || !noise || !valid_doppler_policy(policy)) return {};
     auto doppler_requests=requests;
     for(auto& r:doppler_requests) r.required={false,false,r.required.doppler};
     auto selection=selector.begin_epoch(reception,available_at,antenna,doppler_requests);
