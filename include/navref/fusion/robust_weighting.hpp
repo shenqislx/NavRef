@@ -43,12 +43,16 @@ struct RobustWeightingPolicy {
  * @param normalized_residual Absolute residual divided by prior sigma, |r| / sigma.
  * @param threshold Positive Huber transition threshold k.
  * @param min_weight Positive lower bound in (0, 1].
- * @return Weight in [min_weight, 1.0], continuous across normalized_residual == threshold.
+ * @return Weight in [min_weight, 1.0], continuous across normalized_residual == threshold;
+ * nonfinite inputs return min_weight.
  */
 [[nodiscard]] inline double huber_weight(
     double normalized_residual, double threshold, double min_weight) noexcept {
     const double u = std::abs(normalized_residual);
-    if (!std::isfinite(u) || u <= threshold) {
+    if (!std::isfinite(u)) {
+        return min_weight;
+    }
+    if (u <= threshold) {
         return 1.0;
     }
     return std::max(min_weight, threshold / u);

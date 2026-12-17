@@ -264,6 +264,7 @@ TEST(Tdcp, QualityControlExclusionsAndHuberSlipResilience) {
     EXPECT_NEAR(huber.solution->clock_bias_change_m, 2.5, 0.04);
     EXPECT_GE(huber.solution->irls_iterations, 1u);
     EXPECT_EQ(huber.solution->downweighted_count, 1u);
+    EXPECT_TRUE(huber.solution->irls_converged);
 
     /* 3. Invalid time step and invalid policy fail cleanly. */
     const auto same_epoch = fusion::solve_tdcp_displacement(*s0.context, *s0.context, path);
@@ -273,6 +274,235 @@ TEST(Tdcp, QualityControlExclusionsAndHuberSlipResilience) {
     EXPECT_FALSE(fusion::valid_tdcp_policy(bad_policy));
     EXPECT_EQ(fusion::solve_tdcp_displacement(*s0.context, *s1.context, path, bad_policy).status,
               fusion::TdcpStatus::InvalidInput);
+}
+
+/**
+ * @brief Verify nonzero tropospheric, ionospheric (with -gamma_i scaling across L1/L5/B1I) and other_phase differences.
+ */
+TEST(Tdcp, NonzeroAtmosphericDifferencesAndMultiFrequencyScaling) {
+    const auto truth0 = receiver();
+    const Eigen::Vector3d true_disp(3.2, -6.1, 1.4);
+    auto truth1 = truth0;
+    truth1.position_ecef_m += true_disp;
+    const auto t0 = at(150);
+    const auto t1 = t0.add_ns(1000000000LL);
+    const auto rx_geo = atlas::ecef_to_geodetic(truth0.position_ecef_m);
+
+    const auto make_corr = [&](GnssTime epoch, SatelliteId sat) {
+        PathCorrections c = corrections();
+        const double scale = 1.0 + 0.1 * static_cast<double>(sat.number % 5);
+        if (epoch == t1) {
+            *c.troposphere_m += 0.08 * scale;
+            *c.ionosphere_l1_m += 0.15 * scale;
+            c.other_phase_m -= 0.03 * scale;
+        }
+        return c;
+    };
+
+    std::vector<GpsLnavEphemeris> gps_records;
+    std::vector<GpsCnavEphemeris> cnav_records;
+    std::vector<BeidouEphemeris> bds_records;
+    std::vector<EpochLinkRequest> reqs0, reqs1;
+
+    for (int i = 0; i < 32 && gps_records.size() < 6u; ++i) {
+        auto e = broadcast_record();
+        e.satellite.number = static_cast<decltype(e.satellite.number)>(i + 1);
+        e.m0_rad += 0.91 * i;
+        e.omega0_rad += 0.51 * i;
+        e.source_line = static_cast<std::uint64_t>(i + 1);
+        const auto g0 = solve_gps_geometry(e, t0, truth0);
+        ASSERT_TRUE(g0.geometry);
+        if (look_angles(rx_geo, g0.geometry->line_of_sight_ecef).elevation_rad < 0.22) continue;
+        gps_records.push_back(e);
+        const SignalId sig = (gps_records.size() % 2 == 0) ? SignalId::GpsL5Q : SignalId::GpsL1Ca;
+        const auto lam = wavelength_m(sig);
+        ASSERT_TRUE(lam);
+        const auto g1 = solve_gps_geometry(e, t1, truth1);
+        ASSERT_TRUE(g1.geometry);
+        auto r0 = code(sig); r0.required = {false, true, false}; r0.observation.satellite = e.satellite;
+        r0.observation.tracking.half_cycle_resolved = true; r0.observation.tracking.cycle_slip = false;
+        auto r1 = r0;
+        const auto p0 = predict_gps_observation(*g0.geometry, r0.observation, {10.0},
+            make_corr(t0, e.satellite), SignalHealth::Healthy, std::nullopt, 40000.0);
+        const auto p1 = predict_gps_observation(*g1.geometry, r1.observation, {11.2},
+            make_corr(t1, e.satellite), SignalHealth::Healthy, std::nullopt, 40000.0);
+        ASSERT_TRUE(p0.carrier_phase.value && p1.carrier_phase.value);
+        r0.observation.carrier_phase_cycles.value = p0.carrier_phase.value->predicted / (*lam);
+        r0.observation.carrier_phase_cycles.status = MeasurementStatus::Valid;
+        r1.observation.carrier_phase_cycles.value = p1.carrier_phase.value->predicted / (*lam);
+        r1.observation.carrier_phase_cycles.status = MeasurementStatus::Valid;
+        reqs0.push_back(r0);
+        reqs1.push_back(r1);
+    }
+    for (int i = 0; i < 30 && bds_records.size() < 4u; ++i) {
+        const auto ep_bdt = at(0);
+        const auto ep_gpst = ep_bdt.add_ns(kBdtToGpstOffsetNs);
+        const BeidouEphemeris e{{Constellation::Beidou, static_cast<std::uint16_t>(19 + i)},
+            ep_gpst, ep_gpst, ep_bdt.week_tow().week - kBdtWeekOffset,
+            static_cast<double>(ep_bdt.week_tow().tow_ns) / 1e9,
+            1.1e-4, 1.5e-12, 0.0, 1, 0.0, 0.0, 0.15 + 0.83 * i, 0.0, 1.0e-3, 0.0,
+            5282.6, 0.0, 0.55 + 0.52 * i, 0.0, 0.96, 0.0, 0.5, 0.0, 0.0,
+            2.0, 0, 3.5e-9, -2.0e-9, 1, 0.0, ep_gpst, "bds", static_cast<std::uint64_t>(200 + i)};
+        const auto g0 = solve_gps_geometry(e, t0, truth0);
+        ASSERT_TRUE(g0.geometry);
+        if (look_angles(rx_geo, g0.geometry->line_of_sight_ecef).elevation_rad < 0.22) continue;
+        bds_records.push_back(e);
+        const auto lam = wavelength_m(SignalId::BeidouB1I);
+        ASSERT_TRUE(lam);
+        const auto g1 = solve_gps_geometry(e, t1, truth1);
+        ASSERT_TRUE(g1.geometry);
+        auto r0 = code(SignalId::BeidouB1I); r0.required = {false, true, false}; r0.observation.satellite = e.satellite;
+        r0.observation.tracking.half_cycle_resolved = true; r0.observation.tracking.cycle_slip = false;
+        auto r1 = r0;
+        const auto p0 = predict_gps_observation(*g0.geometry, r0.observation, {10.0},
+            make_corr(t0, e.satellite), SignalHealth::Healthy, std::nullopt, 60000.0);
+        const auto p1 = predict_gps_observation(*g1.geometry, r1.observation, {11.2},
+            make_corr(t1, e.satellite), SignalHealth::Healthy, std::nullopt, 60000.0);
+        ASSERT_TRUE(p0.carrier_phase.value && p1.carrier_phase.value);
+        r0.observation.carrier_phase_cycles.value = p0.carrier_phase.value->predicted / (*lam);
+        r0.observation.carrier_phase_cycles.status = MeasurementStatus::Valid;
+        r1.observation.carrier_phase_cycles.value = p1.carrier_phase.value->predicted / (*lam);
+        r1.observation.carrier_phase_cycles.status = MeasurementStatus::Valid;
+        reqs0.push_back(r0);
+        reqs1.push_back(r1);
+    }
+
+    EpochProductSelector sel(Oracle(gps_records, cnav_records, {}, bds_records),
+        SignalBiasStore(cnav_records), EpochProductPolicy{}, std::nullopt);
+    auto seed0 = antenna_states(); seed0.precise.reset(); seed0.broadcast = truth0;
+    auto seed1 = seed0; seed1.broadcast->position_ecef_m = truth1.position_ecef_m;
+    const auto s0 = sel.begin_epoch(t0, t0, seed0, reqs0);
+    const auto s1 = sel.begin_epoch(t1, t1, seed1, reqs1);
+    ASSERT_TRUE(s0.context && s1.context);
+
+    /* Exact atmospheric differences recover displacement to < 0.1 mm. */
+    const auto exact_path = [&](const EpochProductLink& link) -> std::optional<PathCorrections> {
+        const auto& g = std::get<GpsSignalGeometry>(link.geometry);
+        return make_corr(g.reception_time, link.request.observation.satellite);
+    };
+    const auto exact = fusion::solve_tdcp_displacement(*s0.context, *s1.context, exact_path);
+    ASSERT_EQ(exact.status, fusion::TdcpStatus::Success);
+    ASSERT_TRUE(exact.solution);
+    EXPECT_LT((exact.solution->displacement_ecef_m - true_disp).norm(), 1e-4);
+    EXPECT_NEAR(exact.solution->clock_bias_change_m, 1.2, 1e-4);
+
+    /* Omitting the atmospheric change biases the solution significantly, confirming active differencing. */
+    const auto frozen_path = [](const EpochProductLink&) {
+        return std::optional<PathCorrections>(corrections());
+    };
+    const auto biased = fusion::solve_tdcp_displacement(*s0.context, *s1.context, frozen_path);
+    ASSERT_EQ(biased.status, fusion::TdcpStatus::Success);
+    ASSERT_TRUE(biased.solution);
+    EXPECT_GT((biased.solution->displacement_ecef_m - true_disp).norm(), 0.05);
+}
+
+/**
+ * @brief Verify Precise SP3+CLK TDCP displacement and explicit exclusion of PreciseClockDiscontinuity links.
+ */
+TEST(Tdcp, PreciseModeAndClockDiscontinuityExclusion) {
+    const auto truth0 = receiver();
+    const Eigen::Vector3d true_disp(2.5, -3.5, 1.2);
+    auto truth1 = truth0;
+    truth1.position_ecef_m += true_disp;
+    const auto t0 = at(148);
+    const auto t1 = at(152);
+
+    /* Six above-horizon synthetic GPS satellites around receiver's local zenith. */
+    const auto geo = atlas::ecef_to_geodetic(truth0.position_ecef_m);
+    const Eigen::Matrix3d R_ne = atlas::rotation_ecef_to_ned(geo).transpose();
+    const std::array<Eigen::Vector3d, 6> ned_dirs{{
+        Eigen::Vector3d(0.6, 0.0, -0.8), Eigen::Vector3d(-0.6, 0.0, -0.8),
+        Eigen::Vector3d(0.0, 0.6, -0.8), Eigen::Vector3d(0.0, -0.6, -0.8),
+        Eigen::Vector3d(0.4, 0.4, -0.824621125), Eigen::Vector3d(-0.4, -0.4, -0.824621125)}};
+
+    Sp3Data orbit{"sp3", "IGS20", "COD", 30, {}, {}, "FIT", {}};
+    ClockData clk{"clk", false, {}, {}};
+    BiasSinexData bia{};
+    bia.source_id = "bia"; bia.agency = "COD"; bia.mode = BiasMode::Absolute; bia.time_system = "G";
+    bia.gps_clock_reference = std::make_pair(std::string("C1W"), std::string("C2W"));
+
+    std::vector<EpochLinkRequest> reqs0, reqs1;
+    for (std::size_t i = 0; i < ned_dirs.size(); ++i) {
+        const SatelliteId sat{Constellation::Gps, static_cast<std::uint16_t>(i + 1)};
+        const Eigen::Vector3d pos = truth0.position_ecef_m + (R_ne * ned_dirs[i].normalized()) * 22000000.0;
+        for (int j = 0; j <= 12; ++j) {
+            const auto tj = at(j * 30);
+            orbit.satellites[sat].push_back({tj, pos, false, false, false, "sp3"});
+            if (i != 0) {
+                clk.satellites[sat].push_back({tj, 2e-4, {}, "clk"});
+            }
+        }
+        if (i == 0) {
+            /* Sat 1 has a 2e-7 s (60 m) precise clock step at t = 150 s between t0=148 and t1=152,
+             * so EpochProductSelector emits PreciseClockDiscontinuity at t1. */
+            for (int sec = 140; sec <= 160; sec += 2) {
+                clk.satellites[sat].push_back({at(sec), 2e-4 + (sec >= 150 ? 2e-7 : 0.0), {}, "clk"});
+            }
+        }
+        for (auto rec : {osb("C1W", 0, {}, 3 * i + 1), osb("C2W", 0, {}, 3 * i + 2),
+                         osb("C1C", 1.0, {}, 3 * i + 3)}) {
+            rec.satellite = sat; rec.svn = "G" + std::to_string(100 + i);
+            bia.records.push_back(rec);
+        }
+        auto r0 = code(SignalId::GpsL1Ca); r0.required = {false, true, false}; r0.observation.satellite = sat;
+        r0.observation.tracking.half_cycle_resolved = true; r0.observation.tracking.cycle_slip = false;
+        auto r1 = r0;
+        const auto lam = wavelength_m(SignalId::GpsL1Ca);
+        ASSERT_TRUE(lam);
+        const double sv_clk0 = 2e-4;
+        const double sv_clk1 = (i == 0) ? (2e-4 + 2e-7) : 2e-4;
+        const double phi0 = static_range(pos, truth0.position_ecef_m) + 100.0 - kSpeedOfLightMps * sv_clk0 +
+            2.4 - 5.0 + 0.3 + (*lam) * 10000.0;
+        /* Add a 10 m clock step artifact on sat 1 to confirm it would poison L2 if not excluded. */
+        const double phi1 = static_range(pos, truth1.position_ecef_m) + 103.0 - kSpeedOfLightMps * sv_clk1 +
+            2.4 - 5.0 + 0.3 + (*lam) * 10000.0 + (i == 0 ? 10.0 : 0.0);
+        r0.observation.carrier_phase_cycles.value = phi0 / (*lam);
+        r0.observation.carrier_phase_cycles.status = MeasurementStatus::Valid;
+        r1.observation.carrier_phase_cycles.value = phi1 / (*lam);
+        r1.observation.carrier_phase_cycles.status = MeasurementStatus::Valid;
+        reqs0.push_back(r0);
+        reqs1.push_back(r1);
+    }
+
+    PreciseInterpolationPolicy ip; ip.orbit_nodes = 9; ip.rotate_orbit_nodes = false;
+    auto model = binding();
+    model.orbit_reference = OrbitReference::AntennaPhaseCenter;
+    model.native_apc_signal = SignalId::GpsL1Ca;
+    model.periodic_relativity = PeriodicRelativity::Included;
+    model.antenna_model_id.clear();
+    PreciseProductBundle b{PreciseProducts({orbit}, {clk}, ip, {"test", false, datum()}),
+        PreciseBiasStore(std::move(bia), {"test-if", {"clk"}, "C1W", "C2W", 0.2, "COD-test"}),
+        model, {}};
+    auto sel = selector(ProductMode::Precise, std::move(b));
+
+    auto kin0 = antenna_states(); kin0.broadcast.reset(); kin0.precise = truth0;
+    auto kin1 = kin0; kin1.precise = truth1;
+    const auto s0 = sel.begin_epoch(t0, t0, kin0, reqs0);
+    const auto s1 = sel.begin_epoch(t1, t1, kin1, reqs1);
+    ASSERT_TRUE(s0.context && s1.context);
+    ASSERT_EQ(s0.context->links().size(), 6u);
+    ASSERT_EQ(s1.context->links().size(), 6u);
+
+    const auto path = [](const EpochProductLink&) {
+        return std::optional<PathCorrections>(corrections());
+    };
+    const auto res = fusion::solve_tdcp_displacement(*s0.context, *s1.context, path);
+    ASSERT_EQ(res.status, fusion::TdcpStatus::Success);
+    ASSERT_TRUE(res.solution);
+    EXPECT_EQ(res.solution->mode, ProductMode::Precise);
+    EXPECT_EQ(res.solution->frame, "IGS20");
+    EXPECT_EQ(res.solution->clock_datum, "test-if");
+    EXPECT_EQ(res.solution->rows.size(), 5u);
+    EXPECT_LT((res.solution->displacement_ecef_m - true_disp).norm(), 1e-3);
+    EXPECT_NEAR(res.solution->clock_bias_change_m, 3.0, 1e-3);
+
+    bool saw_clk_disc = false;
+    for (const auto& ex : res.exclusions) {
+        if (ex.satellite.number == 1 && ex.reason == fusion::TdcpExclusionReason::ClockDiscontinuity) {
+            saw_clk_disc = true;
+        }
+    }
+    EXPECT_TRUE(saw_clk_disc);
 }
 
 }

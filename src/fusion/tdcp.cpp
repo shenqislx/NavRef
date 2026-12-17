@@ -179,7 +179,6 @@ struct MatchedTdcpPair {
     Eigen::Vector3d sat_pos_0;
     Eigen::Vector3d sat_pos_1;
     double rho_0;
-    double denom_1;
     /* Observed delta_phi minus known satellite clock and atmospheric/path phase differences. */
     double corrected_delta_phi_m;
     double sigma_m;
@@ -228,6 +227,7 @@ TdcpResult solve_tdcp_impl(
         return result;
     }
 
+    std::set<std::pair<SatelliteId, SignalId>> precise_clock_discontinuities;
     if (previous.mode() == gnss::ProductMode::Precise) {
         const auto* p0 = std::get_if<gnss::PreciseLinkGeometry>(&previous.links().front().geometry);
         const auto* p1 = std::get_if<gnss::PreciseLinkGeometry>(&current.links().front().geometry);
@@ -236,6 +236,13 @@ TdcpResult solve_tdcp_impl(
             p0->link.context->clock_datum_id != p1->link.context->clock_datum_id) {
             result.status = TdcpStatus::ModeMismatch;
             return result;
+        }
+        if (current.epoch_time() > previous.epoch_time()) {
+            for (const auto& change : current.transition().link_changes) {
+                if (change.reason == gnss::LinkTransitionReason::PreciseClockDiscontinuity) {
+                    precise_clock_discontinuities.emplace(change.satellite, change.signal);
+                }
+            }
         }
     }
 
@@ -298,6 +305,18 @@ TdcpResult solve_tdcp_impl(
                 continue;
             }
         }
+        if (previous.mode() == gnss::ProductMode::Precise) {
+            const auto* p0 = std::get_if<gnss::PreciseLinkGeometry>(&prev_link.geometry);
+            const auto* p1 = std::get_if<gnss::PreciseLinkGeometry>(&curr_link.geometry);
+            if (!p0 || !p1 || !p0->link.context || !p1->link.context ||
+                p0->link.context->frame != p1->link.context->frame ||
+                p0->link.context->clock_datum_id != p1->link.context->clock_datum_id ||
+                p0->link.context->clock_sources != p1->link.context->clock_sources ||
+                precise_clock_discontinuities.count({c_obs.satellite, c_obs.signal}) != 0u) {
+                exclude(TdcpExclusionReason::ClockDiscontinuity);
+                continue;
+            }
+        }
         if (accepted_sats.count(c_obs.satellite)) {
             exclude(TdcpExclusionReason::DuplicateSatellite);
             continue;
@@ -343,7 +362,7 @@ TdcpResult solve_tdcp_impl(
         }
         pairs.push_back(MatchedTdcpPair{
             c_obs.satellite, c_obs.signal, ep0->sat_pos_ecef_m, ep1->sat_pos_ecef_m,
-            rho0, ep1->light_time_denominator, corrected_obs, bounded_sigma});
+            rho0, corrected_obs, bounded_sigma});
         accepted_sats.insert(c_obs.satellite);
     }
 
@@ -363,6 +382,7 @@ TdcpResult solve_tdcp_impl(
     Eigen::VectorXd effective_sigma = prior_sigma;
 
     const bool use_huber = policy.robust.method == RobustWeighting::Huber;
+    bool irls_converged = !use_huber;
     const std::size_t max_outer = use_huber ? (policy.robust.max_iterations + 1) : 1;
     std::size_t total_gn_iterations = 0;
     std::size_t irls_iterations = 0;
@@ -386,7 +406,8 @@ TdcpResult solve_tdcp_impl(
                 const Eigen::Vector3d u1 = d1 / rho1;
                 const double pred = (rho1 - pair.rho_0) + dclk;
                 post(i) = pair.corrected_delta_phi_m - pred;
-                H.block<1, 3>(i, 0) = (-u1 / pair.denom_1).transpose();
+                /* Exact analytic derivative of frozen-sat_pos_1 range pred(dr). */
+                H.block<1, 3>(i, 0) = (-u1).transpose();
                 H(i, 3) = 1.0;
             }
             result.linear_diagnostics = estimation::solve_wls(H, post, effective_sigma, policy.wls);
@@ -434,7 +455,15 @@ TdcpResult solve_tdcp_impl(
             std::abs(dclk - prev_outer_dclk) <= policy.robust.step_tolerance;
         prev_outer_dr = dr;
         prev_outer_dclk = dclk;
-        if (!use_huber || outer_converged || outer + 1 == max_outer) {
+        if (!use_huber) {
+            break;
+        }
+        if (outer_converged) {
+            irls_converged = true;
+            break;
+        }
+        if (outer + 1 == max_outer) {
+            irls_converged = false;
             break;
         }
 
@@ -449,6 +478,7 @@ TdcpResult solve_tdcp_impl(
             effective_sigma(i) = prior_sigma(i) / std::sqrt(w);
         }
         if (!any_changed) {
+            irls_converged = true;
             break;
         }
         ++irls_iterations;
@@ -490,7 +520,7 @@ TdcpResult solve_tdcp_impl(
         previous.reception_time(), current.reception_time(),
         previous.reception_time_status(), current.reception_time_status(),
         dt_s, std::move(rows), cost, n - 4,
-        total_gn_iterations, irls_iterations, downweighted};
+        total_gn_iterations, irls_iterations, downweighted, irls_converged};
     result.status = TdcpStatus::Success;
     return result;
 }

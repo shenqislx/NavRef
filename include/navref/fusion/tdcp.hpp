@@ -41,8 +41,8 @@ enum class TdcpStatus {
 
 enum class TdcpExclusionReason {
     NotPhaseEligible, MissingPartner, CycleSlip, UnresolvedHalfCycle, ArcDiscontinuity,
-    LockTimeReset, EphemerisChanged, BelowElevationMask, MissingPath, InvalidWeight,
-    DuplicateSatellite, PredictionFailure
+    LockTimeReset, EphemerisChanged, ClockDiscontinuity, BelowElevationMask, MissingPath,
+    InvalidWeight, DuplicateSatellite, PredictionFailure
 };
 
 struct TdcpExclusion {
@@ -82,6 +82,7 @@ struct TdcpSolution {
     std::size_t iterations{0};
     std::size_t irls_iterations{0};
     std::size_t downweighted_count{0};
+    bool irls_converged{true};
 };
 
 struct TdcpResult {

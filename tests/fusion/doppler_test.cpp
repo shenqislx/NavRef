@@ -452,10 +452,28 @@ TEST(Doppler, RobustHuberDownweightsOutlier) {
     EXPECT_NEAR(huber.solution->clock_drift_mps,drift,0.10);
     EXPECT_GE(huber.solution->irls_iterations,1u);
     EXPECT_EQ(huber.solution->downweighted_count,1u);
+    EXPECT_TRUE(huber.solution->irls_converged);
     EXPECT_LT(huber.solution->rows[0].weight,0.02);
     for(std::size_t i=1;i<huber.solution->rows.size();++i) {
         EXPECT_DOUBLE_EQ(huber.solution->rows[i].weight,1.0);
     }
+
+    /* Nonfinite normalized residuals map to min_weight rather than full weight 1.0. */
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(2.0, 2.0, 1e-4), 1.0);
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(4.0, 2.0, 1e-4), 0.5);
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(std::numeric_limits<double>::infinity(), 2.0, 1e-4), 1e-4);
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(-std::numeric_limits<double>::infinity(), 2.0, 1e-4), 1e-4);
+    EXPECT_DOUBLE_EQ(fusion::huber_weight(std::numeric_limits<double>::quiet_NaN(), 2.0, 1e-4), 1e-4);
+
+    /* Hitting max_iterations before step_tolerance reports irls_converged == false. */
+    auto tight_budget=robust_policy;
+    tight_budget.robust.max_iterations=1;
+    tight_budget.robust.step_tolerance=1e-9;
+    EpochProductSelector s_tight(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{});
+    const auto nonconv=fusion::solve_doppler_velocity_epoch(s_tight,t,t,seed,requests,path,sigma,tight_budget);
+    ASSERT_EQ(nonconv.status,fusion::DopplerStatus::Success);
+    ASSERT_TRUE(nonconv.solution);
+    EXPECT_FALSE(nonconv.solution->irls_converged);
 
     /* Invalid robust policy fails before epoch consumption. */
     fusion::DopplerPolicy bad_robust=robust_policy;

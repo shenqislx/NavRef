@@ -78,6 +78,7 @@ struct DopplerSolution {
     gnss::ReceptionTimeStatus reception_time_status{gnss::ReceptionTimeStatus::UnrefinedEpochTag};
     std::size_t irls_iterations{0};
     std::size_t downweighted_count{0};
+    bool irls_converged{true};
 };
 
 struct DopplerResult {

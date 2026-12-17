@@ -127,6 +127,7 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
     Eigen::Vector4d delta=Eigen::Vector4d::Zero();
     std::size_t irls_iterations=0;
     const bool use_huber=policy.robust.method==RobustWeighting::Huber;
+    bool irls_converged=!use_huber;
     const std::size_t max_passes=use_huber?(policy.robust.max_iterations+1):1;
     for(std::size_t pass=0;pass<max_passes;++pass) {
         result.linear_diagnostics=estimation::solve_wls(H,residual,effective_sigma,policy.wls);
@@ -142,7 +143,15 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
             (next_delta-delta).head<3>().norm()<=policy.robust.step_tolerance &&
             std::abs(next_delta(3)-delta(3))<=policy.robust.step_tolerance;
         delta=next_delta;
-        if(!use_huber || converged || pass+1==max_passes) break;
+        if(!use_huber) break;
+        if(converged) {
+            irls_converged=true;
+            break;
+        }
+        if(pass+1==max_passes) {
+            irls_converged=false;
+            break;
+        }
         const Eigen::VectorXd trial_post=residual-H*delta;
         if(!trial_post.allFinite()) {
             result.status=DopplerStatus::NumericalFailure;
@@ -156,7 +165,10 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
             weights(i)=w;
             effective_sigma(i)=sigma(i)/std::sqrt(w);
         }
-        if(!any_changed) break;
+        if(!any_changed) {
+            irls_converged=true;
+            break;
+        }
         ++irls_iterations;
     }
     const auto& fit=*result.linear_diagnostics;
@@ -193,7 +205,7 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
     result.solution=DopplerSolution{seed.position_ecef_m,velocity,delta(3),*fit.covariance,
         plan.mode(),frame,datum,plan.reception_time(),
         std::move(rows),cost,n-4,plan.epoch_time(),plan.reception_time_status(),
-        irls_iterations,downweighted_count};
+        irls_iterations,downweighted_count,irls_converged};
     return result;
 }
 
