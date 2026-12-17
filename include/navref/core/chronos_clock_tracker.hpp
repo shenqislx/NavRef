@@ -158,7 +158,8 @@ public:
     /**
      * @brief Average multiple consecutive same-segment anchors and perform one tracker update.
      * @param anchors Nonempty strictly increasing unwrapped-tick anchors without internal resets.
-     * @param measurement_sigma_s Optional measurement sigma override in seconds for the averaged anchor.
+     * @param measurement_sigma_s Optional measurement sigma override in seconds for the averaged anchor
+     *        (defaults to policy.measurement_sigma_s without automatic 1/sqrt(N) scaling).
      * @return Update status, posterior state/covariance and innovation diagnostics.
      */
     [[nodiscard]] ClockUpdateResult update_averaged(
@@ -207,8 +208,9 @@ public:
 
 private:
     [[nodiscard]] double feedforward_drift(std::optional<double> temperature_c) const noexcept;
+    void populate_current_state(ClockUpdateResult& out) const noexcept;
     [[nodiscard]] ClockUpdateResult process_effective_anchor(
-        double tick_mean, GnssTime anchor_gpst, std::int64_t last_tick_int,
+        double tick_offset_from_origin, GnssTime anchor_gpst, std::int64_t last_tick_int,
         std::optional<double> temperature_c, bool receiver_clock_reset,
         std::optional<double> measurement_sigma_s);
 

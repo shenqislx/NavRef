@@ -33,6 +33,12 @@ TEST(ChronosClockTracker, PolicyValidationAndStatusLifecycle) {
     EXPECT_FALSE(valid_chronos_clock_policy(bad));
     EXPECT_THROW(ChronosClockTracker{bad}, std::invalid_argument);
 
+    /* Thermal feedforward reference rate incompatible with nominal rate fails fast at construction. */
+    ChronosClockPolicy bad_thermal = make_policy(42726.6);
+    bad_thermal.thermal_feedforward = ThermalFeedforwardModel{25.0, 1000.0, -1.365};
+    EXPECT_FALSE(valid_chronos_clock_policy(bad_thermal));
+    EXPECT_THROW(ChronosClockTracker{bad_thermal}, std::invalid_argument);
+
     ChronosClockTracker tracker(make_policy(42726.6));
     EXPECT_FALSE(tracker.initialized());
     EXPECT_EQ(tracker.status(), ClockSyncStatus::Unresolved);
@@ -170,12 +176,17 @@ TEST(ChronosClockTracker, BiasOnlyResetPreservesDriftAcrossClockJump) {
     EXPECT_EQ(rejected.status, ClockUpdateStatus::InnovationRejected);
     EXPECT_DOUBLE_EQ(tracker.bias_s(), bias_saved);
 
-    /* Non-monotonic tick is rejected cleanly. */
-    EXPECT_EQ(tracker.update({s_check, t_check}).status, ClockUpdateStatus::NonMonotonicTick);
+    /* Non-monotonic tick is rejected cleanly while preserving state in the returned result. */
+    const auto r_nonmono = tracker.update({s_check, t_check});
+    EXPECT_EQ(r_nonmono.status, ClockUpdateStatus::NonMonotonicTick);
+    EXPECT_DOUBLE_EQ(r_nonmono.bias_s, tracker.bias_s());
+    EXPECT_DOUBLE_EQ(r_nonmono.residual_drift_sps, tracker.residual_drift_sps());
+    EXPECT_TRUE(r_nonmono.covariance.isApprox(tracker.covariance()));
 
-    /* Verify ClockResetMode::FullReset clears drift and reports the observed jump without fake NIS. */
+    /* Verify ClockResetMode::FullReset sets exact R (no double-counting) and reports jump without fake NIS. */
     auto full_policy = make_policy(r_nom);
-    full_policy.measurement_sigma_s = 1e-3;
+    full_policy.initial_bias_sigma_s = 1e-3; /* Intentionally smaller than measurement_sigma_s = 3e-3. */
+    full_policy.measurement_sigma_s = 3e-3;
     full_policy.reset_mode = ClockResetMode::FullReset;
     ChronosClockTracker full_tracker(full_policy);
     for (int sec = 0; sec <= 50; ++sec) {
@@ -183,18 +194,22 @@ TEST(ChronosClockTracker, BiasOnlyResetPreservesDriftAcrossClockJump) {
         const auto t = t0.add_ns(static_cast<std::int64_t>(sec) * kNanosecondsPerSecond);
         ASSERT_TRUE(full_tracker.update({s, t}).status != ClockUpdateStatus::InvalidInput);
     }
-    EXPECT_NEAR(full_tracker.residual_drift_sps() * 1e6, true_drift_ppm, 1.0);
+    EXPECT_NEAR(full_tracker.residual_drift_sps() * 1e6, true_drift_ppm, 3.0);
     const auto s_rst = s0 + static_cast<std::int64_t>(std::llround(51.0 * r_true));
     const auto t_rst = t0.add_ns(51LL * kNanosecondsPerSecond + jump_ns);
     const auto r_full = full_tracker.update({s_rst, t_rst, std::nullopt, true});
     ASSERT_EQ(r_full.status, ClockUpdateStatus::Updated);
     EXPECT_DOUBLE_EQ(full_tracker.residual_drift_sps(), 0.0);
+    EXPECT_DOUBLE_EQ(full_tracker.covariance()(0, 0), 3e-3 * 3e-3);
+    EXPECT_DOUBLE_EQ(full_tracker.covariance()(0, 1), 0.0);
+    EXPECT_DOUBLE_EQ(full_tracker.covariance()(1, 1),
+                     full_policy.initial_drift_sigma_sps * full_policy.initial_drift_sigma_sps);
     ASSERT_TRUE(r_full.innovation_s);
     EXPECT_NEAR(*r_full.innovation_s, 0.021, 1e-3);
     EXPECT_FALSE(r_full.nis);
     EXPECT_EQ(full_tracker.segment_id(), 1u);
 
-    /* Verify ClockResetMode::Reject leaves state untouched on receiver_clock_reset. */
+    /* Verify ClockResetMode::Reject leaves state untouched and returns preserved state on reset. */
     auto rej_policy = make_policy(r_nom);
     rej_policy.reset_mode = ClockResetMode::Reject;
     ChronosClockTracker rej_tracker(rej_policy);
@@ -204,6 +219,8 @@ TEST(ChronosClockTracker, BiasOnlyResetPreservesDriftAcrossClockJump) {
          std::nullopt, true});
     EXPECT_EQ(r_rej.status, ClockUpdateStatus::ResetRejected);
     EXPECT_EQ(rej_tracker.segment_id(), 0u);
+    EXPECT_DOUBLE_EQ(r_rej.bias_s, rej_tracker.bias_s());
+    EXPECT_TRUE(r_rej.covariance.isApprox(rej_tracker.covariance()));
 }
 
 /**
@@ -248,6 +265,20 @@ TEST(ChronosClockTracker, ThermalFeedforwardImprovesColdStartHoldover) {
     EXPECT_GT(err_plain_ms, 10.0);
     EXPECT_LT(err_thermal_ms, 1.5);
     EXPECT_LT(err_thermal_ms, 0.15 * err_plain_ms);
+
+    /* InnovationRejected must NOT leak the rejected anchor's temperature into feedforward_drift_sps. */
+    auto gated_policy = policy_thermal;
+    gated_policy.max_innovation_sigma = 5.0;
+    ChronosClockTracker gated(gated_policy);
+    ASSERT_EQ(gated.update(trace[0]).status, ClockUpdateStatus::Initialized);
+    const auto r_ok = gated.update(trace[1]);
+    ASSERT_EQ(r_ok.status, ClockUpdateStatus::Updated);
+    ClockAnchor outlier = trace[2];
+    outlier.anchor_gpst = outlier.anchor_gpst.add_ns(100000000LL);
+    outlier.temperature_c = 45.0; /* Drastically different temperature on rejected outlier. */
+    const auto r_rej = gated.update(outlier);
+    EXPECT_EQ(r_rej.status, ClockUpdateStatus::InnovationRejected);
+    EXPECT_DOUBLE_EQ(r_rej.feedforward_drift_sps, r_ok.feedforward_drift_sps);
 }
 
 /**

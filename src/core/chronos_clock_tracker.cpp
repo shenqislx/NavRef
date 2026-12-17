@@ -78,16 +78,22 @@ bool valid_physical_offset_calibration(const PhysicalOffsetCalibration& calibrat
  * @return True if all rates, sigmas, reset options and optional models are valid.
  */
 bool valid_chronos_clock_policy(const ChronosClockPolicy& policy) noexcept {
+    const bool valid_rate = std::isfinite(policy.nominal_rate_ticks_per_s) &&
+                            policy.nominal_rate_ticks_per_s > 0.0;
     const bool valid_reset = policy.reset_mode == ClockResetMode::BiasOnly ||
                              policy.reset_mode == ClockResetMode::FullReset ||
                              policy.reset_mode == ClockResetMode::Reject;
     const bool valid_gate = !policy.max_innovation_sigma ||
                             (std::isfinite(*policy.max_innovation_sigma) &&
                              *policy.max_innovation_sigma > 0.0);
-    const bool valid_thermal = !policy.thermal_feedforward ||
-                               valid_thermal_feedforward(*policy.thermal_feedforward);
-    return valid_reset && valid_gate && valid_thermal &&
-           std::isfinite(policy.nominal_rate_ticks_per_s) && policy.nominal_rate_ticks_per_s > 0.0 &&
+    const bool valid_thermal =
+        !policy.thermal_feedforward ||
+        (valid_thermal_feedforward(*policy.thermal_feedforward) && valid_rate &&
+         policy.thermal_feedforward->reference_rate_ticks_per_s >
+             0.5 * policy.nominal_rate_ticks_per_s &&
+         policy.thermal_feedforward->reference_rate_ticks_per_s <
+             2.0 * policy.nominal_rate_ticks_per_s);
+    return valid_rate && valid_reset && valid_gate && valid_thermal &&
            std::isfinite(policy.initial_bias_sigma_s) && policy.initial_bias_sigma_s > 0.0 &&
            std::isfinite(policy.initial_drift_sigma_sps) && policy.initial_drift_sigma_sps > 0.0 &&
            std::isfinite(policy.measurement_sigma_s) && policy.measurement_sigma_s > 0.0 &&
@@ -134,8 +140,26 @@ double ChronosClockTracker::feedforward_drift(
 }
 
 /**
+ * @brief Populate result fields from the tracker's currently active state without mutating state.
+ * @param out Update result to populate.
+ */
+void ChronosClockTracker::populate_current_state(ClockUpdateResult& out) const noexcept {
+    out.sync_status = status();
+    out.segment_id = segment_id_;
+    if (!initialized_) {
+        return;
+    }
+    const double d_ff = feedforward_drift(last_temperature_c_);
+    out.bias_s = state_(0);
+    out.residual_drift_sps = state_(1);
+    out.feedforward_drift_sps = d_ff;
+    out.total_drift_sps = d_ff + state_(1);
+    out.covariance = covariance_;
+}
+
+/**
  * @brief Process one effective anchor observation (single or averaged).
- * @param tick_mean Mean unwrapped tick of the anchor (as double relative to origin once initialized).
+ * @param tick_offset_from_origin Mean tick offset relative to origin_tick_ (or relative to last_tick_int before init).
  * @param anchor_gpst Effective physical anchor GPST.
  * @param last_tick_int Latest integer tick in the anchor (for strict monotonicity).
  * @param temperature_c Optional mean sensor temperature in degC.
@@ -148,8 +172,7 @@ ClockUpdateResult ChronosClockTracker::process_effective_anchor(
     std::optional<double> temperature_c, bool receiver_clock_reset,
     std::optional<double> measurement_sigma_s) {
     ClockUpdateResult out;
-    out.sync_status = status();
-    out.segment_id = segment_id_;
+    populate_current_state(out);
 
     if (temperature_c && !std::isfinite(*temperature_c)) {
         return out;
@@ -177,15 +200,8 @@ ClockUpdateResult ChronosClockTracker::process_effective_anchor(
         initialized_ = true;
         segment_id_ = 0;
         update_count_ = 1;
-        const double d_ff = feedforward_drift(temperature_c);
         out.status = ClockUpdateStatus::Initialized;
-        out.sync_status = status();
-        out.segment_id = segment_id_;
-        out.bias_s = state_(0);
-        out.residual_drift_sps = state_(1);
-        out.feedforward_drift_sps = d_ff;
-        out.total_drift_sps = d_ff + state_(1);
-        out.covariance = covariance_;
+        populate_current_state(out);
         return out;
     }
 
@@ -244,61 +260,62 @@ ClockUpdateResult ChronosClockTracker::process_effective_anchor(
 
     std::uint64_t next_segment = segment_id_;
     std::size_t next_resets = bias_reset_count_;
-    const double pre_reset_innov = z_k - x_pred(0);
-    const bool is_full_reset =
-        receiver_clock_reset && policy_.reset_mode == ClockResetMode::FullReset;
-    if (receiver_clock_reset) {
+    const double R = meas_sigma * meas_sigma;
+    Eigen::Vector2d x_post = Eigen::Vector2d::Zero();
+    Eigen::Matrix2d P_post = Eigen::Matrix2d::Zero();
+
+    if (receiver_clock_reset && policy_.reset_mode == ClockResetMode::FullReset) {
+        /* Re-anchor directly to z_k with observation variance R and fresh drift prior (no double-counting). */
+        const double pre_reset_innov = z_k - x_pred(0);
+        if (!std::isfinite(pre_reset_innov) || !std::isfinite(R) || R <= 0.0) {
+            out.status = ClockUpdateStatus::NumericalFailure;
+            return out;
+        }
         ++next_segment;
         ++next_resets;
-        if (policy_.reset_mode == ClockResetMode::BiasOnly) {
+        x_post = Eigen::Vector2d(z_k, 0.0);
+        P_post(0, 0) = R;
+        P_post(1, 1) = policy_.initial_drift_sigma_sps * policy_.initial_drift_sigma_sps;
+        out.innovation_s = pre_reset_innov;
+    } else {
+        if (receiver_clock_reset) {
+            ++next_segment;
+            ++next_resets;
             P_pred(0, 0) += policy_.reset_bias_sigma_s * policy_.reset_bias_sigma_s;
             P_pred(0, 1) = 0.0;
             P_pred(1, 0) = 0.0;
-        } else if (is_full_reset) {
-            x_pred = Eigen::Vector2d(z_k, 0.0);
-            P_pred = Eigen::Matrix2d::Zero();
-            P_pred(0, 0) = policy_.initial_bias_sigma_s * policy_.initial_bias_sigma_s;
-            P_pred(1, 1) = policy_.initial_drift_sigma_sps * policy_.initial_drift_sigma_sps;
         }
-    }
 
-    const double R = meas_sigma * meas_sigma;
-    const double innov = z_k - x_pred(0);
-    const double S = P_pred(0, 0) + R;
-    if (!std::isfinite(innov) || !std::isfinite(S) || S <= 0.0) {
-        out.status = ClockUpdateStatus::NumericalFailure;
-        return out;
-    }
-    const double nis = (innov * innov) / S;
-    if (is_full_reset) {
-        out.innovation_s = pre_reset_innov;
-    } else {
-        out.innovation_s = innov;
-        out.nis = nis;
-    }
-
-    /* Innovation gate applies to normal updates (bypassed on explicit receiver clock resets). */
-    if (!receiver_clock_reset && policy_.max_innovation_sigma) {
-        const double limit2 = (*policy_.max_innovation_sigma) * (*policy_.max_innovation_sigma);
-        if (nis > limit2) {
-            out.status = ClockUpdateStatus::InnovationRejected;
-            out.bias_s = state_(0);
-            out.residual_drift_sps = state_(1);
-            out.feedforward_drift_sps = d_ff;
-            out.total_drift_sps = d_ff + state_(1);
-            out.covariance = covariance_;
+        const double innov = z_k - x_pred(0);
+        const double S = P_pred(0, 0) + R;
+        if (!std::isfinite(innov) || !std::isfinite(S) || S <= 0.0) {
+            out.status = ClockUpdateStatus::NumericalFailure;
             return out;
         }
+        const double nis = (innov * innov) / S;
+        out.innovation_s = innov;
+        out.nis = nis;
+
+        /* Innovation gate applies to normal updates (bypassed on explicit receiver clock resets). */
+        if (!receiver_clock_reset && policy_.max_innovation_sigma) {
+            const double limit2 = (*policy_.max_innovation_sigma) * (*policy_.max_innovation_sigma);
+            if (nis > limit2) {
+                out.status = ClockUpdateStatus::InnovationRejected;
+                populate_current_state(out);
+                return out;
+            }
+        }
+
+        /* Scalar measurement H = [1, 0], Joseph-form covariance update. */
+        const Eigen::Vector2d K(P_pred(0, 0) / S, P_pred(1, 0) / S);
+        x_post = x_pred + K * innov;
+        Eigen::Matrix2d I_KH;
+        I_KH << 1.0 - K(0), 0.0,
+                -K(1),      1.0;
+        P_post = I_KH * P_pred * I_KH.transpose() + (K * K.transpose()) * R;
+        P_post = 0.5 * (P_post + P_post.transpose());
     }
 
-    /* Scalar measurement H = [1, 0], Joseph-form covariance update. */
-    const Eigen::Vector2d K(P_pred(0, 0) / S, P_pred(1, 0) / S);
-    const Eigen::Vector2d x_post = x_pred + K * innov;
-    Eigen::Matrix2d I_KH;
-    I_KH << 1.0 - K(0), 0.0,
-            -K(1),      1.0;
-    Eigen::Matrix2d P_post = I_KH * P_pred * I_KH.transpose() + (K * K.transpose()) * R;
-    P_post = 0.5 * (P_post + P_post.transpose());
     if (!x_post.allFinite() || !P_post.allFinite() || P_post(0, 0) <= 0.0 || P_post(1, 1) < 0.0) {
         out.status = ClockUpdateStatus::NumericalFailure;
         return out;
@@ -315,15 +332,8 @@ ClockUpdateResult ChronosClockTracker::process_effective_anchor(
     bias_reset_count_ = next_resets;
     ++update_count_;
 
-    const double d_ff_end = feedforward_drift(last_temperature_c_);
     out.status = ClockUpdateStatus::Updated;
-    out.sync_status = status();
-    out.segment_id = segment_id_;
-    out.bias_s = state_(0);
-    out.residual_drift_sps = state_(1);
-    out.feedforward_drift_sps = d_ff_end;
-    out.total_drift_sps = d_ff_end + state_(1);
-    out.covariance = covariance_;
+    populate_current_state(out);
     return out;
 }
 
@@ -344,8 +354,7 @@ ClockUpdateResult ChronosClockTracker::update(
     if (!diff) {
         ClockUpdateResult out;
         out.status = ClockUpdateStatus::NumericalFailure;
-        out.sync_status = status();
-        out.segment_id = segment_id_;
+        populate_current_state(out);
         return out;
     }
     return process_effective_anchor(
@@ -362,8 +371,7 @@ ClockUpdateResult ChronosClockTracker::update(
 ClockUpdateResult ChronosClockTracker::update_averaged(
     const std::vector<ClockAnchor>& anchors, std::optional<double> measurement_sigma_s) {
     ClockUpdateResult invalid;
-    invalid.sync_status = status();
-    invalid.segment_id = segment_id_;
+    populate_current_state(invalid);
     if (anchors.empty()) {
         return invalid;
     }
