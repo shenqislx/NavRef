@@ -97,7 +97,7 @@ endif()
 
 add_library(navref_estimation STATIC src/estimation/wls.cpp)
 target_link_libraries(navref_estimation PUBLIC navref_core)
-add_library(navref_fusion STATIC src/fusion/spp.cpp src/fusion/doppler.cpp src/fusion/position_velocity.cpp src/fusion/tdcp.cpp)
+add_library(navref_fusion STATIC src/fusion/spp.cpp src/fusion/doppler.cpp src/fusion/position_velocity.cpp src/fusion/tdcp.cpp src/fusion/tdcp_time_offset_calibrator.cpp)
 target_link_libraries(navref_fusion PUBLIC navref_estimation navref_gnss)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_estimation PRIVATE -Wall -Wextra -Wpedantic)
@@ -139,6 +139,7 @@ if(BUILD_TESTING)
         tests/fusion/doppler_test.cpp
         tests/fusion/position_velocity_test.cpp
         tests/fusion/tdcp_test.cpp
+        tests/fusion/tdcp_time_offset_calibrator_test.cpp
     )
     target_link_libraries(navref_tests PRIVATE navref_fusion navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)
