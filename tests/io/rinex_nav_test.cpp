@@ -433,7 +433,9 @@ TEST(RinexNav, RejectMalformedBeidou) {
     EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
         beidou_record("C06 2020 01 05 00 00 00", 731, 0.0, -1.0))), std::runtime_error);
     EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
-        beidou_record("C06 2020 01 05 00 00 00", 731, 0.0, 2.0, 2))), std::runtime_error);
+        beidou_record("C06 2020 01 05 00 00 00", 731, 0.0, 2.0, -1))), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
+        beidou_record("C06 2020 01 05 00 00 00", 731, 0.0, 2.0, 256))), std::runtime_error);
     EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
         beidou_record("C06 2020 01 05 00 00 00", 733, 0.0))), std::runtime_error);
     EXPECT_THROW(static_cast<void>(parse(header("3.04", 'C') +
@@ -648,6 +650,30 @@ TEST(RinexNav, EmptyAndReadFailure) {
     std::istringstream input(header("3.05"));
     input.setstate(std::ios::badbit);
     EXPECT_THROW(static_cast<void>(read_rinex_nav(input, "fixture")), std::runtime_error);
+}
+
+/**
+ * @brief Verify real-world RINEX 3.05 unknown 0.9999e9 sentinels and multi-bit unhealthy BDS health flags.
+ */
+TEST(RinexNav, RealWorldSentinelsAndBeidouHealthBitmask) {
+    const std::string sentinel = number(999900000.0, 'E');
+    const auto data = parse(header("3.05", 'M') +
+        gps_record("G12 2020 01 05 00 00 00", 2087, 0.0, sentinel) +
+        galileo_record("E10 2020 01 05 00 00 00", 2087, 0.0, 517, 3.12, 0,
+                       number(-1.4e-9, 'E'), number(-9.3e-10, 'E'), sentinel) +
+        beidou_record("C02 2020 01 05 00 00 00", 731, 0.0, 2.0, 4,
+                      number(2.3e-9, 'E'), number(-1.8e-9, 'E'), sentinel));
+    ASSERT_EQ(data.gps_lnav.size(), 1u);
+    ASSERT_EQ(data.galileo.size(), 1u);
+    ASSERT_EQ(data.beidou.size(), 1u);
+    EXPECT_FALSE(data.gps_lnav.front().transmission_time_s);
+    EXPECT_FALSE(data.gps_lnav.front().transmission_time);
+    EXPECT_FALSE(data.galileo.front().transmission_time_s);
+    EXPECT_FALSE(data.galileo.front().transmission_time);
+    EXPECT_FALSE(data.beidou.front().transmission_time_bdt_s);
+    EXPECT_FALSE(data.beidou.front().transmission_time);
+    EXPECT_EQ(data.beidou.front().sat_h1, 4u);
+    EXPECT_FALSE(gnss::beidou_record_compatible(data.beidou.front(), SignalId::BeidouB1I));
 }
 
 }

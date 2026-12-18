@@ -3,6 +3,7 @@
 #include "navref/experiment/manifest.hpp"
 #include "navref/experiment/sensor_audit.hpp"
 #include "navref/experiment/clock_assessment.hpp"
+#include "navref/experiment/time_calibration.hpp"
 #include <fstream>
 #include <stdexcept>
 
@@ -57,6 +58,24 @@ int main(int argc, char** argv) {
     assess->add_option("--receiver-id",clock_receiver);
     assess->add_flag("--export-timebase",export_timebase,"Export native timebase observations for offline candidate association");
     assess->add_option("--meas-reorder-ticks",meas_reorder_ticks,"Opt-in native MEAS per-axis reorder horizon; disables MEAS RAWX pairing")->check(CLI::Range(0,10000));
+
+    std::string cal_ubx,cal_nav,cal_dir,cal_receiver="f9k",cal_anchor_mode="wire",cal_weighting="student-t";
+    double cal_nominal_rate=0.0,cal_min_offset=-0.5,cal_max_offset=0.5,cal_eval_start=0.0,cal_eval_end=0.0;
+    std::size_t cal_anchor_avg=1,cal_bootstrap=2000;
+    auto* calibrate=app.add_subcommand("calibrate-time","Calibrate physical IMU-to-GNSS time offset via 21-state TDCP-ESKF");
+    calibrate->add_option("--ubx",cal_ubx,"Input binary UBX recording (ESF-RAW + RXM-RAWX)")->required();
+    calibrate->add_option("--nav",cal_nav,"Input RINEX 3.04/3.05 or 4.00-4.02 multi-GNSS broadcast ephemeris")->required();
+    calibrate->add_option("--output-dir",cal_dir,"New or empty output directory")->required();
+    calibrate->add_option("--receiver-id",cal_receiver,"Receiver identity");
+    auto* cal_rate_opt=calibrate->add_option("--nominal-rate",cal_nominal_rate,"Optional nominal oscillator rate in tick/s");
+    calibrate->add_option("--anchor-mode",cal_anchor_mode,"Anchor pairing mode: wire or calib-tag")->check(CLI::IsMember({"wire","calib-tag"}));
+    calibrate->add_option("--weighting",cal_weighting,"Robust kernel: student-t or smooth-huber")->check(CLI::IsMember({"student-t","smooth-huber"}));
+    calibrate->add_option("--anchor-averaging",cal_anchor_avg,"Consecutive SPP anchors averaged per Chronos update")->check(CLI::Range(1,600));
+    calibrate->add_option("--min-offset",cal_min_offset,"Minimum offset search bound in seconds");
+    calibrate->add_option("--max-offset",cal_max_offset,"Maximum offset search bound in seconds");
+    calibrate->add_option("--bootstrap-samples",cal_bootstrap,"Stationary 5 s block-bootstrap sample count");
+    auto* cal_eval_start_opt=calibrate->add_option("--eval-start-s",cal_eval_start,"Optional evaluation window start relative to first SPP epoch (s)");
+    auto* cal_eval_end_opt=calibrate->add_option("--eval-end-s",cal_eval_end,"Optional evaluation window end relative to first SPP epoch (s)");
 
     CLI11_PARSE(app, argc, argv);
     try {
@@ -148,6 +167,64 @@ int main(int argc, char** argv) {
             if(!result.basic_coverage||result.decode_failures||result.empty_esf_meas||result.meas_late_dropped||result.meas_buffer_overflows||result.reader.discarded_bytes||
                 result.reader.checksum_failures||result.reader.truncated_candidates||
                 result.reader.oversized_candidates||result.reader.invalid_nmea_candidates)return 3;
+        } else if (*calibrate) {
+            const auto ubx_id=identify_input("sensor_log","UBX",cal_ubx);
+            const auto nav_id=identify_input("broadcast_ephemeris","RINEX_NAV",cal_nav);
+            std::ifstream ubx_in(cal_ubx,std::ios::binary);
+            if(!ubx_in)throw std::runtime_error("Cannot open UBX input");
+            std::ifstream nav_in(cal_nav);
+            if(!nav_in)throw std::runtime_error("Cannot open RINEX navigation input");
+            const std::filesystem::path dir(cal_dir);
+            if(std::filesystem::exists(dir)&&!std::filesystem::is_empty(dir))
+                throw std::runtime_error("Calibration output directory must be new or empty");
+            std::filesystem::create_directories(dir);
+            std::ofstream profile(dir/"time_calibration_profile.csv"),
+                residuals(dir/"time_calibration_residuals.csv"),
+                anchors(dir/"chronos_anchors.csv");
+            for(auto* stream:{&profile,&residuals,&anchors})
+                if(!*stream)throw std::runtime_error("Cannot create calibration outputs");
+            TimeCalibrationOptions opts;
+            opts.receiver_id=cal_receiver;
+            if(cal_rate_opt->count())opts.nominal_rate_ticks_per_s=cal_nominal_rate;
+            opts.anchor_mode=(cal_anchor_mode=="calib-tag")
+                ?TimeAnchorMode::CalibTagDeembedded:TimeAnchorMode::WireOrder;
+            opts.weighting=(cal_weighting=="smooth-huber")
+                ?navref::fusion::CalibrationWeighting::SmoothHuber
+                :navref::fusion::CalibrationWeighting::StudentT;
+            opts.anchor_averaging=cal_anchor_avg;
+            opts.min_offset_s=cal_min_offset;
+            opts.max_offset_s=cal_max_offset;
+            opts.bootstrap_samples=cal_bootstrap;
+            if(cal_eval_start_opt->count())opts.evaluation_start_rel_s=cal_eval_start;
+            if(cal_eval_end_opt->count())opts.evaluation_end_rel_s=cal_eval_end;
+            const auto result=calibrate_ubx_time_alignment(
+                ubx_in,nav_in,cal_ubx,cal_nav,opts,{&profile,&residuals,&anchors});
+            for(auto* stream:{&profile,&residuals,&anchors}) {
+                stream->close();if(!*stream)throw std::runtime_error("Cannot flush calibration outputs");
+            }
+            if(result.reader_stats.bytes_read!=ubx_id.size_bytes||
+               identify_input("sensor_log","UBX",cal_ubx).sha256!=ubx_id.sha256||
+               identify_input("broadcast_ephemeris","RINEX_NAV",cal_nav).sha256!=nav_id.sha256)
+                throw std::runtime_error("Input changed during calibration; outputs are incomplete");
+            write_time_calibration_summary(dir/"time_calibration_summary.json",ubx_id,nav_id,opts,result);
+            fmt::print("Calibration status={} sync_status={} SPP={} TDCP={} IMU={} anchor_mode={}\n",
+                time_offset_calibration_status_name(result.calibration.status),
+                clock_sync_status_name(result.final_sync_status),
+                result.spp_solved_epochs,result.tdcp_intervals,result.imu_samples,
+                time_anchor_mode_name(opts.anchor_mode));
+            if(result.hardware_latency_median_ms) {
+                fmt::print("Hardware stream latency (ESF-MEAS calibTtag - NAV-STATUS msss): median={:.2f} ms (n={})\n",
+                    *result.hardware_latency_median_ms,result.hardware_latency_samples);
+            }
+            if(result.calibration.status==navref::fusion::TimeOffsetCalibrationStatus::Success) {
+                fmt::print("Calibrated offset={:.3f} +/- {:.3f} ms (bootstrap={:.3f} +/- {:.3f} ms, 95% CI [{:.3f}, {:.3f}] ms) in {:.2f} s\n",
+                    result.calibration.optimal_offset_s*1e3,result.calibration.profile_sigma_s*1e3,
+                    result.calibration.bootstrap_median_s*1e3,result.calibration.bootstrap_sigma_s*1e3,
+                    result.calibration.ci95_low_s*1e3,result.calibration.ci95_high_s*1e3,
+                    result.wall_time_s);
+                return 0;
+            }
+            return 2;
         } else {
             fmt::print("{}", app.help());
         }
