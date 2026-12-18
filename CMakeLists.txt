@@ -65,6 +65,7 @@ add_library(navref_experiment STATIC
     src/experiment/manifest.cpp
     src/experiment/sensor_audit.cpp
     src/experiment/clock_assessment.cpp
+    src/experiment/time_calibration.cpp
 )
 target_link_libraries(navref_experiment PUBLIC navref_core
     PRIVATE yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json navref_picosha2)
@@ -99,6 +100,7 @@ add_library(navref_estimation STATIC src/estimation/wls.cpp)
 target_link_libraries(navref_estimation PUBLIC navref_core)
 add_library(navref_fusion STATIC src/fusion/spp.cpp src/fusion/doppler.cpp src/fusion/position_velocity.cpp src/fusion/tdcp.cpp src/fusion/tdcp_time_offset_calibrator.cpp)
 target_link_libraries(navref_fusion PUBLIC navref_estimation navref_gnss)
+target_link_libraries(navref_experiment PRIVATE navref_fusion)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_estimation PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(navref_fusion PRIVATE -Wall -Wextra -Wpedantic)
@@ -119,6 +121,7 @@ if(BUILD_TESTING)
         tests/experiment/experiment_test.cpp
         tests/experiment/sensor_audit_test.cpp
         tests/experiment/clock_assessment_test.cpp
+        tests/experiment/time_calibration_test.cpp
         tests/io/ubx_reader_test.cpp
         tests/io/ubx_rawx_test.cpp
         tests/io/ubx_nav_pvt_test.cpp
@@ -150,10 +153,14 @@ if(BUILD_TESTING)
     add_test(NAME cli_prepare_help COMMAND navref prepare --help)
     add_test(NAME cli_sensor_audit_help COMMAND navref sensor-audit --help)
     add_test(NAME cli_clock_assess_help COMMAND navref clock-assess --help)
+    add_test(NAME cli_calibrate_time_help COMMAND navref calibrate-time --help)
     add_test(NAME cli_clock_assess_empty COMMAND ${CMAKE_COMMAND}
         -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/clock-assess-cli-test
         -P ${PROJECT_SOURCE_DIR}/tests/experiment/clock_assessment_cli.cmake)
     add_test(NAME cli_sensor_audit_empty COMMAND ${CMAKE_COMMAND}
         -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/sensor-audit-cli-test
         -P ${PROJECT_SOURCE_DIR}/tests/experiment/sensor_audit_cli.cmake)
+    add_test(NAME cli_calibrate_time_empty COMMAND ${CMAKE_COMMAND}
+        -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/calibrate-time-cli-test
+        -P ${PROJECT_SOURCE_DIR}/tests/experiment/time_calibration_cli.cmake)
 endif()

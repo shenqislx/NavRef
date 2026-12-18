@@ -45,13 +45,14 @@ Static libraries:
 
 ## Command line
 
-`navref` exposes help, version, `validate`, `inspect`, `prepare`, `sensor-audit`, and `clock-assess`.
+`navref` exposes help, version, `validate`, `inspect`, `prepare`, `sensor-audit`, `clock-assess`, and `calibrate-time`.
 
 - `validate` checks the schema and that configured inputs exist and are readable. `inspect` reports role, size, and SHA-256. `prepare` creates a new output directory with `config.yaml`, `manifest.json`, and `run.log`. Status `prepared` means metadata only. These three commands leave the file bytes undecoded and do not call the solvers.
 - `sensor-audit` decodes one mixed UBX/NMEA recording into native GNSS and IMU timing diagnostics (including `NAV-CLOCK`, `NMEA` RMC/GGA, and receiver configuration exports). See [sensor timing assessment](docs/sensor-timing-assessment.md).
 - `clock-assess` runs bounded-memory long-duration clock diagnostics (e.g., 24 h multi-GB logs), exporting native counter segments, per-axis MEAS sequence stats, file-order rate windows, frozen-training/held-out uptime fits, and optional timebase CSVs without asserting absolute sensor synchronization.
+- `calibrate-time` executes the end-to-end Phase 1.8 (`G+E+C` `ReceiverLocalTag` SPP + Huber-IRLS TDCP) + Phase 1.9b (`ChronosClockTracker`) + Phase 1.9c (21-state Delayed-State TDCP-ESKF) dynamic physical time-offset calibration from a UBX log and RINEX navigation file, supporting both wire-order (`--anchor-mode wire`) and `ESF-MEAS.calibTtag`/`NAV-STATUS.msss` latency-de-embedded (`--anchor-mode calib-tag`) anchor modes and exporting `time_calibration_summary.json` plus profile/residual/anchor CSVs.
 
-Library entry points `solve_pseudorange_position_epoch`, `solve_doppler_velocity_epoch`, `solve_position_velocity_epoch`, `solve_tdcp_displacement`, `ChronosClockTracker`, and `calibrate_tdcp_time_offset` are covered by unit tests and validated offline on real F9K road tests (see [Issue #30](https://github.com/shenqislx/NavRef/issues/30)). The experiment CLI does not yet expose `calibrate-time` or `solve`.
+Library entry points `solve_pseudorange_position_epoch`, `solve_doppler_velocity_epoch`, `solve_position_velocity_epoch`, `solve_tdcp_displacement`, `ChronosClockTracker`, and `calibrate_tdcp_time_offset` are covered by unit tests and validated offline on real F9K road tests (see [Issue #30](https://github.com/shenqislx/NavRef/issues/30)). The experiment CLI does not yet expose `solve`.
 
 ## Implemented through Phase 1.9c
 
@@ -116,7 +117,7 @@ This is the intended offline pipeline. The current tree implements decoding, pro
 
 Phase 1 remaining hygiene / optional extensions:
 
-- [ ] Harden RINEX 3.05 reader for non-binary unhealthy BeiDou health codes (`SatH1 > 1`) and real-time Galileo unknown `t_tm` sentinels (`9.999e8`), plus CLI `calibrate-time` subcommand and `ESF-MEAS.calibTtag`/`NAV-STATUS.msss` stream-latency de-embedding.
+- [x] Harden RINEX 3.05 reader for non-binary unhealthy BeiDou health codes (`SatH1 > 1`) and real-time Galileo unknown `t_tm` sentinels (`9.999e8`), plus CLI `calibrate-time` subcommand and `ESF-MEAS.calibTtag`/`NAV-STATUS.msss` stream-latency de-embedding.
 - [ ] Schema v2 and CLI for session-locked Broadcast/Precise runs (`solve` and trajectory/quality export).
 - [ ] Decoded `inspect` and dataset timeline. File identification today is hash and size.
 - [ ] ANTEX, satellite attitude, antenna phase-center variation, wind-up, and receiver antenna calibration.

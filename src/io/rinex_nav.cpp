@@ -82,6 +82,16 @@ double real(std::string_view value) {
 }
 
 /**
+ * @brief Check whether a parsed RINEX optional numeric field encodes an unknown sentinel.
+ * @param value Parsed real field value.
+ * @return True for documented RINEX 3/4 unknown-value sentinels (999999999.999, 0.9999e9, 0.9999e10).
+ * @see IGS RINEX 3.05 Tables A6/A8/A14 and RINEX 4.00-4.02.
+ */
+bool is_unknown_sentinel(double value) noexcept {
+    return value == 999999999.999 || value == 999900000.0 || value == 9999000000.0;
+}
+
+/**
  * @brief Validate an integral numeric field before narrowing.
  * @param value Parsed real field.
  * @param minimum Inclusive minimum.
@@ -239,7 +249,7 @@ GpsLnavEphemeris decode_gps(const NavRows& rows,
     }
 
     auto transmission_s = optional_real(field(rows[7], 4, 19));
-    if (transmission_s && *transmission_s == 999999999.999) {
+    if (transmission_s && is_unknown_sentinel(*transmission_s)) {
         transmission_s.reset();
     }
     std::optional<GnssTime> transmission;
@@ -288,7 +298,7 @@ std::optional<double> modern_delay(std::string_view value) {
     constexpr double unavailable = -0x1p-23;
     constexpr double decimal_tolerance = 1e-18;
     constexpr double maximum = 4095.0 * 0x1p-35;
-    if (!parsed || *parsed == 9999000000.0 || *parsed == 999999999.999 ||
+    if (!parsed || is_unknown_sentinel(*parsed) ||
         std::abs(*parsed - unavailable) <= decimal_tolerance) {
         return std::nullopt;
     }
@@ -338,8 +348,7 @@ GpsCnavEphemeris decode_modern_gps(const NavRows& rows, GpsCnavMessage message,
     const auto top = GnssTime::from_week_tow(prediction_week, top_ns);
 
     auto transmission_s = optional_real(field(rows[last], 4, 19));
-    if (transmission_s && (*transmission_s == 999999999.999 ||
-                           *transmission_s == 9999000000.0)) {
+    if (transmission_s && is_unknown_sentinel(*transmission_s)) {
         transmission_s.reset();
     }
     std::optional<GnssTime> transmission;
@@ -389,7 +398,7 @@ GpsCnavEphemeris decode_modern_gps(const NavRows& rows, GpsCnavMessage message,
  */
 std::optional<double> galileo_bgd(std::string_view value) {
     const auto parsed = optional_real(value);
-    if (!parsed || *parsed == 999999999.999 || *parsed == 9999000000.0) {
+    if (!parsed || is_unknown_sentinel(*parsed)) {
         return std::nullopt;
     }
     if (!gnss::galileo_valid_bgd(parsed)) {
@@ -454,8 +463,7 @@ GalileoEphemeris decode_galileo(const NavRows& rows,
     const auto bgd_e5b = galileo_bgd(field(rows[6], 61, 19));
 
     auto transmission_s = optional_real(field(rows[7], 4, 19));
-    if (transmission_s && (*transmission_s == 999999999.999 ||
-                           *transmission_s == 9999000000.0)) {
+    if (transmission_s && is_unknown_sentinel(*transmission_s)) {
         transmission_s.reset();
     }
     std::optional<GnssTime> transmission;
@@ -485,7 +493,7 @@ GalileoEphemeris decode_galileo(const NavRows& rows,
  */
 std::optional<double> beidou_tgd(std::string_view value) {
     const auto parsed = optional_real(value);
-    if (!parsed || *parsed == 999999999.999 || *parsed == 9999000000.0) {
+    if (!parsed || is_unknown_sentinel(*parsed)) {
         return std::nullopt;
     }
     if (!gnss::beidou_valid_tgd(parsed)) {
@@ -553,13 +561,13 @@ BeidouEphemeris decode_beidou(const NavRows& rows,
     if (accuracy < 0.0) {
         throw std::invalid_argument("Negative BeiDou SV accuracy");
     }
-    const auto sat_h1 = static_cast<std::uint8_t>(integer(at(6, 1), 0, 1));
+    /* RINEX 3.05/gfzrnx converters may emit multi-bit unhealthy BDS health flags (e.g. 4); Oracle still requires sat_h1 == 0. */
+    const auto sat_h1 = static_cast<std::uint8_t>(integer(at(6, 1), 0, 255));
     const auto tgd1 = beidou_tgd(field(rows[6], 42, 19));
     const auto tgd2 = beidou_tgd(field(rows[6], 61, 19));
 
     auto transmission_bdt_s = optional_real(field(rows[7], 4, 19));
-    if (transmission_bdt_s && (*transmission_bdt_s == 999999999.999 ||
-                               *transmission_bdt_s == 9999000000.0)) {
+    if (transmission_bdt_s && is_unknown_sentinel(*transmission_bdt_s)) {
         transmission_bdt_s.reset();
     }
     std::optional<GnssTime> transmission;

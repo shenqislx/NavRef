@@ -3,6 +3,7 @@
 #include "navref/experiment/config.hpp"
 #include "navref/experiment/sensor_audit.hpp"
 #include "navref/experiment/clock_assessment.hpp"
+#include "navref/experiment/time_calibration.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -45,5 +46,20 @@ void write_sensor_audit_summary(const std::filesystem::path& destination,const I
  */
 void write_clock_assessment_summary(const std::filesystem::path& destination,const InputIdentity& input,
     const std::string& receiver_id,const ClockAssessmentResult& result);
+
+/**
+ * @brief Persist dynamic GNSS/IMU time-offset calibration summary, provenance and handoff record.
+ * @param destination Output JSON path.
+ * @param ubx_input Hashed immutable UBX recording identity.
+ * @param nav_input Hashed immutable RINEX navigation input identity.
+ * @param options Calibration options used for the run.
+ * @param result Calibration output and diagnostics.
+ */
+void write_time_calibration_summary(
+    const std::filesystem::path& destination,
+    const InputIdentity& ubx_input,
+    const InputIdentity& nav_input,
+    const TimeCalibrationOptions& options,
+    const TimeCalibrationResult& result);
 
 }

@@ -292,4 +292,129 @@ void write_clock_assessment_summary(const std::filesystem::path& destination,con
     write_json(destination,value);
 }
 
+/**
+ * @brief Persist dynamic GNSS/IMU time-offset calibration summary, provenance and handoff record.
+ * @param destination Output JSON path.
+ * @param ubx_input Hashed immutable UBX recording identity.
+ * @param nav_input Hashed immutable RINEX navigation input identity.
+ * @param options Calibration options used for the run.
+ * @param r Calibration output and diagnostics.
+ */
+void write_time_calibration_summary(
+    const std::filesystem::path& destination,
+    const InputIdentity& ubx_input,
+    const InputIdentity& nav_input,
+    const TimeCalibrationOptions& options,
+    const TimeCalibrationResult& r) {
+    const auto& s = r.reader_stats;
+    Json hw_latency = {
+        {"samples", r.hardware_latency_samples},
+        {"median_ms", r.hardware_latency_median_ms ? Json(*r.hardware_latency_median_ms) : Json(nullptr)},
+        {"p10_ms", r.hardware_latency_p10_ms ? Json(*r.hardware_latency_p10_ms) : Json(nullptr)},
+        {"p90_ms", r.hardware_latency_p90_ms ? Json(*r.hardware_latency_p90_ms) : Json(nullptr)}
+    };
+    Json evaluation = nullptr;
+    if (r.calibration.optimal_evaluation) {
+        const auto& ev = *r.calibration.optimal_evaluation;
+        evaluation = {
+            {"evaluated_intervals", ev.evaluated_intervals},
+            {"student_t_nll", ev.student_t_nll},
+            {"smooth_huber_nll", ev.smooth_huber_nll},
+            {"horizontal_median_m", ev.horizontal_median_m},
+            {"horizontal_p95_m", r.horizontal_p95_m},
+            {"horizontal_rms_m", ev.horizontal_rms_m},
+            {"lever_arm_body_m", Json::array({ev.final_lever_arm_body_m.x(),
+                                              ev.final_lever_arm_body_m.y(),
+                                              ev.final_lever_arm_body_m.z()})},
+            {"accel_bias_mps2", Json::array({ev.final_accel_bias_mps2.x(),
+                                             ev.final_accel_bias_mps2.y(),
+                                             ev.final_accel_bias_mps2.z()})},
+            {"gyro_bias_radps", Json::array({ev.final_gyro_bias_radps.x(),
+                                             ev.final_gyro_bias_radps.y(),
+                                             ev.final_gyro_bias_radps.z()})}
+        };
+    }
+    Json handoff = nullptr;
+    if (r.handoff) {
+        handoff = {
+            {"source_id", r.handoff->source_id},
+            {"offset_s", r.handoff->offset_s},
+            {"sigma_s", r.handoff->sigma_s}
+        };
+    }
+    const char* weighting_name =
+        (options.weighting == fusion::CalibrationWeighting::StudentT) ? "student_t" : "smooth_huber";
+    const Json value{
+        {"schema_version", 1},
+        {"calibration_status", time_offset_calibration_status_name(r.calibration.status)},
+        {"sync_status", clock_sync_status_name(r.final_sync_status)},
+        {"receiver_id", options.receiver_id},
+        {"build", build_identity()},
+        {"inputs", {{"ubx", input_json(ubx_input, true)}, {"rinex_nav", input_json(nav_input, true)}}},
+        {"options", {
+            {"anchor_mode", time_anchor_mode_name(options.anchor_mode)},
+            {"anchor_averaging", options.anchor_averaging},
+            {"weighting", weighting_name},
+            {"min_offset_s", options.min_offset_s},
+            {"max_offset_s", options.max_offset_s},
+            {"bootstrap_samples", options.bootstrap_samples},
+            {"bootstrap_seed", options.bootstrap_seed},
+            {"nominal_rate_override_ticks_per_s",
+             options.nominal_rate_ticks_per_s ? Json(*options.nominal_rate_ticks_per_s) : Json(nullptr)},
+            {"evaluation_start_rel_s",
+             options.evaluation_start_rel_s ? Json(*options.evaluation_start_rel_s) : Json(nullptr)},
+            {"evaluation_end_rel_s",
+             options.evaluation_end_rel_s ? Json(*options.evaluation_end_rel_s) : Json(nullptr)}
+        }},
+        {"coverage", {
+            {"rinex_version", r.rinex_version},
+            {"gps_lnav_records", r.gps_lnav_records},
+            {"gps_cnav_records", r.gps_cnav_records},
+            {"galileo_records", r.galileo_records},
+            {"beidou_records", r.beidou_records},
+            {"skipped_rinex_records", r.skipped_rinex_records},
+            {"imu_samples", r.imu_samples},
+            {"valid_rawx_epochs", r.valid_rawx_epochs},
+            {"spp_solved_epochs", r.spp_solved_epochs},
+            {"spp_failed_epochs", r.spp_failed_epochs},
+            {"tdcp_intervals", r.tdcp_intervals},
+            {"tdcp_failed_intervals", r.tdcp_failed_intervals},
+            {"deembedded_anchor_count", r.deembedded_anchor_count}
+        }},
+        {"clock_tracker", {
+            {"nominal_rate_ticks_per_s", r.nominal_rate_ticks_per_s},
+            {"empirical_rate_ticks_per_s", r.empirical_rate_ticks_per_s},
+            {"updates", r.chronos_updates},
+            {"final_drift_ppm", r.chronos_final_drift_ppm},
+            {"post_warmup_innov_rms_ms", r.chronos_post_warmup_innov_rms_ms}
+        }},
+        {"hardware_stream_latency", hw_latency},
+        {"calibration", {
+            {"optimal_offset_s", r.calibration.optimal_offset_s},
+            {"profile_sigma_s", r.calibration.profile_sigma_s},
+            {"profile_curvature_inv_s2", r.calibration.profile_curvature_inv_s2},
+            {"bootstrap_median_s", r.calibration.bootstrap_median_s},
+            {"bootstrap_sigma_s", r.calibration.bootstrap_sigma_s},
+            {"ci95_low_s", r.calibration.ci95_low_s},
+            {"ci95_high_s", r.calibration.ci95_high_s},
+            {"evaluated_intervals", r.calibration.evaluated_intervals},
+            {"dynamic_intervals", r.calibration.dynamic_intervals},
+            {"optimal_evaluation", evaluation}
+        }},
+        {"physical_offset_handoff", handoff},
+        {"reader", {
+            {"bytes_read", s.bytes_read},
+            {"discarded_bytes", s.discarded_bytes},
+            {"valid_frames", s.valid_frames},
+            {"checksum_failures", s.checksum_failures},
+            {"oversized_candidates", s.oversized_candidates},
+            {"truncated_candidates", s.truncated_candidates},
+            {"valid_nmea_sentences", s.valid_nmea_sentences},
+            {"invalid_nmea_candidates", s.invalid_nmea_candidates}
+        }},
+        {"wall_time_s", r.wall_time_s}
+    };
+    write_json(destination, value);
+}
+
 }
