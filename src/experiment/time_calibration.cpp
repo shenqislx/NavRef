@@ -240,9 +240,22 @@ bool valid_time_calibration_options(const TimeCalibrationOptions& options) noexc
     if (options.anchor_averaging == 0u || options.anchor_averaging > 600u) {
         return false;
     }
+    const fusion::TdcpTimeOffsetPolicy default_cal;
+    const double span = options.max_offset_s - options.min_offset_s;
     if (!std::isfinite(options.min_offset_s) || !std::isfinite(options.max_offset_s) ||
-        options.min_offset_s >= options.max_offset_s) {
+        !std::isfinite(span) || span < 2.0 * default_cal.coarse_step_s - 1e-12 ||
+        (span / default_cal.coarse_step_s) > 10000.0) {
         return false;
+    }
+    if (options.bootstrap_samples == 1u) {
+        return false;
+    }
+    if (options.thermal_feedforward && options.nominal_rate_ticks_per_s) {
+        const double r_ref = options.thermal_feedforward->reference_rate_ticks_per_s;
+        const double r_nom = *options.nominal_rate_ticks_per_s;
+        if (r_ref <= 0.5 * r_nom || r_ref >= 2.0 * r_nom) {
+            return false;
+        }
     }
     if (options.evaluation_start_rel_s && !std::isfinite(*options.evaluation_start_rel_s)) {
         return false;
@@ -381,24 +394,33 @@ TimeCalibrationResult calibrate_ubx_time_alignment(
                             default: break;
                         }
                     }
+                    constexpr std::uint32_t kMaxRolloverStepTicks = 1000000u;
                     for (const std::uint32_t stag : tag_order) {
                         if (mask_by_tag[stag] != 63u) {
                             continue;
                         }
-                        if (!have_unwrap) {
-                            have_unwrap = true;
-                            prev_tag_u32 = stag;
-                        } else {
-                            if (stag < prev_tag_u32 && (prev_tag_u32 - stag) > 0x80000000u) {
-                                wrap_offset += (1LL << 32);
+                        std::int64_t next_wrap = wrap_offset;
+                        if (have_unwrap) {
+                            const std::uint32_t step = stag - prev_tag_u32;
+                            if (step == 0u || step > 0x80000000u) {
+                                continue;
                             }
-                            prev_tag_u32 = stag;
+                            if (stag < prev_tag_u32) {
+                                if (step > kMaxRolloverStepTicks) {
+                                    continue;
+                                }
+                                next_wrap += (1LL << 32);
+                            }
                         }
-                        auto& sample = grouped[stag];
-                        sample.unwrapped_tick = wrap_offset + static_cast<std::int64_t>(stag);
-                        if (!imu_raw.empty() && sample.unwrapped_tick <= imu_raw.back().unwrapped_tick) {
+                        const std::int64_t candidate_tick = next_wrap + static_cast<std::int64_t>(stag);
+                        if (!imu_raw.empty() && candidate_tick <= imu_raw.back().unwrapped_tick) {
                             continue;
                         }
+                        have_unwrap = true;
+                        wrap_offset = next_wrap;
+                        prev_tag_u32 = stag;
+                        auto& sample = grouped[stag];
+                        sample.unwrapped_tick = candidate_tick;
                         imu_raw.push_back(sample);
                         have_last_imu = true;
                         last_imu_tick = sample.unwrapped_tick;
@@ -412,6 +434,11 @@ TimeCalibrationResult calibrate_ubx_time_alignment(
                 auto rawx = io::decode_rawx(frame, options.receiver_id, ubx_source_id);
                 if (have_last_imu && rawx.epoch.native_gps_week && *rawx.epoch.native_gps_week > 0 &&
                     rawx.epoch.measurement_time.resolved() && !rawx.epoch.observations.empty()) {
+                    const auto t_rcv_ns = rawx.epoch.measurement_time.gpst->gpst_ns();
+                    if (!rawx_records.empty() &&
+                        t_rcv_ns <= rawx_records.back().rawx.epoch.measurement_time.gpst->gpst_ns()) {
+                        continue;
+                    }
                     std::optional<double> hw_lat;
                     if (rawx.epoch.native_tow_s) {
                         hw_lat = compute_hardware_stream_latency_s(
@@ -586,20 +613,33 @@ TimeCalibrationResult calibrate_ubx_time_alignment(
             origin_geo = atlas::ecef_to_geodetic(sol.position_ecef_m);
         }
 
-        GnssTime anchor_gpst = sol.reception_time;
-        if (options.anchor_mode == TimeAnchorMode::CalibTagDeembedded && item.hardware_latency_s) {
-            const auto shift_ns = static_cast<std::int64_t>(std::llround(*item.hardware_latency_s * 1e9));
-            anchor_gpst = sol.reception_time.add_ns(shift_ns);
-            ++out.deembedded_anchor_count;
+        /* Never mix WireOrder and CalibTagDeembedded anchors or feed duplicate ticks into Chronos. */
+        const bool monotonic_anchor_tick =
+            spp_anchors.empty() || item.anchor_tick > spp_anchors.back().anchor_tick;
+        if (monotonic_anchor_tick) {
+            if (options.anchor_mode == TimeAnchorMode::WireOrder) {
+                spp_anchors.push_back({
+                    sol.reception_time,
+                    sol.reception_time,
+                    sol.clock_bias_m / kSpeedOfLightMps * 1e3,
+                    item.anchor_tick,
+                    item.anchor_temp_c,
+                    item.rawx.epoch.receiver_clock_reset.value_or(false)
+                });
+            } else if (item.hardware_latency_s) {
+                const auto shift_ns =
+                    static_cast<std::int64_t>(std::llround(*item.hardware_latency_s * 1e9));
+                ++out.deembedded_anchor_count;
+                spp_anchors.push_back({
+                    sol.reception_time,
+                    sol.reception_time.add_ns(shift_ns),
+                    sol.clock_bias_m / kSpeedOfLightMps * 1e3,
+                    item.anchor_tick,
+                    item.anchor_temp_c,
+                    item.rawx.epoch.receiver_clock_reset.value_or(false)
+                });
+            }
         }
-        spp_anchors.push_back({
-            sol.reception_time,
-            anchor_gpst,
-            sol.clock_bias_m / kSpeedOfLightMps * 1e3,
-            item.anchor_tick,
-            item.anchor_temp_c,
-            item.rawx.epoch.receiver_clock_reset.value_or(false)
-        });
 
         if (phase_reqs.size() >= 4u) {
             gnss::EpochAntennaKinematics tdcp_ant;
@@ -677,6 +717,7 @@ TimeCalibrationResult calibrate_ubx_time_alignment(
         const auto& a = spp_anchors[k];
         batch.push_back({a.anchor_tick, a.t_anchor_gpst, a.anchor_temp_c, a.clk_reset});
         const bool flush = (batch.size() >= options.anchor_averaging) ||
+                           a.clk_reset ||
                            (k + 1u == spp_anchors.size()) ||
                            (k + 1u < spp_anchors.size() && spp_anchors[k + 1u].clk_reset);
         if (!flush) {
@@ -684,14 +725,17 @@ TimeCalibrationResult calibrate_ubx_time_alignment(
         }
         const auto upd = (batch.size() == 1u) ? tracker.update(batch.front())
                                               : tracker.update_averaged(batch);
-        if (upd.innovation_s && k >= 20u) {
+        const double t_rel = static_cast<double>(a.t_phys.gpst_ns() - t0_ns) * 1e-9;
+        if (upd.innovation_s && t_rel >= clock_policy.warmup_duration_s) {
             innovs_ms.push_back(*upd.innovation_s * 1e3);
         }
-        if (auto mp = tracker.snapshot_mapper(a.anchor_temp_c)) {
-            mappers.push_back({a.anchor_tick, *mp});
+        if ((upd.status == ClockUpdateStatus::Initialized ||
+             upd.status == ClockUpdateStatus::Updated)) {
+            if (auto mp = tracker.snapshot_mapper(a.anchor_temp_c)) {
+                mappers.push_back({a.anchor_tick, *mp});
+            }
         }
         if (outputs.anchors_csv) {
-            const double t_rel = static_cast<double>(a.t_phys.gpst_ns() - t0_ns) * 1e-9;
             *outputs.anchors_csv << t_rel << ',' << a.anchor_tick << ',';
             if (a.anchor_temp_c) {
                 *outputs.anchors_csv << *a.anchor_temp_c;

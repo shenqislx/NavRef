@@ -54,6 +54,24 @@ TEST(TimeCalibration, OptionValidation) {
     bad_window.evaluation_start_rel_s = 500.0;
     bad_window.evaluation_end_rel_s = 400.0;
     EXPECT_FALSE(valid_time_calibration_options(bad_window));
+
+    auto narrow_grid = opts;
+    narrow_grid.min_offset_s = 0.0;
+    narrow_grid.max_offset_s = 0.005;
+    EXPECT_FALSE(valid_time_calibration_options(narrow_grid));
+
+    auto bad_boot = opts;
+    bad_boot.bootstrap_samples = 1u;
+    EXPECT_FALSE(valid_time_calibration_options(bad_boot));
+
+    auto ok_boot_zero = opts;
+    ok_boot_zero.bootstrap_samples = 0u;
+    EXPECT_TRUE(valid_time_calibration_options(ok_boot_zero));
+
+    auto bad_thermal = opts;
+    bad_thermal.nominal_rate_ticks_per_s = 42730.0;
+    bad_thermal.thermal_feedforward = ThermalFeedforwardModel{25.0, 1000.0, -1.0};
+    EXPECT_FALSE(valid_time_calibration_options(bad_thermal));
 }
 
 /**
@@ -156,6 +174,65 @@ TEST(TimeCalibration, WritesSummaryJson) {
     EXPECT_TRUE(parsed.at("physical_offset_handoff").is_null());
 
     std::filesystem::remove_all(dir);
+}
+
+/**
+ * @brief Encode one complete 6-axis UBX-ESF-RAW frame with a given 32-bit sensor_time_tag.
+ * @param stag 32-bit native sensor time tag.
+ * @return Checksum-valid binary UBX-ESF-RAW frame.
+ */
+std::string make_esf_raw_frame(std::uint32_t stag) {
+    /* 4-byte reserved header + 6 records (GX, GY, GZ, AX, AY, AZ) x 8 bytes = 52 bytes payload. */
+    std::string payload(52u, '\0');
+    const std::uint8_t types[6] = {14u, 13u, 5u, 16u, 17u, 18u};
+    for (std::size_t k = 0; k < 6u; ++k) {
+        const std::size_t off = 4u + 8u * k;
+        const std::uint32_t word = (static_cast<std::uint32_t>(types[k]) << 24u);
+        payload[off + 0u] = static_cast<char>(word & 0xFFu);
+        payload[off + 1u] = static_cast<char>((word >> 8u) & 0xFFu);
+        payload[off + 2u] = static_cast<char>((word >> 16u) & 0xFFu);
+        payload[off + 3u] = static_cast<char>((word >> 24u) & 0xFFu);
+        payload[off + 4u] = static_cast<char>(stag & 0xFFu);
+        payload[off + 5u] = static_cast<char>((stag >> 8u) & 0xFFu);
+        payload[off + 6u] = static_cast<char>((stag >> 16u) & 0xFFu);
+        payload[off + 7u] = static_cast<char>((stag >> 24u) & 0xFFu);
+    }
+    std::string frame;
+    frame.push_back(static_cast<char>(0xB5u));
+    frame.push_back(static_cast<char>(0x62u));
+    frame.push_back(static_cast<char>(0x10u));
+    frame.push_back(static_cast<char>(0x03u));
+    frame.push_back(static_cast<char>(payload.size() & 0xFFu));
+    frame.push_back(static_cast<char>((payload.size() >> 8u) & 0xFFu));
+    frame.append(payload);
+    std::uint8_t ck_a = 0u;
+    std::uint8_t ck_b = 0u;
+    for (std::size_t i = 2u; i < frame.size(); ++i) {
+        ck_a = static_cast<std::uint8_t>(ck_a + static_cast<std::uint8_t>(frame[i]));
+        ck_b = static_cast<std::uint8_t>(ck_b + ck_a);
+    }
+    frame.push_back(static_cast<char>(ck_a));
+    frame.push_back(static_cast<char>(ck_b));
+    return frame;
+}
+
+/**
+ * @brief Verify ESF-RAW unwrapping accepts genuine 32-bit wrap while rejecting backsteps and reboot jumps.
+ */
+TEST(TimeCalibration, EsfRawUnwrapRejectsBackstepAndRebootRollover) {
+    std::string stream;
+    stream += make_esf_raw_frame(0xFFFFFF00u); /* Accepted (#1). */
+    stream += make_esf_raw_frame(0xFFFFFE00u); /* Backward out-of-order: rejected. */
+    stream += make_esf_raw_frame(0x00000080u); /* Genuine 32-bit wrap (+384 ticks): accepted (#2). */
+    stream += make_esf_raw_frame(0x00000200u); /* Normal forward (+384 ticks): accepted (#3). */
+    stream += make_esf_raw_frame(0x90000000u); /* Large jump (> 2^31): rejected. */
+    stream += make_esf_raw_frame(0x00000380u); /* Normal forward from #3 (+384 ticks): accepted (#4). */
+
+    std::istringstream ubx_in(stream);
+    std::istringstream nav_in(minimal_rinex_header());
+    const auto result = calibrate_ubx_time_alignment(ubx_in, nav_in, "synth.ubx", "empty.rnx");
+    EXPECT_EQ(result.imu_samples, 4u);
+    EXPECT_EQ(result.calibration.status, fusion::TimeOffsetCalibrationStatus::InsufficientData);
 }
 
 }
