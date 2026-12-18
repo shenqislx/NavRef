@@ -1,6 +1,6 @@
 # NavRef Software Architecture
 
-Status: accepted architecture (v0.8). Phase 0 and the Phase 1 library through 1.8b1 are implemented as described below. Phases 2–7 remain design.
+Status: accepted architecture (v0.9). Phase 0 and Phase 1 through 1.9c (`1e76652`) are implemented as described below. Phase 2 is specified in [Phase 2 INS design](phase2-ins-design.md); Phases 2–7 remain design.
 
 ## Purpose
 
@@ -23,7 +23,7 @@ Prefer expressive, memorable English module and variable names. Literary referen
 
 Favor precise technical identifiers for mathematical quantities, units, coordinate frames, public data schemas and protocol fields; expressive names may supplement them rather than obscure their semantics. Document non-obvious names in a glossary and use one name per concept. Maintain consistent casing and naming conventions across modules.
 
-Adopt a name when its module exists and record it in the coding-conventions glossary. ChronosClockMapper, navref::atlas, and navref::gnss::Oracle are adopted. Other glossary entries remain proposals.
+Adopt a name when its module exists and record it in the coding-conventions glossary. `ChronosClockMapper`, `ChronosClockTracker`, `navref::atlas`, and `navref::gnss::Oracle` are adopted. Other glossary entries remain proposals.
 
 ## Logical layers
 
@@ -55,7 +55,7 @@ NavRef/
   CMakePresets.json
 ```
 
-`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_fusion` holds the GPS single-epoch SPP, Doppler, and sequential position/velocity adapters. `navref_experiment` holds configuration, manifests, and the sensor-timing audit. Directories for INS mechanization, smoothing, and quality, and the `scripts/` and `data/` trees, are created when those modules start.
+`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_fusion` holds the multi-constellation (`G+E+C`) single-epoch SPP, Huber-IRLS Doppler, sequential position/velocity, nonlinear TDCP displacement, and 21-state Delayed-State TDCP-ESKF dynamic time-offset calibrator. `navref_experiment` holds configuration, manifests, `sensor-audit`, and bounded-memory `clock-assess`. Directories for native INS mechanization (`navref_ins` / `src/ins/`), smoothing, and quality are scheduled for Phase 2 ([Phase 2 INS design](phase2-ins-design.md)).
 
 ## Common data types
 
@@ -128,9 +128,14 @@ Phase 1 includes the following ordered workstreams after the broadcast observati
 - 1.6b: GPS code stochastic model and full covariance whitening.
 - 1.7a–c: Doppler velocity, Doppler noise, and sequential single-epoch position and velocity.
 - 1.8a: NAV-PVT, NAV2-PVT, ESF, NAV-ATT, and NAV-STATUS decoding.
-- 1.8b1: Native GNSS/IMU timing audit. Numerical NAV-PVT comparison waits on a justified time association.
+- 1.8b1–1.8b2b2: Native GNSS/IMU timing audit (`sensor-audit`), bounded-memory long-duration clock assessment (`clock-assess`), multi-clock system identification, and RAW thermal clock characterization.
+- 1.8c: Explicit `ReceptionTimeConvention::{PhysicalGpst, ReceiverLocalTag}` outer fixed-point refinement ($t_{\mathrm{phys}} = t_{\mathrm{rcv}} - b_{\mathrm{rcv}}/c$) for SPP and position-velocity.
+- 1.8d–1.8e: Galileo (I/NAV, F/NAV, BGD) and BeiDou (D1/D2 MEO/IGSO/GEO, TGD1) broadcast ephemerides and 4/5/6-state multi-constellation (`G+E+C`) SPP/Doppler.
+- 1.9a: Optional continuous Huber-IRLS Doppler weighting and multi-constellation (`G+E+C`) nonlinear TDCP displacement (`solve_tdcp_displacement`).
+- 1.9b: `ChronosClockTracker` two-state bias-drift KF with optional linear thermal feedforward, `BiasOnly` reset, multi-anchor averaging, and explicit `ClockSyncStatus`.
+- 1.9c: 21-state Delayed-State (Stochastic-Cloning) TDCP-ESKF dynamic time-offset calibrator (`calibrate_tdcp_time_offset`) with everywhere-$C^\infty$ Student-t / Smooth Pseudo-Huber profile likelihood and 5 s block-bootstrap.
 
-Phase 0, the broadcast chain through Phase 1.5.1, and the workstreams above through 1.8b1 are in the tree. Phase 1 is still open: schema v1 does not run a solver or lock a product mode, ANTEX and Klobuchar are absent, and real F9K logs have not been compared with a NavRef trajectory. Phases 2–7 have no implementation.
+Phase 0 and Phase 1 through 1.9c (`1e76652`) are in the tree, with independent cross-day validation on two real ZED-F9K dynamic road tests (Dec 15 and Dec 18, 2026; [Issue #30](https://github.com/shenqislx/NavRef/issues/30)). Remaining Phase 1 hygiene items (RINEX 3.05 non-binary BDS health / Galileo `t_tm` sentinel hardening, `calibrate-time` / `solve` CLI, ANTEX, Klobuchar) and Phase 2–7 INS/fusion work are tracked in [Phase 2 INS design](phase2-ins-design.md).
 
 Phase 1.5.3a implements native orbit/clock input and interpolation; 1.5.3b adds GPS Bias-SINEX and code bias resolution against an explicitly bound IF clock datum. Phase 1.5.3c1 shares the physical geometry/observation equations between the existing broadcast API and a native precise adapter; it requires explicit compatible frame, orbit reference, clock datum and periodic relativity convention. CoM-to-signal-APC offset and offset rate are supplied by an external calibrated antenna/attitude evaluator; no ANTEX reader or satellite attitude model is implemented yet. Phase 1.5.3c2 adds an owning per-receiver epoch product selector, frozen local model plans, partial observation coverage checks and same-mode outage/continuity diagnostics. This is a model-layer selector, not an estimator or experiment/CLI adapter. Provide exactly two user-facing product modes: Broadcast (LNAV-first with CNAV TGD/ISC metadata) and Precise Orbit & Clock (SP3 + CLK + compatible OSB/DCB). Choose one mode and compatible datum before estimator initialization and keep it for the entire processing session. Missing coverage excludes affected rows; no epoch plan is produced only if no usable rows remain. A later epoch may resume only the same mode. A different mode requires a separate estimator session. Do not substitute or mix incompatible products. See GNSS conventions and experiment protocol.
 
@@ -164,4 +169,16 @@ NavigationGroup records priority-message association independently of ClockDomai
 
 UBX message definitions and payload decoders are consolidated in ubx_protocol.hpp/.cpp; UbxReader and UbxPayloadView remain independent transport and byte-access layers. No change to decoder behavior.
 
-Phase 1.8b1 adds `navref sensor-audit`. It writes native GNSS and IMU timing diagnostics for one UBX log (schema 2) and does not infer an absolute clock mapping. See [sensor timing assessment](sensor-timing-assessment.md). NAV-PVT comparison remains later work.
+Phase 1.8b1 adds `navref sensor-audit`. It writes native GNSS and IMU timing diagnostics for one UBX log (schema 2/3/4) and does not infer an absolute clock mapping. See [sensor timing assessment](sensor-timing-assessment.md).
+
+Phase 1.8b2a–1.8b2b2 adds `navref clock-assess` for bounded-memory long-duration clock diagnostics, per-axis MEAS sequence continuity, multi-clock system identification ([multi-clock identification](multi-clock-identification.md)), and thermal RAW oscillator rate characterization ([direct timebase assessment](direct-timebase-assessment.md)).
+
+Phase 1.8c adds explicit `ReceptionTimeConvention::{PhysicalGpst, ReceiverLocalTag}` to SPP and position-velocity so receiver-local measurement tags (`rcvTow`) are iteratively refined to physical reception GPST ($t_{\mathrm{phys}} = t_{\mathrm{rcv}} - b_{\mathrm{rcv}}/c$) without mutating immutable epoch history.
+
+Phase 1.8d–1.8e extends `read_rinex_nav`, `Oracle`, and `solve_pseudorange_position_epoch` / `solve_doppler_velocity_epoch` to Galileo (I/NAV, F/NAV, BGD) and BeiDou (D1/D2 MEO/IGSO/GEO, CGCS2000 constants, BDT-to-GPST conversion, TGD1), generalizing SPP across all non-empty subsets of `{GPS, Galileo, BeiDou}` (4/5/6 states with explicit ISBs and constellation-subset clock datums).
+
+Phase 1.9a adds opt-in continuous Huber-IRLS weighting (`RobustWeightingPolicy`) to Doppler velocity and implements multi-constellation (`G+E+C`) nonlinear TDCP displacement (`solve_tdcp_displacement`) with lock-time/arc/ephemeris/slip QC, clock-reset absorption, and Huber-IRLS outlier suppression.
+
+Phase 1.9b adds `ChronosClockTracker` to `navref_core`: a two-state bias-drift Kalman tracker with integrated-Wiener process noise, optional linear thermal feedforward, `BiasOnly` reset, multi-anchor averaging, Joseph-form updates, and explicit `ClockSyncStatus::{Unresolved, RelativeRateTracked, PhysicalOffsetCalibrated}`.
+
+Phase 1.9c adds `calibrate_tdcp_time_offset` to `navref_fusion`: a 21-state Delayed-State (Stochastic-Cloning) TDCP-ESKF dynamic time-offset calibrator in local NED using everywhere-$C^\infty$ Student-t and Smooth Pseudo-Huber profile log-likelihood, 5 s stationary block-bootstrap, dynamic excitation/curvature identifiability gates, and conservative `PhysicalOffsetCalibration` handoff to `ChronosClockTracker`. Cross-day validation on Dec 15 and Dec 18 road tests satisfies the entry gate for Phase 2 ([Phase 2 INS design](phase2-ins-design.md)).
