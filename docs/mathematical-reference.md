@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.36. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.37. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -304,6 +304,14 @@ $$
 $$
 
 Gyro noise may be shared with state propagation; do not assume its induced velocity measurement noise is independent without justification. Antenna phase-center corrections may depend on frequency. Mounting rotations are distinct from dynamic attitude.
+
+### Implemented alignment and loosely coupled GNSS/INS ESKF (Phase 2.2)
+
+- **State layout & stochastic cloning** (`include/navref/fusion/loosely_coupled_eskf.hpp`, `src/fusion/loosely_coupled_eskf.cpp`): Core 15D ECEF `NavState` tangent $[\delta\mathbf{r}^e,\;\delta\mathbf{v}^e,\;\delta\boldsymbol{\theta}^b,\;\delta\mathbf{b}_g^b,\;\delta\mathbf{b}_a^b]^T$, optional 3D online body-frame antenna lever arm $\delta\mathbf{l}^b$ (indices 15–17, optional random walk), and transient 6D stochastic-cloned TDCP anchor pose $[\delta\mathbf{r}_0^e,\;\delta\boldsymbol{\theta}_0^b]^T$ augmented via $P_{\mathrm{aug}} = \begin{bmatrix} P & P J_{\mathrm{clone}}^T \\ J_{\mathrm{clone}} P & J_{\mathrm{clone}} P J_{\mathrm{clone}}^T \end{bmatrix}$ at $t_0$ and marginally removed after updating at $t_1$. Local-NED initial tilt/yaw prior covariance $P_\theta^n = \operatorname{diag}(\sigma_{\mathrm{tilt}}^2,\sigma_{\mathrm{tilt}}^2,\sigma_{\mathrm{yaw}}^2)$ maps into right-local body tangent space via $P_\theta^b = (R_b^n)^T P_\theta^n R_b^n$.
+- **Alignment & static detection**: `align_coarse_leveling` aligns stationary mean specific force $-\bar{\mathbf{f}}^b/\|\bar{\mathbf{f}}^b\|$ exactly to local WGS-84 plumb-line down $\mathbf{g}^e/\|\mathbf{g}^e\|$ (using `atan2` shortest-arc plumb correction) and seeds $\mathbf{b}_g^b = \bar{\boldsymbol{\omega}}^b - (R_b^e)^T \boldsymbol{\omega}_{ie}^e$. `align_kinematic_yaw_from_acceleration` solves mounting-agnostic 2D Kabsch heading alignment from matched leveled IMU and NED GNSS velocity increments without relying on receiver NVRAM `ESF-ALG`. `detect_static_window` combines IMU gyro/accel dispersion, mean angular rate, WGS-84 gravity magnitude residual, and optional GNSS speed confirmation.
+- **Pure measurement models & unified robust update**: `build_gnss_position_model`, `build_gnss_velocity_model`, `build_tdcp_displacement_model`, `build_zupt_model`, `build_zaru_model` (Earth-rate-aware $\mathbf{h}_{\mathrm{zaru}} = (R_b^e)^T\boldsymbol{\omega}_{ie}^e + \mathbf{b}_g^b$ with $\partial\mathbf{h}/\partial\delta\boldsymbol{\theta}^b = [(R_b^e)^T\boldsymbol{\omega}_{ie}^e]_\times$), and opt-in `build_nhc_model` (requiring explicit body-to-vehicle rotation $R_b^v$ and optional vehicle lever arm $\mathbf{l}_v^b$, projecting lateral/vertical velocity $S_{\mathrm{nhc}} R_b^v [(R_b^e)^T\mathbf{v}^e + (\boldsymbol{\omega}^b - (R_b^e)^T\boldsymbol{\omega}_{ie}^e)\times\mathbf{l}_v^b]$) all return `(innovation, H, R_m)` and share the unified Joseph-form update (`apply_measurement_model`) with continuous robust weighting (`None`, `Huber`, `SmoothHuber`, `StudentT`), optional chi-squared gate, and full-state `SO(3)` right-Jacobian covariance reset across both active and cloned attitude blocks. Multi-step `propagate_to` splits IMU boundary intervals via `ins::interpolate_imu_rate`, rolls back atomically on any gap/uncalibrated-time violation, and accumulates composite $(\Phi_{15}, Q_{d,15})$ for Phase 2.3 RTS smoothing.
+
+Code: `src/fusion/loosely_coupled_eskf.cpp`. Tests: `tests/fusion/loosely_coupled_eskf_test.cpp` (finite-difference Jacobian verification across all 6 models, closed-loop 3D driving NEES/NIS/PSD consistency, outlier suppression, NHC, and Van Loan agreement).
 
 ## 7. GNSS observations — accepted baseline
 
