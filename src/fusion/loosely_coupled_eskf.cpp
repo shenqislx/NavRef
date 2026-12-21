@@ -221,6 +221,36 @@ bool valid_active_dimension(bool estimate_lever_arm, int active_state_dim) noexc
     return active_state_dim == base_dim || active_state_dim == base_dim + kTdcpCloneDim;
 }
 
+/**
+ * @brief Check whether active_state_dim matches any legal ESKF layout (15, 18, 21 or 24).
+ * @param active_state_dim Candidate column count.
+ * @return True if active_state_dim is 15, 18, 21 or 24.
+ */
+bool valid_any_active_dimension(int active_state_dim) noexcept {
+    return active_state_dim == kInsErrorStateDimension ||
+           active_state_dim == kInsErrorStateDimension + 3 ||
+           active_state_dim == kInsErrorStateDimension + kTdcpCloneDim ||
+           active_state_dim == kInsErrorStateDimension + 3 + kTdcpCloneDim;
+}
+
+/**
+ * @brief Query the exact ImuIncrementStatus explaining why a sample pair failed interpolation.
+ * @param s0 Start-of-interval IMU sample.
+ * @param s1 End-of-interval IMU sample.
+ * @param policy Synchronization, clock-segment and gap bounds.
+ * @return Specific ImuIncrementStatus failure code (falls back to InvalidSample if pair itself passed).
+ */
+ins::ImuIncrementStatus diagnose_imu_pair_failure(
+    const ins::ImuRateSample& s0,
+    const ins::ImuRateSample& s1,
+    const ins::ImuIncrementPolicy& policy) noexcept {
+    const auto res = ins::build_imu_increment(
+        s0, s1, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), policy);
+    return (res.status != ins::ImuIncrementStatus::Success)
+               ? res.status
+               : ins::ImuIncrementStatus::InvalidSample;
+}
+
 }
 
 /**
@@ -375,13 +405,16 @@ std::optional<CovarianceDiagnostics> inspect_eskf_covariance(
 
     const Eigen::Index n = covariance.rows();
     const double max_abs = std::max(1.0, covariance.cwiseAbs().maxCoeff());
+    constexpr double kMinPositiveDiag = 1e-300;
+    constexpr double kZeroRoundoffFloor = 1e-30;
     Eigen::VectorXd scale(n);
     bool zero_diag_violation = false;
+    bool neg_diag_violation = false;
     for (Eigen::Index i = 0; i < n; ++i) {
         const double diag = covariance(i, i);
-        if (diag > 0.0) {
+        if (diag > kMinPositiveDiag) {
             scale(i) = std::sqrt(diag);
-        } else if (diag == 0.0) {
+        } else if (diag >= -kZeroRoundoffFloor) {
             const double row_max = covariance.row(i).cwiseAbs().maxCoeff();
             const double col_max = covariance.col(i).cwiseAbs().maxCoeff();
             if (std::max(row_max, col_max) > tolerance * max_abs) {
@@ -389,7 +422,8 @@ std::optional<CovarianceDiagnostics> inspect_eskf_covariance(
             }
             scale(i) = 1.0;
         } else {
-            /* Negative diagonal variance: normalize by sqrt(|diag|) so correlation has -1 on diagonal. */
+            /* Materially negative diagonal variance: preserve -1 on diagonal so PSD fails clearly. */
+            neg_diag_violation = true;
             scale(i) = std::sqrt(-diag);
         }
     }
@@ -397,16 +431,28 @@ std::optional<CovarianceDiagnostics> inspect_eskf_covariance(
     Eigen::MatrixXd normalized(n, n);
     for (Eigen::Index i = 0; i < n; ++i) {
         for (Eigen::Index j = 0; j < n; ++j) {
-            normalized(i, j) = covariance(i, j) / (scale(i) * scale(j));
+            const double denom = scale(i) * scale(j);
+            if (!std::isfinite(denom) || denom <= 0.0) {
+                return std::nullopt;
+            }
+            normalized(i, j) = covariance(i, j) / denom;
         }
     }
     if (!normalized.allFinite()) {
-        return std::nullopt;
+        try {
+            CovarianceDiagnostics fallback = inspect_covariance(covariance, tolerance, tolerance);
+            if (zero_diag_violation || neg_diag_violation) {
+                fallback.positive_semidefinite = false;
+            }
+            return fallback;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
     }
 
     try {
         CovarianceDiagnostics diag = inspect_covariance(normalized, tolerance, tolerance);
-        if (zero_diag_violation) {
+        if (zero_diag_violation || neg_diag_violation) {
             diag.positive_semidefinite = false;
         }
         return diag;
@@ -828,7 +874,7 @@ std::optional<EskfMeasurementModel> build_zupt_model(
     const NavState& state,
     int active_state_dim,
     const ZuptMeasurement& measurement) noexcept {
-    if (!ins::valid_nav_state(state) || active_state_dim < kInsErrorStateDimension ||
+    if (!ins::valid_nav_state(state) || !valid_any_active_dimension(active_state_dim) ||
         !std::isfinite(measurement.velocity_sigma_mps) || measurement.velocity_sigma_mps <= 0.0) {
         return std::nullopt;
     }
@@ -853,7 +899,7 @@ std::optional<EskfMeasurementModel> build_zaru_model(
     const NavState& state,
     int active_state_dim,
     const ZaruMeasurement& measurement) noexcept {
-    if (!ins::valid_nav_state(state) || active_state_dim < kInsErrorStateDimension ||
+    if (!ins::valid_nav_state(state) || !valid_any_active_dimension(active_state_dim) ||
         !measurement.raw_gyro_radps.allFinite() ||
         !std::isfinite(measurement.gyro_sigma_radps) || measurement.gyro_sigma_radps <= 0.0) {
         return std::nullopt;
@@ -888,7 +934,7 @@ std::optional<EskfMeasurementModel> build_nhc_model(
     int active_state_dim,
     const NhcMeasurement& measurement) noexcept {
     if (!ins::valid_nav_state(state) || !raw_gyro_radps.allFinite() ||
-        active_state_dim < kInsErrorStateDimension ||
+        !valid_any_active_dimension(active_state_dim) ||
         !valid_unit_quaternion(measurement.body_to_vehicle) ||
         !measurement.vehicle_lever_arm_body_m.allFinite() ||
         !std::isfinite(measurement.lateral_sigma_mps) || measurement.lateral_sigma_mps <= 0.0 ||
@@ -1300,7 +1346,8 @@ EskfPropagationResult LooselyCoupledEskf::propagate_to(
             samples[next_idx - 1u], samples[next_idx], current_time_, policy_.imu_policy);
         if (!interp) {
             out.status = EskfPropagationStatus::ImuDataFailure;
-            out.imu_status = ins::ImuIncrementStatus::InvalidSample;
+            out.imu_status = diagnose_imu_pair_failure(
+                samples[next_idx - 1u], samples[next_idx], policy_.imu_policy);
             return out;
         }
         s_curr = *interp;
@@ -1327,7 +1374,8 @@ EskfPropagationResult LooselyCoupledEskf::propagate_to(
                 s_curr, s_raw_next, target_time, policy_.imu_policy);
             if (!interp) {
                 out.status = EskfPropagationStatus::ImuDataFailure;
-                out.imu_status = ins::ImuIncrementStatus::InvalidSample;
+                out.imu_status = diagnose_imu_pair_failure(
+                    s_curr, s_raw_next, policy_.imu_policy);
                 return rollback(out);
             }
             s_next = *interp;
@@ -1365,23 +1413,26 @@ bool LooselyCoupledEskf::clone_tdcp_anchor() noexcept {
     if (!initialized_) {
         return false;
     }
-    if (tdcp_clone_) {
-        marginalize_tdcp_clone();
-    }
 
     const int base_dim = base_state_dimension();
     const int aug_dim = base_dim + kTdcpCloneDim;
+    if (covariance_.rows() < base_dim || covariance_.cols() < base_dim) {
+        return false;
+    }
+
+    /* Build augmented covariance from the active base block before mutating any state. */
+    const Eigen::MatrixXd P_base = covariance_.topLeftCorner(base_dim, base_dim);
 
     Eigen::MatrixXd J_clone = Eigen::MatrixXd::Zero(kTdcpCloneDim, base_dim);
     J_clone.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity();
     J_clone.block<3, 3>(3, 6) = Eigen::Matrix3d::Identity();
 
     Eigen::MatrixXd P_aug = Eigen::MatrixXd::Zero(aug_dim, aug_dim);
-    P_aug.topLeftCorner(base_dim, base_dim) = covariance_;
-    P_aug.topRightCorner(base_dim, kTdcpCloneDim) = covariance_ * J_clone.transpose();
-    P_aug.bottomLeftCorner(kTdcpCloneDim, base_dim) = J_clone * covariance_;
+    P_aug.topLeftCorner(base_dim, base_dim) = P_base;
+    P_aug.topRightCorner(base_dim, kTdcpCloneDim) = P_base * J_clone.transpose();
+    P_aug.bottomLeftCorner(kTdcpCloneDim, base_dim) = J_clone * P_base;
     P_aug.bottomRightCorner(kTdcpCloneDim, kTdcpCloneDim) =
-        J_clone * covariance_ * J_clone.transpose();
+        J_clone * P_base * J_clone.transpose();
     P_aug = 0.5 * (P_aug + P_aug.transpose());
     if (!P_aug.allFinite()) {
         return false;
@@ -1594,6 +1645,7 @@ EskfUpdateResult LooselyCoupledEskf::apply_measurement_model(
     const EskfMeasurementModel& model,
     const EskfRobustPolicy& robust) noexcept {
     EskfUpdateResult out{};
+    out.robust_weight = 0.0;
     if (!initialized_) {
         out.status = EskfUpdateStatus::NotInitialized;
         return out;

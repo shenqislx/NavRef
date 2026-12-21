@@ -559,6 +559,9 @@ public:
      * @brief Apply an ECEF GNSS antenna velocity measurement update.
      * @param measurement GNSS velocity observation, covariance and optional raw gyro rate.
      * @return Update status, innovation, NIS, robust weight and 15D reset diagnostics.
+     * @note When measurement.raw_gyro_radps is absent, uses the last propagated raw IMU gyro rate,
+     *       or falls back to gyroscope_bias_radps (zero angular rate) before any IMU step has run;
+     *       supply raw_gyro_radps explicitly if updating with a nonzero lever arm prior to IMU propagation.
      */
     [[nodiscard]] EskfUpdateResult update_gnss_velocity(
         const GnssVelocityMeasurement& measurement) noexcept;
@@ -591,6 +594,9 @@ public:
      * @brief Apply an opt-in vehicle non-holonomic constraint (lateral/vertical velocity = 0).
      * @param measurement Explicit body-to-vehicle mounting rotation, optional lever arm and sigmas.
      * @return Update status, innovation, NIS, robust weight and 15D reset diagnostics.
+     * @note When measurement.raw_gyro_radps is absent, uses the last propagated raw IMU gyro rate,
+     *       or falls back to gyroscope_bias_radps before any IMU step has run; supply raw_gyro_radps
+     *       explicitly if vehicle_lever_arm_body_m is nonzero prior to IMU propagation.
      */
     [[nodiscard]] EskfUpdateResult update_nhc(const NhcMeasurement& measurement) noexcept;
 

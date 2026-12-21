@@ -137,9 +137,9 @@ std::vector<SyntheticTruthStep> generate_driving_trajectory(
             omega_eb_b.z() = 0.08 * std::sin(kPi * u);
         } else if (t_s >= 13.0 && t_s < 35.0) {
             const double tau = t_s - 13.0;
-            omega_eb_b.z() = 0.25 * std::sin(2.0 * kPi * tau / 11.0);
-            omega_eb_b.x() = 0.03 * std::cos(2.0 * kPi * tau / 7.0);
-            omega_eb_b.y() = 0.02 * std::sin(2.0 * kPi * tau / 9.0);
+            omega_eb_b.z() = 0.28 * std::sin(2.0 * kPi * tau / 11.0);
+            omega_eb_b.x() = 0.16 * std::cos(2.0 * kPi * tau / 7.0);
+            omega_eb_b.y() = 0.14 * std::sin(2.0 * kPi * tau / 9.0);
             a_kin_b.x() = 0.4 * std::cos(2.0 * kPi * tau / 11.0);
             a_kin_b.y() = 0.9 * std::sin(2.0 * kPi * tau / 11.0);
         } else if (t_s >= 35.0 && t_s < 43.0) {
@@ -468,6 +468,13 @@ TEST(LooselyCoupledEskfTest, RejectsUncalibratedImuAndRollsBackOnMidIntervalGap)
     EXPECT_EQ(eskf.current_time(), t0);
     EXPECT_EQ(eskf.state().position_ecef_m, state.position_ecef_m);
     EXPECT_LT((eskf.covariance() - cov_before).cwiseAbs().maxCoeff(), 1e-15);
+
+    /* Boundary interpolation failure at target_time inside a gapped tail interval preserves exact status. */
+    const auto res_tail_gap =
+        eskf.propagate_to(GnssTime::from_gpst_ns(t0.gpst_ns() + 60000000LL), gapped_samples);
+    EXPECT_EQ(res_tail_gap.status, EskfPropagationStatus::ImuDataFailure);
+    EXPECT_EQ(res_tail_gap.imu_status, ins::ImuIncrementStatus::ExcessiveTimeGap);
+    EXPECT_EQ(eskf.current_time(), t0);
 }
 
 TEST(LooselyCoupledEskfTest, ClosedLoop3DDrivingTrajectoryNeesNisPsdAndLeverArmConvergence) {
@@ -478,12 +485,21 @@ TEST(LooselyCoupledEskfTest, ClosedLoop3DDrivingTrajectoryNeesNisPsdAndLeverArmC
     constexpr double kDt = 0.01;
     const auto truth = generate_driving_trajectory(50.0, kDt, origin, b_g_true, b_a_true);
 
+    /* Portable deterministic Box-Muller normal generator independent of libstdc++/libc++. */
     std::mt19937_64 rng(20261221u);
-    std::normal_distribution<double> normal(0.0, 1.0);
+    const auto uniform_01 = [&]() -> double {
+        constexpr double kScale = 1.0 / 9007199254740992.0;
+        return (static_cast<double>(rng() >> 11u) + 0.5) * kScale;
+    };
+    const auto rand_normal = [&]() -> double {
+        const double u1 = uniform_01();
+        const double u2 = uniform_01();
+        return std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * kPi * u2);
+    };
     const auto rand_vec3 = [&](double sigma) -> Eigen::Vector3d {
-        const double x = normal(rng);
-        const double y = normal(rng);
-        const double z = normal(rng);
+        const double x = rand_normal();
+        const double y = rand_normal();
+        const double z = rand_normal();
         return Eigen::Vector3d(x * sigma, y * sigma, z * sigma);
     };
 
@@ -656,14 +672,23 @@ TEST(LooselyCoupledEskfTest, ClosedLoop3DDrivingTrajectoryNeesNisPsdAndLeverArmC
     EXPECT_GT(mean_nees_15, 7.0);
     EXPECT_LT(mean_nees_15, 25.0);
 
-    /* Final state accuracy checks. */
+    /* Final state and 3D lever-arm accuracy plus posterior covariance consistency checks. */
     const InsErrorState final_err = boxminus(truth.back().state, eskf.state());
     EXPECT_LT(final_err.segment<3>(0).norm(), 0.45);
     EXPECT_LT(final_err.segment<3>(3).norm(), 0.05);
     EXPECT_LT(final_err.segment<3>(6).norm(), 0.025);
     EXPECT_LT(final_err.segment<3>(9).norm(), 0.0015);
     EXPECT_LT(final_err.segment<3>(12).norm(), 0.06);
-    EXPECT_LT((eskf.lever_arm_body_m() - lever_true).norm(), 0.15);
+    const Eigen::Vector3d lever_err = eskf.lever_arm_body_m() - lever_true;
+    EXPECT_LT(lever_err.norm(), 0.15);
+    const auto P_ll = eskf.lever_arm_covariance();
+    ASSERT_TRUE(P_ll.has_value());
+    EXPECT_LT(std::sqrt((*P_ll)(0, 0)), 0.08);
+    EXPECT_LT(std::sqrt((*P_ll)(1, 1)), 0.08);
+    EXPECT_LT(std::sqrt((*P_ll)(2, 2)), 0.10);
+    Eigen::LLT<Eigen::Matrix3d> llt_l(*P_ll);
+    ASSERT_EQ(llt_l.info(), Eigen::Success);
+    EXPECT_LT(llt_l.matrixL().solve(lever_err).squaredNorm(), 16.0);
 }
 
 TEST(LooselyCoupledEskfTest, RobustWeightingAndHardGatingSuppressGrossOutliers) {
@@ -849,10 +874,38 @@ TEST(LooselyCoupledEskfTest, GuardStatusesNhcConstraintAndVanLoanDiscretizationC
 
     Eigen::Matrix3d bad_r = Eigen::Matrix3d::Identity();
     bad_r(2, 2) = -0.5;
-    EXPECT_EQ(eskf_vl.update_gnss_position(
-                  GnssPositionMeasurement{t0, state.position_ecef_m, bad_r})
-                  .status,
-              EskfUpdateStatus::InvalidMeasurement);
+    const auto bad_pos_upd = eskf_vl.update_gnss_position(
+        GnssPositionMeasurement{t0, state.position_ecef_m, bad_r});
+    EXPECT_EQ(bad_pos_upd.status, EskfUpdateStatus::InvalidMeasurement);
+
+    /* Reject illegal state dimensions in ZUPT/ZARU/NHC pure builders. */
+    EXPECT_FALSE(build_zupt_model(state, 16, ZuptMeasurement{t0, 0.02}).has_value());
+    EXPECT_FALSE(build_zaru_model(state, 19, ZaruMeasurement{t0, Eigen::Vector3d::Zero(), 0.01}).has_value());
+    EXPECT_FALSE(build_nhc_model(
+        state, Eigen::Vector3d::Zero(), 17,
+        NhcMeasurement{t0, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero(), std::nullopt, 0.1, 0.1})
+                     .has_value());
+
+    /* Correlation-normalized covariance inspector boundary cases (singular PSD, roundoff zero, indefinite). */
+    Eigen::MatrixXd singular_psd = Eigen::MatrixXd::Identity(15, 15);
+    singular_psd(14, 14) = -1e-32;
+    const auto diag_roundoff = inspect_eskf_covariance(singular_psd, 1e-10);
+    ASSERT_TRUE(diag_roundoff.has_value());
+    EXPECT_TRUE(diag_roundoff->positive_semidefinite);
+
+    Eigen::MatrixXd bad_zero = Eigen::MatrixXd::Identity(15, 15);
+    bad_zero(14, 14) = 0.0;
+    bad_zero(0, 14) = 1e-3;
+    bad_zero(14, 0) = 1e-3;
+    const auto diag_bad_zero = inspect_eskf_covariance(bad_zero, 1e-10);
+    ASSERT_TRUE(diag_bad_zero.has_value());
+    EXPECT_FALSE(diag_bad_zero->positive_semidefinite);
+
+    Eigen::MatrixXd neg_diag = Eigen::MatrixXd::Identity(15, 15);
+    neg_diag(12, 12) = -1e-4;
+    const auto diag_neg = inspect_eskf_covariance(neg_diag, 1e-10);
+    ASSERT_TRUE(diag_neg.has_value());
+    EXPECT_FALSE(diag_neg->positive_semidefinite);
 
     /* 3. Opt-in NHC constraint reduces lateral/vertical velocity error and preserves PSD covariance. */
     const Eigen::Quaterniond q_b_v(
