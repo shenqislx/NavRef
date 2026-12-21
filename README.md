@@ -40,6 +40,7 @@ Static libraries:
 | `navref_io` | UBX/NMEA framing and payload decoders, RINEX 3.04/3.05/4.00–4.02 (`G+E+C`) navigation, IONEX, SP3/CLK, Bias-SINEX |
 | `navref_gnss` | Multi-constellation (`G+E+C`) broadcast oracle, geometry, atmosphere, precise products, epoch selection, code and Doppler noise |
 | `navref_estimation` | Generic whitened SVD weighted least squares |
+| `navref_ins` | WGS-84 J2 ECEF gravity/gradient, IMU increment assembly, two-sample coning/sculling ECEF strapdown mechanization, and 15-state Van Loan / fast error-state propagation |
 | `navref_fusion` | Multi-constellation (`G+E+C`) code SPP, Huber-IRLS Doppler velocity, sequential position/velocity, nonlinear TDCP displacement, and 21-state Delayed-State TDCP-ESKF time-offset calibrator |
 | `navref_experiment` | YAML configuration, manifests, logs, `sensor-audit`, and bounded-memory `clock-assess` |
 
@@ -127,7 +128,7 @@ Phase 1 remaining hygiene / optional extensions:
 
 Phase 2 and later (see [Phase 2 INS design](docs/phase2-ins-design.md)):
 
-- [ ] Phase 2.1: Native ECEF strapdown INS mechanization (coning/sculling + WGS-84 gravity) and 15-state error-state propagation model.
+- [x] Phase 2.1: Native ECEF strapdown INS mechanization (coning/sculling + WGS-84 gravity) and 15-state error-state propagation model.
 - [ ] Phase 2.2: Loosely coupled GNSS/INS ESKF (SPP + Doppler + Delayed-State TDCP + ZUPT/NHC) and real-data benchmark against F9K RTK/DR.
 - [ ] Phase 2.3: Offline backward RTS smoother (`Mnemosyne` history + `Penelope` smoother).
 - [ ] Phase 3: Tightly coupled GNSS/INS integration (pseudorange, Doppler, and carrier-phase differences).

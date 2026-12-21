@@ -98,11 +98,19 @@ endif()
 
 add_library(navref_estimation STATIC src/estimation/wls.cpp)
 target_link_libraries(navref_estimation PUBLIC navref_core)
+add_library(navref_ins STATIC
+    src/ins/gravity.cpp
+    src/ins/imu_increment.cpp
+    src/ins/mechanization.cpp
+    src/ins/error_model.cpp
+)
+target_link_libraries(navref_ins PUBLIC navref_core)
 add_library(navref_fusion STATIC src/fusion/spp.cpp src/fusion/doppler.cpp src/fusion/position_velocity.cpp src/fusion/tdcp.cpp src/fusion/tdcp_time_offset_calibrator.cpp)
 target_link_libraries(navref_fusion PUBLIC navref_estimation navref_gnss)
 target_link_libraries(navref_experiment PRIVATE navref_fusion)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_estimation PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(navref_ins PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(navref_fusion PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
@@ -138,13 +146,16 @@ if(BUILD_TESTING)
         tests/gnss/stochastic_model_test.cpp
         tests/gnss/doppler_noise_test.cpp
         tests/estimation/wls_test.cpp
+        tests/ins/gravity_test.cpp
+        tests/ins/mechanization_test.cpp
+        tests/ins/error_model_test.cpp
         tests/fusion/spp_test.cpp
         tests/fusion/doppler_test.cpp
         tests/fusion/position_velocity_test.cpp
         tests/fusion/tdcp_test.cpp
         tests/fusion/tdcp_time_offset_calibrator_test.cpp
     )
-    target_link_libraries(navref_tests PRIVATE navref_fusion navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
+    target_link_libraries(navref_tests PRIVATE navref_fusion navref_ins navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)
     gtest_discover_tests(navref_tests)
     add_test(NAME doxygen_io_style COMMAND ${CMAKE_COMMAND}
