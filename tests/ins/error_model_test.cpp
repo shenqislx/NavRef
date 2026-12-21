@@ -101,8 +101,8 @@ TEST(InsErrorModel, VanLoanAndFastDiscretizationAgreementAndPsdCovariance) {
     ASSERT_TRUE(cont.has_value());
 
     constexpr double dt = 0.01;
-    const auto vl = discretize_ins_error_model(*cont, w, dt, ErrorDiscretizationMethod::VanLoanExact);
-    const auto fast = discretize_ins_error_model(*cont, w, dt, ErrorDiscretizationMethod::FastSecondOrder);
+    const auto vl = discretize_ins_error_model(*cont, dt, ErrorDiscretizationMethod::VanLoanExact);
+    const auto fast = discretize_ins_error_model(*cont, dt, ErrorDiscretizationMethod::FastSecondOrder);
     ASSERT_TRUE(vl && fast);
 
     /* Compare Phi and Q_d against Van Loan exact reference at 100 Hz. */
@@ -141,20 +141,29 @@ TEST(InsErrorModel, GaussMarkovBiasDecayAndInvalidInputRejection) {
 
     constexpr double dt = 1.0;
     const auto vl = discretize_ins_error_model(
-        *cont, Eigen::Vector3d::Zero(), dt, ErrorDiscretizationMethod::VanLoanExact);
+        *cont, dt, ErrorDiscretizationMethod::VanLoanExact);
     ASSERT_TRUE(vl.has_value());
 
     EXPECT_NEAR(vl->phi(9, 9), std::exp(-dt / 100.0), 1e-13);
     EXPECT_NEAR(vl->phi(12, 12), std::exp(-dt / 200.0), 1e-13);
 
-    /* Invalid policies and nonpositive dt must return nullopt. */
+    /* Invalid policies, non-skew attitude block, mismatched increment dt, and nonpositive dt must return nullopt. */
     InsNoisePolicy bad = noise;
     bad.accel_noise_mps2_per_sqrt_hz = -0.01;
     EXPECT_FALSE(valid_ins_noise_policy(bad));
     EXPECT_FALSE(build_ins_continuous_error_model(
         x0, Eigen::Vector3d::Zero(), Eigen::Vector3d(0, 0, -9.8), bad).has_value());
     EXPECT_FALSE(discretize_ins_error_model(
-        *cont, Eigen::Vector3d::Zero(), 0.0, ErrorDiscretizationMethod::VanLoanExact).has_value());
+        *cont, 0.0, ErrorDiscretizationMethod::VanLoanExact).has_value());
+    auto non_skew = *cont;
+    non_skew.F(6, 6) = 1.0;
+    EXPECT_FALSE(discretize_ins_error_model(
+        non_skew, 0.01, ErrorDiscretizationMethod::FastSecondOrder).has_value());
+    ImuIncrement bad_inc{};
+    bad_inc.start_time = GnssTime::from_gpst_ns(0);
+    bad_inc.end_time = GnssTime::from_gpst_ns(10000000LL);
+    bad_inc.dt_s = 0.5;
+    EXPECT_FALSE(build_ins_discrete_error_model(x0, x0, bad_inc, noise).has_value());
 }
 
 }

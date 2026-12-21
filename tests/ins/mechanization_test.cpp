@@ -51,10 +51,28 @@ TEST(InsMechanization, SynchronizationSegmentAndGapGates) {
     uncal.sync_status = ClockSyncStatus::RelativeRateTracked;
     EXPECT_EQ(build_imu_increment(s0, uncal, z, z).status, ImuIncrementStatus::UncalibratedTime);
 
-    /* Clock segment mismatch must be rejected. */
+    /* Clock segment mismatch (different IDs or one side missing) must be rejected. */
     auto seg2 = s1;
     seg2.clock_segment_id = 2u;
     EXPECT_EQ(build_imu_increment(s0, seg2, z, z).status, ImuIncrementStatus::ClockSegmentMismatch);
+    auto seg_missing = s1;
+    seg_missing.clock_segment_id.reset();
+    EXPECT_EQ(build_imu_increment(s0, seg_missing, z, z).status, ImuIncrementStatus::ClockSegmentMismatch);
+    EXPECT_FALSE(interpolate_imu_rate(s0, seg_missing, s0.physical_time.add_ns(5000000LL)).has_value());
+
+    /* Mismatched dt_s vs timestamps in a hand-constructed ImuIncrement must be rejected. */
+    const auto valid_inc = build_imu_increment(s0, s1, z, z);
+    ASSERT_EQ(valid_inc.status, ImuIncrementStatus::Success);
+    ImuIncrement bad_dt_inc = *valid_inc.increment;
+    bad_dt_inc.dt_s = 1.0;
+    NavState st{};
+    st.position_ecef_m = Eigen::Vector3d(kWgs84SemiMajorAxisM, 0.0, 0.0);
+    EXPECT_EQ(propagate_ins_increment(st, bad_dt_inc).status, InsMechanizationStatus::InvalidIncrement);
+
+    /* Non-unit quaternion exceeding 1e-10 tolerance must be rejected by valid_nav_state. */
+    NavState bad_q = st;
+    bad_q.attitude_body_to_ecef.coeffs() *= (1.0 + 1e-8);
+    EXPECT_FALSE(valid_nav_state(bad_q));
 
     /* Non-monotonic time must be rejected. */
     EXPECT_EQ(build_imu_increment(s1, s0, z, z).status, ImuIncrementStatus::NonMonotonicTime);

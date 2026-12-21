@@ -77,8 +77,7 @@ struct InsDiscreteErrorModel {
 
 /**
  * @brief Discretize a continuous 15-state INS error model over duration dt_s.
- * @param continuous Continuous error model (F, L, Q_c, S).
- * @param corrected_angular_rate_radps Bias-corrected body angular rate used for exact attitude block in fast mode.
+ * @param continuous Continuous error model (F, L, Q_c, S); attitude rate is extracted from F(6..8, 6..8).
  * @param dt_s Strictly positive interval duration in seconds.
  * @param method Exact Van Loan matrix exponential or fast second/third-order discretization.
  * @return Discrete transition Phi and process covariance Q_d, or nullopt on invalid inputs or numerical failure.
@@ -86,7 +85,6 @@ struct InsDiscreteErrorModel {
  */
 [[nodiscard]] std::optional<InsDiscreteErrorModel> discretize_ins_error_model(
     const InsContinuousErrorModel& continuous,
-    const Eigen::Vector3d& corrected_angular_rate_radps,
     double dt_s,
     ErrorDiscretizationMethod method = ErrorDiscretizationMethod::FastSecondOrder) noexcept;
 

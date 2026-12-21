@@ -4,6 +4,7 @@
 #include "navref/math/physical_constants.hpp"
 #include "navref/math/so3.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace navref::ins {
@@ -12,15 +13,35 @@ namespace {
 /**
  * @brief Validate a pre-assembled IMU increment before propagation.
  * @param inc IMU increment structure.
- * @return True if duration is strictly positive finite and vectors are finite.
+ * @return True if duration is strictly positive finite, matches timestamps and all vectors are finite.
  */
 bool valid_increment(const ImuIncrement& inc) noexcept {
-    return std::isfinite(inc.dt_s) && inc.dt_s > 0.0 &&
-           inc.end_time.gpst_ns() > inc.start_time.gpst_ns() &&
-           inc.delta_theta_rad.allFinite() &&
-           inc.delta_velocity_mid_mps.allFinite() &&
-           inc.mean_angular_rate_radps.allFinite() &&
-           inc.mean_specific_force_mps2.allFinite();
+    if (!std::isfinite(inc.dt_s) || inc.dt_s <= 0.0 ||
+        inc.end_time <= inc.start_time ||
+        !inc.delta_theta_rad.allFinite() ||
+        !inc.delta_velocity_mid_mps.allFinite() ||
+        !inc.mean_angular_rate_radps.allFinite() ||
+        !inc.mean_specific_force_mps2.allFinite()) {
+        return false;
+    }
+    const std::uint64_t dt_ns =
+        static_cast<std::uint64_t>(inc.end_time.gpst_ns()) -
+        static_cast<std::uint64_t>(inc.start_time.gpst_ns());
+    const double dt_from_time = static_cast<double>(dt_ns) * 1e-9;
+    return std::isfinite(dt_from_time) &&
+           std::abs(inc.dt_s - dt_from_time) <= 1e-9 * std::max(1.0, inc.dt_s);
+}
+
+/**
+ * @brief Evaluate so3::exp safely without throwing on extreme-magnitude vectors.
+ * @param rotation_vector_rad Rotation vector in radians.
+ * @return Unit quaternion, or nullopt if vector or its norm overflows to nonfinite.
+ */
+std::optional<Eigen::Quaterniond> safe_so3_exp(const Eigen::Vector3d& rotation_vector_rad) noexcept {
+    if (!rotation_vector_rad.allFinite() || !std::isfinite(rotation_vector_rad.stableNorm())) {
+        return std::nullopt;
+    }
+    return so3::exp(rotation_vector_rad);
 }
 
 }
@@ -38,8 +59,8 @@ bool valid_nav_state(const NavState& state) noexcept {
         !state.accelerometer_bias_mps2.allFinite()) {
         return false;
     }
-    const double q_norm = state.attitude_body_to_ecef.norm();
-    return std::isfinite(q_norm) && std::abs(q_norm - 1.0) <= 1e-6;
+    const double q_norm = state.attitude_body_to_ecef.coeffs().stableNorm();
+    return std::isfinite(q_norm) && std::abs(q_norm - 1.0) <= 1e-10;
 }
 
 /**
@@ -67,17 +88,21 @@ InsPropagationResult propagate_ins_increment(
     const Eigen::Quaterniond q_b0_e = state.attitude_body_to_ecef.normalized();
 
     /* 1. Exact constant-rate ECEF attitude update: R_1 = Exp(-w_ie * dt) * R_0 * Exp(dtheta_b). */
-    const Eigen::Quaterniond q_earth_full = so3::exp(-omega_ie * dt);
-    const Eigen::Quaterniond q_body_step = so3::exp(increment.delta_theta_rad);
-    Eigen::Quaterniond q_b1_e = (q_earth_full * q_b0_e * q_body_step).normalized();
+    const auto q_earth_full = safe_so3_exp(-omega_ie * dt);
+    const auto q_body_step = safe_so3_exp(increment.delta_theta_rad);
+    const auto q_earth_half = safe_so3_exp(-0.5 * omega_ie * dt);
+    const auto q_body_half = safe_so3_exp(0.5 * increment.delta_theta_rad);
+    if (!q_earth_full || !q_body_step || !q_earth_half || !q_body_half) {
+        out.status = InsMechanizationStatus::InvalidIncrement;
+        return out;
+    }
+    Eigen::Quaterniond q_b1_e = (*q_earth_full * q_b0_e * (*q_body_step)).normalized();
     if (q_b1_e.w() < 0.0) {
         q_b1_e.coeffs() = -q_b1_e.coeffs();
     }
 
     /* 2. Rotate midpoint-frame velocity increment dv_f^{b_mid} into ECEF using exact midpoint attitude. */
-    const Eigen::Quaterniond q_earth_half = so3::exp(-0.5 * omega_ie * dt);
-    const Eigen::Quaterniond q_body_half = so3::exp(0.5 * increment.delta_theta_rad);
-    const Eigen::Quaterniond q_bmid_e = (q_earth_half * q_b0_e * q_body_half).normalized();
+    const Eigen::Quaterniond q_bmid_e = (*q_earth_half * q_b0_e * (*q_body_half)).normalized();
     const Eigen::Vector3d dv_f_ecef =
         q_bmid_e.toRotationMatrix() * increment.delta_velocity_mid_mps;
 

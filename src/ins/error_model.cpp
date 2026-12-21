@@ -176,8 +176,7 @@ std::optional<InsContinuousErrorModel> build_ins_continuous_error_model(
 
 /**
  * @brief Discretize a continuous 15-state INS error model over duration dt_s.
- * @param continuous Continuous error model (F, L, Q_c, S).
- * @param corrected_angular_rate_radps Bias-corrected body angular rate used for exact attitude block in fast mode.
+ * @param continuous Continuous error model (F, L, Q_c, S); attitude rate is extracted from F(6..8, 6..8).
  * @param dt_s Strictly positive interval duration in seconds.
  * @param method Exact Van Loan matrix exponential or fast second/third-order discretization.
  * @return Discrete transition Phi and process covariance Q_d, or nullopt on invalid inputs or numerical failure.
@@ -185,12 +184,10 @@ std::optional<InsContinuousErrorModel> build_ins_continuous_error_model(
  */
 std::optional<InsDiscreteErrorModel> discretize_ins_error_model(
     const InsContinuousErrorModel& continuous,
-    const Eigen::Vector3d& corrected_angular_rate_radps,
     double dt_s,
     ErrorDiscretizationMethod method) noexcept {
     if (!std::isfinite(dt_s) || dt_s <= 0.0 ||
-        !continuous.F.allFinite() || !continuous.S.allFinite() ||
-        !corrected_angular_rate_radps.allFinite()) {
+        !continuous.F.allFinite() || !continuous.S.allFinite()) {
         return std::nullopt;
     }
     if (method != ErrorDiscretizationMethod::VanLoanExact &&
@@ -221,13 +218,25 @@ std::optional<InsDiscreteErrorModel> discretize_ins_error_model(
         const InsErrorCovariance qd_raw = b_block * out.phi.transpose();
         out.q_d = 0.5 * (qd_raw + qd_raw.transpose());
     } else {
+        /* Extract body angular rate directly from F(6..8, 6..8) = -[omega^b]_x for single-source consistency. */
+        const Eigen::Matrix3d neg_w_skew = continuous.F.block<3, 3>(6, 6);
+        const double skew_scale = std::max(1.0, neg_w_skew.cwiseAbs().maxCoeff());
+        if ((neg_w_skew + neg_w_skew.transpose()).cwiseAbs().maxCoeff() > 1e-12 * skew_scale) {
+            return std::nullopt;
+        }
+        const Eigen::Vector3d neg_w_dt(
+            -0.5 * (neg_w_skew(1, 2) - neg_w_skew(2, 1)) * dt_s,
+            -0.5 * (neg_w_skew(2, 0) - neg_w_skew(0, 2)) * dt_s,
+            -0.5 * (neg_w_skew(0, 1) - neg_w_skew(1, 0)) * dt_s);
+        if (!neg_w_dt.allFinite() || !std::isfinite(neg_w_dt.stableNorm())) {
+            return std::nullopt;
+        }
         /* Fast third-order Taylor transition with exact SO(3) attitude block and trapezoidal Q_d. */
         const InsErrorCovariance f_dt = continuous.F * dt_s;
         const InsErrorCovariance f_dt2 = f_dt * f_dt;
         const InsErrorCovariance f_dt3 = f_dt2 * f_dt;
         out.phi = InsErrorCovariance::Identity() + f_dt + 0.5 * f_dt2 + (1.0 / 6.0) * f_dt3;
-        out.phi.block<3, 3>(6, 6) =
-            so3::exp(-corrected_angular_rate_radps * dt_s).toRotationMatrix();
+        out.phi.block<3, 3>(6, 6) = so3::exp(neg_w_dt).toRotationMatrix();
         const InsErrorCovariance qd_raw =
             0.5 * (out.phi * continuous.S * out.phi.transpose() + continuous.S) * dt_s;
         out.q_d = 0.5 * (qd_raw + qd_raw.transpose());
@@ -255,7 +264,16 @@ std::optional<InsDiscreteErrorModel> build_ins_discrete_error_model(
     const InsNoisePolicy& noise,
     ErrorDiscretizationMethod method) noexcept {
     if (!valid_nav_state(state_start) || !valid_nav_state(state_end) ||
-        !std::isfinite(increment.dt_s) || increment.dt_s <= 0.0) {
+        !std::isfinite(increment.dt_s) || increment.dt_s <= 0.0 ||
+        increment.end_time <= increment.start_time) {
+        return std::nullopt;
+    }
+    const std::uint64_t dt_ns =
+        static_cast<std::uint64_t>(increment.end_time.gpst_ns()) -
+        static_cast<std::uint64_t>(increment.start_time.gpst_ns());
+    const double dt_from_time = static_cast<double>(dt_ns) * 1e-9;
+    if (!std::isfinite(dt_from_time) ||
+        std::abs(increment.dt_s - dt_from_time) > 1e-9 * std::max(1.0, increment.dt_s)) {
         return std::nullopt;
     }
     Eigen::Quaterniond q0 = state_start.attitude_body_to_ecef.normalized();
@@ -277,7 +295,7 @@ std::optional<InsDiscreteErrorModel> build_ins_discrete_error_model(
     if (!cont) {
         return std::nullopt;
     }
-    return discretize_ins_error_model(*cont, increment.mean_angular_rate_radps, increment.dt_s, method);
+    return discretize_ins_error_model(*cont, increment.dt_s, method);
 }
 
 /**

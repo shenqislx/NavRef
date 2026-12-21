@@ -30,14 +30,15 @@ ImuIncrementStatus validate_sample_pair(
         return ImuIncrementStatus::UncalibratedTime;
     }
     if (policy.require_same_clock_segment &&
-        s0.clock_segment_id && s1.clock_segment_id &&
-        *s0.clock_segment_id != *s1.clock_segment_id) {
+        s0.clock_segment_id != s1.clock_segment_id) {
         return ImuIncrementStatus::ClockSegmentMismatch;
     }
-    const std::int64_t dt_ns = s1.physical_time.gpst_ns() - s0.physical_time.gpst_ns();
-    if (dt_ns <= 0) {
+    if (s1.physical_time <= s0.physical_time) {
         return ImuIncrementStatus::NonMonotonicTime;
     }
+    const std::uint64_t dt_ns =
+        static_cast<std::uint64_t>(s1.physical_time.gpst_ns()) -
+        static_cast<std::uint64_t>(s0.physical_time.gpst_ns());
     const double dt_s = static_cast<double>(dt_ns) * 1e-9;
     if (!std::isfinite(dt_s) || dt_s <= 0.0) {
         return ImuIncrementStatus::NonMonotonicTime;
@@ -99,7 +100,9 @@ std::optional<ImuRateSample> interpolate_imu_rate(
     if (tm_ns == t1_ns) {
         return s1;
     }
-    const double eta = static_cast<double>(tm_ns - t0_ns) / static_cast<double>(t1_ns - t0_ns);
+    const double eta =
+        static_cast<double>(static_cast<std::uint64_t>(tm_ns) - static_cast<std::uint64_t>(t0_ns)) /
+        static_cast<double>(static_cast<std::uint64_t>(t1_ns) - static_cast<std::uint64_t>(t0_ns));
     ImuRateSample out{};
     out.physical_time = target_time;
     out.sync_status = (s0.sync_status == s1.sync_status)
