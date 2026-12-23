@@ -1,6 +1,7 @@
 #pragma once
 
 #include "navref/estimation/wls.hpp"
+#include "navref/fusion/robust_weighting.hpp"
 #include "navref/gnss/stochastic_model.hpp"
 
 #include <cstddef>
@@ -30,7 +31,7 @@ using SppStochasticEvaluator = std::function<gnss::CodeNoiseResult(const gnss::E
 
 enum class SppExclusionReason { MissingPath, InvalidWeight, PredictionFailure, DuplicateSatellite,
     DuplicateFrequency, UncalibratedReceiverBias, UnsupportedCorrectionProvenance,
-    RedundantIonosphereFreeCode };
+    RedundantIonosphereFreeCode, RaimFde };
 
 struct SppReceiverBiasCalibration {
     std::string source_id;
@@ -77,13 +78,27 @@ struct SppPolicy {
     std::size_t max_reception_time_updates{3};
     double reception_time_tolerance_s{1e-8};
     double max_reception_time_correction_s{1.0};
+    /* Opt-in Huber-IRLS on post-fit code residuals. Default None preserves L2 WLS. */
+    RobustWeightingPolicy robust{};
+    /* Optional unweighted PDOP gate; absence disables the geometry check. */
+    std::optional<double> max_pdop{};
+    /* Optional post-fit residual RMS gate in metres; absence disables the check. */
+    std::optional<double> max_residual_rms_m{};
+    /* Enable chi-square RAIM on original whitened residuals after the solve. */
+    bool enable_raim{false};
+    /* Upper-tail false-alarm probability used by the RAIM chi-square gate. */
+    double raim_false_alarm{1.0e-3};
+    /* Maximum satellites removed by FDE after a RAIM or residual-RMS failure. */
+    std::size_t max_fde_exclusions{3};
+    /* Optional minimum residual degrees of freedom; zero disables the check. */
+    std::size_t min_degrees_of_freedom{0};
 };
 
 enum class SppStatus {
     Success, InvalidInput, ProductSelectionFailed, InsufficientCode,
     RankDeficient, IllConditioned, NumericalFailure, InvalidCovariance, ModelUnavailable,
     LocalContextChanged, GeometryFailure, NoDescent, NonConvergence, ReweightingNonConvergence,
-    ReceptionTimeNonConvergence
+    ReceptionTimeNonConvergence, IntegrityFailure, PoorGeometry
 };
 
 struct SppRow {
@@ -91,6 +106,7 @@ struct SppRow {
     SignalId signal;
     double residual_m;
     double sigma_m;
+    double weight{1.0};
 };
 
 struct SppExclusion {
@@ -141,6 +157,16 @@ struct SppSolution {
     std::optional<SignalId> beidou_clock_reference_signal{};
     /* Full conditional covariance (4x4 single-, 5x5 dual-, or 6x6 triple-constellation). */
     std::optional<Eigen::MatrixXd> full_covariance{};
+    /* Unweighted geometry PDOP from the accepted design matrix. */
+    double pdop{0.0};
+    /* Unweighted post-fit residual RMS in metres. */
+    double residual_rms_m{0.0};
+    /* Whitened residual sum of squares used by the optional RAIM gate. */
+    double raim_statistic{0.0};
+    std::size_t irls_iterations{0};
+    std::size_t downweighted_count{0};
+    bool irls_converged{true};
+    std::size_t fde_excluded_satellites{0};
 };
 
 struct SppResult {
@@ -203,6 +229,15 @@ struct SppResult {
 /** @brief Validate built-in SPP configuration without consuming an epoch.
  * @param policy Solver and noise policy. @return Validity. */
 [[nodiscard]] bool valid_spp_policy(const SppPolicy& policy) noexcept;
+
+/**
+ * @brief Compute an upper-tail chi-square quantile for RAIM gating.
+ * @param degrees_of_freedom Positive residual degrees of freedom.
+ * @param false_alarm Upper-tail probability in (0, 0.5].
+ * @return Quantile q such that P(X > q) ~= false_alarm, or absence on invalid input.
+ */
+[[nodiscard]] std::optional<double> spp_raim_chi2_threshold(
+    Eigen::Index degrees_of_freedom, double false_alarm) noexcept;
 
 /** @brief Solve position from an already selected context, without begin_epoch.
  * @param selector Owning selector. @param context Current selected products.

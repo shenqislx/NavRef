@@ -1327,6 +1327,138 @@ TEST(Spp, DualConstellationWithBeidouFiveState) {
     EXPECT_EQ(ec.solution->degrees_of_freedom,3);
 }
 
+/** @brief Huber-IRLS downweights a biased code row and recovers the true position. */
+TEST(Spp, RobustHuberDownweightsCodeOutlier) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double clock=12345.0;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<8;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.85*i;
+        e.omega0_rad+=0.9*i;
+        e.source_line=i+1;
+        const auto geometry=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(geometry.geometry);
+        auto r=code();r.observation.satellite=e.satellite;
+        const auto predicted=predict_gps_observation(*geometry.geometry,r.observation,
+            {clock},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(predicted.pseudorange.value);
+        r.observation.pseudorange_m.value=predicted.pseudorange.value->predicted;
+        if(i==0) *r.observation.pseudorange_m.value+=40.0;
+        records.push_back(e);requests.push_back(r);
+    }
+    EpochProductPolicy product_policy;product_policy.requested_mode=ProductMode::Broadcast;
+    auto seed=antenna_states();seed.precise.reset();
+    seed.broadcast->position_ecef_m+=Eigen::Vector3d(80,-40,30);
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    EpochProductSelector l2_selector(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        product_policy,std::nullopt);
+    const auto l2=fusion::solve_pseudorange_position_epoch(
+        l2_selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;});
+    ASSERT_EQ(l2.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(l2.solution);
+    fusion::SppPolicy robust_policy;
+    robust_policy.robust.method=fusion::RobustWeighting::Huber;
+    robust_policy.robust.huber_threshold=2.0;
+    robust_policy.robust.max_iterations=12;
+    EpochProductSelector huber_selector(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        product_policy,std::nullopt);
+    const auto huber=fusion::solve_pseudorange_position_epoch(
+        huber_selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;},
+        robust_policy);
+    ASSERT_EQ(huber.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(huber.solution);
+    EXPECT_LT((huber.solution->position_ecef_m-truth.position_ecef_m).norm(),
+              0.25*(l2.solution->position_ecef_m-truth.position_ecef_m).norm());
+    EXPECT_GT(huber.solution->downweighted_count,0u);
+    EXPECT_TRUE(huber.solution->irls_converged);
+}
+
+/** @brief RAIM/FDE removes a blundered satellite and restores a consistent fix. */
+TEST(Spp, RaimFdeExcludesGrossOutlier) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double clock=8000.0;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<8;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.85*i;
+        e.omega0_rad+=0.9*i;
+        e.source_line=i+1;
+        const auto geometry=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(geometry.geometry);
+        auto r=code();r.observation.satellite=e.satellite;
+        const auto predicted=predict_gps_observation(*geometry.geometry,r.observation,
+            {clock},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(predicted.pseudorange.value);
+        r.observation.pseudorange_m.value=predicted.pseudorange.value->predicted;
+        if(i==2) *r.observation.pseudorange_m.value+=80.0;
+        records.push_back(e);requests.push_back(r);
+    }
+    EpochProductPolicy product_policy;product_policy.requested_mode=ProductMode::Broadcast;
+    EpochProductSelector selector(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        product_policy,std::nullopt);
+    auto seed=antenna_states();seed.precise.reset();
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    fusion::SppPolicy policy;
+    policy.enable_raim=true;
+    policy.raim_false_alarm=1e-3;
+    policy.max_fde_exclusions=2;
+    policy.max_residual_rms_m=15.0;
+    const auto result=fusion::solve_pseudorange_position_epoch(
+        selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;},policy);
+    ASSERT_EQ(result.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(result.solution);
+    EXPECT_LT((result.solution->position_ecef_m-truth.position_ecef_m).norm(),1.0);
+    EXPECT_GE(result.solution->fde_excluded_satellites,1u);
+    EXPECT_LT(result.solution->residual_rms_m,5.0);
+}
+
+/** @brief PDOP gate rejects an ill-conditioned geometry without inventing a fix. */
+TEST(Spp, PdopGateRejectsPoorGeometry) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<5;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.02*i;
+        e.omega0_rad+=0.02*i;
+        e.source_line=i+1;
+        const auto geometry=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(geometry.geometry);
+        auto r=code();r.observation.satellite=e.satellite;
+        const auto predicted=predict_gps_observation(*geometry.geometry,r.observation,
+            {1000.0},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(predicted.pseudorange.value);
+        r.observation.pseudorange_m.value=predicted.pseudorange.value->predicted;
+        records.push_back(e);requests.push_back(r);
+    }
+    EpochProductPolicy product_policy;product_policy.requested_mode=ProductMode::Broadcast;
+    EpochProductSelector selector(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        product_policy,std::nullopt);
+    auto seed=antenna_states();seed.precise.reset();
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    fusion::SppPolicy policy;
+    policy.max_pdop=1.5;
+    const auto result=fusion::solve_pseudorange_position_epoch(
+        selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;},policy);
+    EXPECT_EQ(result.status,fusion::SppStatus::PoorGeometry);
+    EXPECT_FALSE(result.solution);
+}
+
 }
 }
 

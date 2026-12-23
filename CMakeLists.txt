@@ -89,7 +89,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_io PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(navref_gnss STATIC src/gnss/oracle.cpp src/gnss/signal_bias_store.cpp src/gnss/observation_model.cpp src/gnss/gim.cpp src/gnss/ionosphere.cpp src/gnss/precise_products.cpp src/gnss/precise_bias.cpp src/gnss/precise_observation_model.cpp src/gnss/epoch_products.cpp src/gnss/stochastic_model.cpp src/gnss/doppler_noise.cpp)
+add_library(navref_gnss STATIC src/gnss/oracle.cpp src/gnss/signal_bias_store.cpp src/gnss/observation_model.cpp src/gnss/gim.cpp src/gnss/klobuchar.cpp src/gnss/atmosphere.cpp src/gnss/ionosphere.cpp src/gnss/precise_products.cpp src/gnss/precise_bias.cpp src/gnss/precise_observation_model.cpp src/gnss/epoch_products.cpp src/gnss/stochastic_model.cpp src/gnss/doppler_noise.cpp)
 target_link_libraries(navref_gnss PUBLIC navref_core)
 target_compile_features(navref_gnss PUBLIC cxx_std_17)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
@@ -145,6 +145,8 @@ if(BUILD_TESTING)
         tests/gnss/oracle_test.cpp
         tests/gnss/observation_model_test.cpp
         tests/gnss/gim_test.cpp
+        tests/gnss/klobuchar_test.cpp
+        tests/gnss/atmosphere_test.cpp
         tests/gnss/ionosphere_test.cpp
         tests/gnss/precise_products_test.cpp
         tests/gnss/precise_bias_test.cpp

@@ -1,5 +1,7 @@
 #include "navref/fusion/spp.hpp"
 
+#include <Eigen/Cholesky>
+
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
@@ -20,6 +22,8 @@ struct Linearization {
     std::vector<SppRow> rows;
     double cost;
     bool frozen_path_jacobian{false};
+    Eigen::MatrixXd unwhitened_H;
+    Eigen::VectorXd unwhitened_residual;
 };
 
 /** @brief Test an explicit code correction and optional path gradient.
@@ -190,11 +194,13 @@ struct ScreenedEpoch {
  * @param noise Noise evaluator.
  * @param multicode Enable distinct bands per satellite.
  * @param policy Solver and receiver binding.
+ * @param excluded_satellites Optional FDE blacklist of satellites removed after RAIM.
  * @return Accepted subset and explicit exclusions, in original row order.
  */
 ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductContext& pool,double clock,
     double galileo_isb,double beidou_isb,const SppPathEvaluator& path,
-    const SppStochasticEvaluator& noise,bool multicode,const SppPolicy& policy) {
+    const SppStochasticEvaluator& noise,bool multicode,const SppPolicy& policy,
+    const std::set<SatelliteId>& excluded_satellites = {}) {
     ScreenedEpoch out;
     out.receiver_id=policy.receiver_id;
     std::vector<std::size_t> indices;
@@ -203,6 +209,10 @@ ScreenedEpoch screen(EpochProductSelector& selector,const EpochProductContext& p
     for(std::size_t i=0;i<pool.links().size();++i) {
         const auto& link=pool.links()[i];
         const auto& o=link.request.observation;
+        if(excluded_satellites.count(o.satellite)) {
+            out.exclusions.push_back({o.satellite,o.signal,SppExclusionReason::RaimFde,std::nullopt});
+            continue;
+        }
         const auto bias=receiver_bias(o.signal,pool.reception_time(),policy);
         if(!bias) {
             out.exclusions.push_back({o.satellite,o.signal,SppExclusionReason::UncalibratedReceiverBias,std::nullopt});
@@ -350,7 +360,7 @@ std::optional<Linearization> linearize(const EpochProductContext& plan,
     const SppPathEvaluator& path) {
     const auto n=static_cast<Eigen::Index>(plan.links().size());
     const auto& layout=model.layout;
-    Linearization x{Eigen::MatrixXd::Zero(n,layout.state_dim),Eigen::VectorXd(n),{},0.0};
+    Linearization x{Eigen::MatrixXd::Zero(n,layout.state_dim),Eigen::VectorXd(n),{},0.0,false,{},{}};
     for(Eigen::Index i=0;i<n;++i) {
         const auto row=static_cast<std::size_t>(i);
         const auto& link=plan.links()[row];
@@ -376,8 +386,10 @@ std::optional<Linearization> linearize(const EpochProductContext& plan,
             x.H(i,*layout.beidou_isb_index)=p.value->jacobian.clock_bias;
         x.residual(i)=p.value->residual;
         x.rows.push_back({link.request.observation.satellite,link.request.observation.signal,
-                          p.value->residual,std::sqrt((*model.R)(i,i))});
+                          p.value->residual,std::sqrt((*model.R)(i,i)),1.0});
     }
+    x.unwhitened_H=x.H;
+    x.unwhitened_residual=x.residual;
     auto H=model.whitening->apply_matrix(x.H);
     auto v=model.whitening->apply_vector(x.residual);
     if(!H || !v) return std::nullopt;
@@ -385,6 +397,74 @@ std::optional<Linearization> linearize(const EpochProductContext& plan,
     x.cost=x.residual.squaredNorm();
     if(!std::isfinite(x.cost) || !x.H.allFinite() || !x.residual.allFinite()) return std::nullopt;
     return x;
+}
+
+/**
+ * @brief Inflate a frozen measurement covariance by Huber row weights.
+ * @param covariance Original SPD covariance.
+ * @param weights Per-row weights in (0, 1].
+ * @return Correlation-preserving inflated covariance, or absence on invalid input.
+ */
+std::optional<Eigen::MatrixXd> inflate_covariance(
+    const Eigen::MatrixXd& covariance,const Eigen::VectorXd& weights) {
+    if(covariance.rows()!=covariance.cols() || covariance.rows()!=weights.size()) return std::nullopt;
+    Eigen::MatrixXd inflated=covariance;
+    for(Eigen::Index i=0;i<weights.size();++i) {
+        if(!std::isfinite(weights(i)) || weights(i)<=0.0 || weights(i)>1.0+1e-12) return std::nullopt;
+        for(Eigen::Index j=0;j<weights.size();++j) {
+            inflated(i,j)=covariance(i,j)/std::sqrt(weights(i)*weights(j));
+        }
+    }
+    if(!inflated.allFinite()) return std::nullopt;
+    return inflated;
+}
+
+/**
+ * @brief Compute unweighted PDOP from an accepted design matrix.
+ * @param H Unwhitened geometry/clock design matrix.
+ * @return PDOP, or absence if the normal matrix is not SPD.
+ */
+std::optional<double> geometry_pdop(const Eigen::MatrixXd& H) {
+    if(H.rows()<H.cols() || H.cols()<4 || !H.allFinite()) return std::nullopt;
+    const Eigen::MatrixXd normal=H.transpose()*H;
+    Eigen::LDLT<Eigen::MatrixXd> ldlt(normal);
+    if(ldlt.info()!=Eigen::Success || !ldlt.isPositive()) return std::nullopt;
+    const Eigen::MatrixXd q=ldlt.solve(Eigen::MatrixXd::Identity(H.cols(),H.cols()));
+    if(!q.allFinite()) return std::nullopt;
+    const double pdop=std::sqrt(std::max(0.0,q(0,0)+q(1,1)+q(2,2)));
+    if(!std::isfinite(pdop)) return std::nullopt;
+    return pdop;
+}
+
+/**
+ * @brief Compute unweighted post-fit residual RMS.
+ * @param residual Unwhitened residual vector in metres.
+ * @return RMS in metres, or absence on empty/nonfinite input.
+ */
+std::optional<double> residual_rms(const Eigen::VectorXd& residual) {
+    if(residual.size()==0 || !residual.allFinite()) return std::nullopt;
+    const double rms=std::sqrt(residual.squaredNorm()/static_cast<double>(residual.size()));
+    if(!std::isfinite(rms)) return std::nullopt;
+    return rms;
+}
+
+/**
+ * @brief Identify the satellite with the largest absolute normalized residual.
+ * @param rows Post-fit residual rows.
+ * @return Satellite identity, or absence if no finite residual is available.
+ */
+std::optional<SatelliteId> worst_residual_satellite(const std::vector<SppRow>& rows) {
+    std::optional<SatelliteId> worst;
+    double worst_u=-1.0;
+    for(const auto& row:rows) {
+        if(!std::isfinite(row.residual_m) || !std::isfinite(row.sigma_m) || row.sigma_m<=0.0) continue;
+        const double u=std::abs(row.residual_m)/row.sigma_m;
+        if(u>worst_u) {
+            worst_u=u;
+            worst=row.satellite;
+        }
+    }
+    return worst;
 }
 
 /**
@@ -459,7 +539,42 @@ static bool valid_spp_solver_policy(const SppPolicy& policy) noexcept {
        policy.relative_covariance_tolerance>=1 || policy.max_reception_time_updates>10 ||
        !std::isfinite(policy.reception_time_tolerance_s) || policy.reception_time_tolerance_s<1e-9 ||
        !std::isfinite(policy.max_reception_time_correction_s) ||
-       policy.max_reception_time_correction_s<=0);
+       policy.max_reception_time_correction_s<=0 ||
+       !valid_robust_weighting_policy(policy.robust) ||
+       (policy.max_pdop && (!std::isfinite(*policy.max_pdop) || *policy.max_pdop<=0.0)) ||
+       (policy.max_residual_rms_m &&
+        (!std::isfinite(*policy.max_residual_rms_m) || *policy.max_residual_rms_m<=0.0)) ||
+       !std::isfinite(policy.raim_false_alarm) || policy.raim_false_alarm<=0.0 ||
+       policy.raim_false_alarm>0.5 || policy.max_fde_exclusions>8 ||
+       policy.min_degrees_of_freedom>32);
+}
+
+/**
+ * @brief Compute an upper-tail chi-square quantile for RAIM gating.
+ * @param degrees_of_freedom Positive residual degrees of freedom.
+ * @param false_alarm Upper-tail probability in (0, 0.5].
+ * @return Quantile q such that P(X > q) ~= false_alarm, or absence on invalid input.
+ */
+std::optional<double> spp_raim_chi2_threshold(
+    Eigen::Index degrees_of_freedom, double false_alarm) noexcept {
+    if(degrees_of_freedom<1 || !std::isfinite(false_alarm) ||
+       false_alarm<=0.0 || false_alarm>0.5) {
+        return std::nullopt;
+    }
+    double lo=0.0;
+    double hi=12.0;
+    for(int i=0;i<80;++i) {
+        const double mid=0.5*(lo+hi);
+        const double survival=0.5*std::erfc(mid/std::sqrt(2.0));
+        if(survival>false_alarm) lo=mid;
+        else hi=mid;
+    }
+    const double z=0.5*(lo+hi);
+    const double dof=static_cast<double>(degrees_of_freedom);
+    const double h=2.0/(9.0*dof);
+    const double q=dof*std::pow(1.0-h+z*std::sqrt(h),3);
+    if(!std::isfinite(q) || q<=0.0) return std::nullopt;
+    return q;
 }
 
 /** @brief Validate built-in SPP policy. @param policy Policy. @return Validity. */
@@ -518,7 +633,9 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
     double galileo_isb=0.0;
     double beidou_isb=0.0;
     std::size_t reweights_this_time=0;
-    auto model=screen(selector,active_initial,clock,galileo_isb,beidou_isb,path,noise,multicode,policy);
+    std::set<SatelliteId> fde_excluded;
+    std::size_t fde_excluded_count=0;
+    auto model=screen(selector,active_initial,clock,galileo_isb,beidou_isb,path,noise,multicode,policy,fde_excluded);
     for(;;) {
         result.accepted_noise=model.noise;
         result.accepted_correction_contexts=model.contexts;
@@ -544,7 +661,7 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 auto refreshed=selector.refresh_available_links(active_initial,antenna);
                 result.outer_product_diagnostics=refreshed.diagnostics;
                 ScreenedEpoch final_model;
-                if(refreshed.context) final_model=screen(selector,*refreshed.context,clock,galileo_isb,beidou_isb,path,noise,multicode,policy);
+                if(refreshed.context) final_model=screen(selector,*refreshed.context,clock,galileo_isb,beidou_isb,path,noise,multicode,policy,fde_excluded);
                 result.final_noise_diagnostics=final_model.diagnostics;
                 result.final_ionosphere_covariance_diagnostics=final_model.ionosphere_diagnostics;
                 result.final_screen_exclusions=final_model.exclusions;
@@ -591,9 +708,153 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                         current_reception=target_reception;
                         reweights_this_time=0;
                         ++result.reception_time_updates;
-                        model=screen(selector,active_initial,clock,galileo_isb,beidou_isb,path,noise,multicode,policy);
+                        model=screen(selector,active_initial,clock,galileo_isb,beidou_isb,path,noise,multicode,policy,fde_excluded);
                         break;
                     }
+                }
+                ScreenedEpoch original_model=model;
+                std::size_t irls_iterations=0;
+                bool irls_converged=policy.robust.method!=RobustWeighting::Huber;
+                Eigen::VectorXd weights=Eigen::VectorXd::Ones(static_cast<Eigen::Index>(model.noise.size()));
+                if(policy.robust.method==RobustWeighting::Huber) {
+                    irls_converged=false;
+                    for(std::size_t pass=0;pass<policy.robust.max_iterations;++pass) {
+                        bool any_changed=false;
+                        for(Eigen::Index i=0;i<weights.size();++i) {
+                            const double sigma=std::sqrt(std::max((*original_model.R)(i,i),0.0));
+                            const double w=huber_weight(current->unwhitened_residual(i)/sigma,
+                                policy.robust.huber_threshold,policy.robust.min_weight);
+                            if(std::abs(w-weights(i))>1e-12) any_changed=true;
+                            weights(i)=w;
+                        }
+                        if(!any_changed) {
+                            irls_converged=true;
+                            break;
+                        }
+                        auto inflated=inflate_covariance(*original_model.R,weights);
+                        if(!inflated) {result.status=SppStatus::InvalidCovariance;return result;}
+                        model.R=*inflated;
+                        model.whitening=estimation::make_measurement_whitening(*model.R,policy.wls.measurement_covariance);
+                        if(!model.whitening) {result.status=SppStatus::InvalidCovariance;return result;}
+                        auto next=linearize(plan,model,clock,galileo_isb,beidou_isb,path);
+                        if(!next) {result.status=SppStatus::ModelUnavailable;return result;}
+                        current=std::move(next);
+                        bool reconverged=false;
+                        for(std::size_t iteration=0;iteration<=policy.max_iterations;++iteration) {
+                            auto robust_fit=estimation::solve_wls(current->H,current->residual,ones,policy.wls);
+                            result.linear_diagnostics=robust_fit;
+                            if(robust_fit.status!=estimation::WlsStatus::Success) {
+                                result.status=map_status(robust_fit.status);return result;
+                            }
+                            const Eigen::VectorXd delta=*robust_fit.increment;
+                            if(step_converged(delta,layout,policy)) {
+                                fit=robust_fit;
+                                reconverged=true;
+                                break;
+                            }
+                            if(iteration==policy.max_iterations) break;
+                            bool accepted_step=false;
+                            double scale=1.0;
+                            for(std::size_t trial=0;trial<=policy.max_backtracks;++trial,scale*=0.5) {
+                                auto candidate=displaced(antenna,mode,scale*delta.head<3>());
+                                const double candidate_clock=clock+scale*delta(3);
+                                const double candidate_gal_isb=layout.galileo_isb_index?
+                                    (galileo_isb+scale*delta(*layout.galileo_isb_index)):0.0;
+                                const double candidate_bds_isb=layout.beidou_isb_index?
+                                    (beidou_isb+scale*delta(*layout.beidou_isb_index)):0.0;
+                                if(!std::isfinite(candidate_clock) || !std::isfinite(candidate_gal_isb) ||
+                                   !std::isfinite(candidate_bds_isb)) continue;
+                                auto locked=selector.relinearize(plan,candidate);
+                                if(!locked.context) continue;
+                                auto trial_lin=linearize(*locked.context,model,candidate_clock,
+                                    candidate_gal_isb,candidate_bds_isb,path);
+                                if(!trial_lin) continue;
+                                if(trial_lin->cost>=current->cost) {
+                                    const double roundoff=64*std::numeric_limits<double>::epsilon()*
+                                        std::max(1.0,current->cost);
+                                    if(trial_lin->cost-current->cost>roundoff) continue;
+                                }
+                                antenna=std::move(candidate);
+                                clock=candidate_clock;
+                                galileo_isb=candidate_gal_isb;
+                                beidou_isb=candidate_bds_isb;
+                                plan=*locked.context;
+                                current=std::move(trial_lin);
+                                accepted_step=true;
+                                ++result.iterations;
+                                break;
+                            }
+                            if(!accepted_step) {result.status=SppStatus::NoDescent;return result;}
+                        }
+                        if(!reconverged) {result.status=SppStatus::NonConvergence;return result;}
+                        ++irls_iterations;
+                    }
+                    if(!irls_converged) {
+                        bool any_changed=false;
+                        for(Eigen::Index i=0;i<weights.size();++i) {
+                            const double sigma=std::sqrt(std::max((*original_model.R)(i,i),0.0));
+                            const double w=huber_weight(current->unwhitened_residual(i)/sigma,
+                                policy.robust.huber_threshold,policy.robust.min_weight);
+                            if(std::abs(w-weights(i))>1e-12) any_changed=true;
+                            weights(i)=w;
+                        }
+                        irls_converged=!any_changed;
+                    }
+                }
+                for(Eigen::Index i=0;i<weights.size();++i) {
+                    current->rows[static_cast<std::size_t>(i)].residual_m=current->unwhitened_residual(i);
+                    current->rows[static_cast<std::size_t>(i)].sigma_m=
+                        std::sqrt(std::max((*original_model.R)(i,i),0.0));
+                    current->rows[static_cast<std::size_t>(i)].weight=weights(i);
+                }
+                const auto pdop=geometry_pdop(current->unwhitened_H);
+                const auto rms=residual_rms(current->unwhitened_residual);
+                auto raim_whitened=original_model.whitening->apply_vector(current->unwhitened_residual);
+                if(!pdop || !rms || !raim_whitened) {result.status=SppStatus::NumericalFailure;return result;}
+                const double raim_statistic=raim_whitened->squaredNorm();
+                const Eigen::Index dof=current->H.rows()-current->H.cols();
+                bool quality_ok=true;
+                SppStatus quality_status=SppStatus::Success;
+                if(policy.max_pdop && *pdop>*policy.max_pdop) {
+                    quality_ok=false;
+                    quality_status=SppStatus::PoorGeometry;
+                }
+                if(policy.min_degrees_of_freedom>0 &&
+                   dof<static_cast<Eigen::Index>(policy.min_degrees_of_freedom)) {
+                    quality_ok=false;
+                    quality_status=SppStatus::IntegrityFailure;
+                }
+                if(policy.max_residual_rms_m && *rms>*policy.max_residual_rms_m) {
+                    quality_ok=false;
+                    quality_status=SppStatus::IntegrityFailure;
+                }
+                if(policy.enable_raim && dof>=1) {
+                    const auto threshold=spp_raim_chi2_threshold(dof,policy.raim_false_alarm);
+                    if(!threshold) {result.status=SppStatus::NumericalFailure;return result;}
+                    if(raim_statistic>*threshold) {
+                        quality_ok=false;
+                        quality_status=SppStatus::IntegrityFailure;
+                    }
+                }
+                if(!quality_ok) {
+                    const auto worst=worst_residual_satellite(current->rows);
+                    const auto min_sats=static_cast<std::size_t>(layout.state_dim);
+                    if(quality_status==SppStatus::IntegrityFailure && worst &&
+                       fde_excluded_count<policy.max_fde_exclusions &&
+                       model.distinct_satellites>min_sats) {
+                        fde_excluded.insert(*worst);
+                        ++fde_excluded_count;
+                        auto refreshed=selector.refresh_available_links(active_initial,antenna);
+                        if(!refreshed.context) {
+                            result.status=SppStatus::IntegrityFailure;return result;
+                        }
+                        model=screen(selector,*refreshed.context,clock,galileo_isb,beidou_isb,
+                            path,noise,multicode,policy,fde_excluded);
+                        reweights_this_time=0;
+                        break;
+                    }
+                    result.status=quality_status;
+                    return result;
                 }
                 const auto& state=selected_antenna(antenna,mode);
                 std::map<SignalId,SppReceiverBiasCalibration> applied;
@@ -626,13 +887,17 @@ static SppResult solve_spp_impl(EpochProductSelector& selector,GnssTime receptio
                 const std::string clock_datum=mode==ProductMode::Broadcast?
                     broadcast_clock_datum(layout.has_gps,layout.has_galileo,layout.has_beidou):
                     plan.transition().current_datum;
+                std::size_t downweighted_count=0;
+                for(const auto& row:current->rows) if(row.weight<1.0) ++downweighted_count;
                 result.solution=SppSolution{state.position_ecef_m,clock,cov4,mode,
                     frame,clock_datum,current_reception,current->rows,current->cost,
                     current->H.rows()-current->H.cols(),current->frozen_path_jacobian,model.distinct_satellites,*model.R,
                     ref_sig,policy.receiver_id,std::move(applied),
                     model.whitening->condition_number(),epoch_time,time_status,
                     gal_isb_out,gal_isb_sig,gal_ref,
-                    bds_isb_out,bds_isb_sig,bds_ref,*fit.covariance};
+                    bds_isb_out,bds_isb_sig,bds_ref,*fit.covariance,
+                    *pdop,*rms,raim_statistic,irls_iterations,downweighted_count,irls_converged,
+                    fde_excluded_count};
                 result.status=SppStatus::Success;return result;
             }
             if(iteration==policy.max_iterations) {result.status=SppStatus::NonConvergence;return result;}
