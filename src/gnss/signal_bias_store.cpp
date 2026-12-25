@@ -14,7 +14,20 @@ namespace {
  * @return True for L5 I or Q.
  */
 bool is_l5(SignalId signal) {
-    return signal == SignalId::GpsL5I || signal == SignalId::GpsL5Q;
+    return signal == SignalId::GpsL5I || signal == SignalId::GpsL5Q ||
+           signal == SignalId::QzssL5I || signal == SignalId::QzssL5Q;
+}
+
+/**
+ * @brief Check a GPS or QZSS satellite identity used by the L5 bias store.
+ * @param satellite Satellite identity.
+ * @return True for GPS PRNs 1-32 or QZSS PRNs 1-10.
+ */
+bool l5_satellite(SatelliteId satellite) {
+    return (satellite.constellation == Constellation::Gps &&
+            satellite.number >= 1 && satellite.number <= 32) ||
+           (satellite.constellation == Constellation::Qzss &&
+            satellite.number >= 1 && satellite.number <= 10);
 }
 
 /**
@@ -73,13 +86,17 @@ bool valid_delay(const std::optional<double>& value) {
  * @brief Interpret a CNAV L5 health report independently of orbit selection.
  * @param health Three-bit CNAV health word.
  * @param flags Optional RINEX 4.02 flags.
+ * @param bypass_l5_bit Ignore a set GPS L5 health bit; the alert flag still fails.
  * @return Unhealthy for a known L5 fault/alert; Unknown for malformed metadata.
  */
-SignalHealth report_health(std::uint8_t health, std::optional<std::uint8_t> flags) {
+SignalHealth report_health(std::uint8_t health, std::optional<std::uint8_t> flags,
+                           bool bypass_l5_bit) {
     if (health > 7 || (flags && *flags > 7)) {
         return SignalHealth::Unknown;
     }
-    if ((health & 1) != 0 || (flags && (*flags & 4) != 0)) {
+    const bool alert = flags && (*flags & 4) != 0;
+    const bool l5_unhealthy = (health & 1) != 0 && !bypass_l5_bit;
+    if (l5_unhealthy || alert) {
         return SignalHealth::Unhealthy;
     }
     return SignalHealth::Healthy;
@@ -108,8 +125,7 @@ int health_priority(SignalHealth health) {
  */
 SignalBiasStore::SignalBiasStore(const std::vector<GpsCnavEphemeris>& modern) {
     for (const auto& e : modern) {
-        if (e.satellite.constellation != Constellation::Gps || e.satellite.number < 1 ||
-            e.satellite.number > 32 ||
+        if (!l5_satellite(e.satellite) ||
             (e.message != GpsCnavMessage::Cnav && e.message != GpsCnavMessage::Cnav2)) {
             throw std::invalid_argument("Invalid GPS bias metadata identity");
         }
@@ -128,6 +144,7 @@ SignalBiasStore::SignalBiasStore(const std::vector<GpsCnavEphemeris>& modern) {
  * @param policy Independent health age limit and availability mode.
  * @return Healthy, Unhealthy or Unknown; CNV2 is not an L5 health source.
  * @note This is broadcast metadata, not an integrity or actual page-reception guarantee.
+ * bypass_gps_l5_health admits GPS L5 when only the L5 health bit is set.
  */
 SignalHealth SignalBiasStore::l5_health(
     SatelliteId satellite, GnssTime time, GnssTime available_at,
@@ -148,7 +165,9 @@ SignalHealth SignalBiasStore::l5_health(
         if (!label) {
             continue;
         }
-        const auto health = report_health(record.sv_health, record.flags);
+        const bool bypass = policy.bypass_gps_l5_health &&
+            satellite.constellation == Constellation::Gps;
+        const auto health = report_health(record.sv_health, record.flags, bypass);
         if (!newest || *label > *newest ||
             (*label == *newest && health_priority(health) > health_priority(result))) {
             newest = label;
@@ -167,7 +186,9 @@ SignalHealth SignalBiasStore::l5_health(
  * @param policy Independent bias age limit and availability mode.
  * @return Owning ISC metadata with optional modern TGD, or absence.
  * @note Bias availability is not signal health. Call l5_health separately for all
- * L5 observables. CNV2 may supply ISC but never L5 health. No I/Q substitution.
+ * L5 observables. A set L5 health bit does not by itself discard a numeric ISC.
+ * An alert flag still rejects the CNAV record. CNV2 may supply ISC but never
+ * L5 health. No I/Q substitution.
  */
 std::optional<L5BiasRecord> SignalBiasStore::select_l5(
     SatelliteId satellite, SignalId signal, GnssTime time, GnssTime available_at,
@@ -182,12 +203,15 @@ std::optional<L5BiasRecord> SignalBiasStore::select_l5(
     for (const auto& record : found->second) {
         const auto label = eligible_time(record.transmission_time, record.toc, time,
             available_at, policy.l5_bias_max_age_s, policy.availability);
-        const auto isc = signal == SignalId::GpsL5I ? record.isc_l5i5_s : record.isc_l5q5_s;
+        const auto isc = (signal == SignalId::GpsL5I || signal == SignalId::QzssL5I) ?
+            record.isc_l5i5_s : record.isc_l5q5_s;
         if (!label || !valid_delay(isc)) {
             continue;
         }
-        if (record.message == GpsCnavMessage::Cnav &&
-            report_health(record.sv_health, record.flags) != SignalHealth::Healthy) {
+        /* ISC is a bias parameter. L5 health remains a separate caller gate.
+         * An alert flag still rejects the record as an integrity fault. */
+        if (record.message == GpsCnavMessage::Cnav && record.flags &&
+            (*record.flags > 7 || (*record.flags & 4) != 0)) {
             continue;
         }
         if (record.message == GpsCnavMessage::Cnav2 && record.flags && *record.flags > 1) {
@@ -231,11 +255,10 @@ std::optional<GpsCodeBias> gps_code_bias(
             return std::nullopt;
         }
     }, orbit);
-    if (satellite.constellation != Constellation::Gps ||
-        satellite.number < 1 || satellite.number > 32 || !valid_delay(tgd)) {
+    if (!l5_satellite(satellite) || !valid_delay(tgd)) {
         return std::nullopt;
     }
-    if (signal == SignalId::GpsL1Ca) {
+    if (signal == SignalId::GpsL1Ca || signal == SignalId::QzssL1Ca) {
         return GpsCodeBias{CodeBiasConvention::L1TgdOnly, kSpeedOfLightMps * *tgd,
                            *tgd, std::nullopt, std::nullopt};
     }
@@ -323,6 +346,30 @@ std::optional<double> beidou_code_bias_m(
         default:
             return std::nullopt;
     }
+}
+
+/**
+ * @brief Compute BeiDou CNAV-2 B2a code bias relative to the B3I clock reference.
+ * @param orbit Selected CNAV-2 record.
+ * @param signal B2a data or pilot.
+ * @return Additive pseudorange bias in metres, or absence if the required delay is missing.
+ * @note Pilot uses +c*TGD_B2ap. Data uses +c*(TGD_B2ap+ISC_B2ad).
+ * @see BDS-SIS-ICD-B2a-1.0, Section 7.6.2.
+ */
+std::optional<double> beidou_cnav2_code_bias_m(
+    const BeidouCnav2Ephemeris& orbit, SignalId signal) {
+    if (orbit.satellite.constellation != Constellation::Beidou ||
+        orbit.satellite.number < 1 || orbit.satellite.number > 63 ||
+        !beidou_valid_cnav_delay(orbit.tgd_b2ap_s)) {
+        return std::nullopt;
+    }
+    if (signal == SignalId::BeidouB2aPilot) {
+        return kSpeedOfLightMps * *orbit.tgd_b2ap_s;
+    }
+    if (signal == SignalId::BeidouB2aData && beidou_valid_cnav_delay(orbit.isc_b2ad_s)) {
+        return kSpeedOfLightMps * (*orbit.tgd_b2ap_s + *orbit.isc_b2ad_s);
+    }
+    return std::nullopt;
 }
 
 }

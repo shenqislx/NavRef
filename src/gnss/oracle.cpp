@@ -78,6 +78,26 @@ bool beidou_satellite(SatelliteId satellite) {
 }
 
 /**
+ * @brief Verify QZSS satellite identity.
+ * @param satellite Constellation and satellite number.
+ * @return True for QZSS PRNs 1 through 10.
+ */
+bool qzss_satellite(SatelliteId satellite) {
+    return satellite.constellation == Constellation::Qzss &&
+           satellite.number >= 1 && satellite.number <= 10;
+}
+
+/**
+ * @brief Verify GLONASS slot identity.
+ * @param satellite Constellation and satellite number.
+ * @return True for GLONASS slots 1 through 31.
+ */
+bool glonass_satellite(SatelliteId satellite) {
+    return satellite.constellation == Constellation::Glonass &&
+           satellite.number >= 1 && satellite.number <= 31;
+}
+
+/**
  * @brief Normalize LNAV parameters to the common broadcast orbit equations.
  * @param e GPS LNAV record.
  * @return Orbit and clock parameters; modern rates set to zero.
@@ -138,6 +158,33 @@ OrbitParameters orbit_parameters(const BeidouEphemeris& e) {
 }
 
 /**
+ * @brief Normalize BeiDou CNAV-2 parameters with CGCS2000 constants and modern rates.
+ * @param e BeiDou CNAV-2 record.
+ * @return Orbit and clock parameters using native BDT TOE seconds of week.
+ */
+OrbitParameters orbit_parameters(const BeidouCnav2Ephemeris& e) {
+    return {e.satellite, e.toe, e.toc, e.toe_bdt_s, e.sqrt_a0_sqrt_m, e.a_dot_mps,
+            e.eccentricity, e.m0_rad, e.delta_n0_radps, e.delta_n0_dot_radps2, e.omega0_rad,
+            e.omega_dot_radps, e.i0_rad, e.idot_radps, e.argument_of_perigee_rad,
+            e.cuc_rad, e.cus_rad, e.crc_m, e.crs_m, e.cic_rad, e.cis_rad,
+            e.af0_s, e.af1_sps, e.af2_sps2,
+            kBeidouGravitationalParameterM3ps2, kBeidouEarthRotationRadps,
+            kBeidouRelativitySPerSqrtM, false, true};
+}
+
+/**
+ * @brief Placeholder so generic record visits can request Keplerian parameters.
+ * @param e GLONASS record.
+ * @return Unused parameters; GLONASS uses numerical integration instead.
+ */
+OrbitParameters orbit_parameters(const GlonassEphemeris& e) {
+    return {e.satellite, e.toe, e.toc, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            e.clock_bias_s, e.relative_frequency_bias, 0.0,
+            kGpsGravitationalParameterM3ps2, kGpsEarthRotationRadps, kGpsRelativitySPerSqrtM};
+}
+
+/**
  * @brief Compute a signed full-week time difference, treating overflow as out of domain.
  * @param time Evaluation instant.
  * @param reference Reference instant.
@@ -173,7 +220,7 @@ bool valid_parameters(const OrbitParameters& p) {
     const double canonical_toe =
         static_cast<double>(canonical_epoch.week_tow().tow_ns) / kNanosecondsPerSecond;
     return (gps_satellite(p.satellite) || galileo_satellite(p.satellite) ||
-            beidou_satellite(p.satellite)) &&
+            beidou_satellite(p.satellite) || qzss_satellite(p.satellite)) &&
            std::all_of(values.begin(), values.end(), [](double x) { return std::isfinite(x); }) &&
            p.sqrt_a0 > 0.0 && p.eccentricity >= 0.0 && p.eccentricity < 1.0 &&
            p.toe_s >= 0.0 && p.toe_s < 604800.0 &&
@@ -328,6 +375,28 @@ bool healthy(const GpsLnavEphemeris& e) {
 }
 
 /**
+ * @brief Check QZSS LNAV health for one catalog signal.
+ * @param e QZSS LNAV record.
+ * @param signal Requested QZSS signal.
+ * @return True when the L1 health bit and the signal-specific health bit are clear.
+ * @note IS-QZSS-PNT-006 Table 4.1.2-5: bit 0x20 is L1 health, 0x10 is L1C/A,
+ * 0x04 is L5. Bit 0x01 is set when L1C/A is the transmitted L1 code.
+ */
+bool qzss_lnav_healthy(const GpsLnavEphemeris& e, SignalId signal) {
+    if (e.iode > 255 || e.iodc > 1023 || e.iode != (e.iodc & 0xff) ||
+        (e.sv_health & 0x20) != 0) {
+        return false;
+    }
+    if (signal == SignalId::QzssL1Ca) {
+        return (e.sv_health & 0x10) == 0;
+    }
+    if (signal == SignalId::QzssL5I || signal == SignalId::QzssL5Q) {
+        return (e.sv_health & 0x04) == 0;
+    }
+    return false;
+}
+
+/**
  * @brief Check conservative eligibility of a CNAV common-orbit fallback.
  * @param e Modern GPS record.
  * @return True for CNAV with all three health bits clear and no known alert.
@@ -345,13 +414,15 @@ bool healthy(const GpsCnavEphemeris& e) {
  * @return Maximum absolute TOE age, or negative value for invalid fit metadata.
  */
 double orbit_age_limit(const GpsLnavEphemeris& e, const EphemerisSelectionPolicy& policy) {
+    const double cap = e.satellite.constellation == Constellation::Qzss ?
+        policy.qzss_max_age_s : policy.lnav_max_age_s;
     if (!e.fit_interval_hours) {
-        return policy.lnav_max_age_s;
+        return cap;
     }
     if (!std::isfinite(*e.fit_interval_hours) || *e.fit_interval_hours <= 0.0) {
         return -1.0;
     }
-    return std::min(policy.lnav_max_age_s, *e.fit_interval_hours * 1800.0);
+    return std::min(cap, *e.fit_interval_hours * 1800.0);
 }
 
 /**
@@ -382,12 +453,32 @@ double orbit_age_limit(const BeidouEphemeris&, const EphemerisSelectionPolicy& p
 }
 
 /**
+ * @brief Return the configured BeiDou CNAV-2 orbit age limit.
+ * @param policy Selection policy.
+ * @return Maximum absolute TOE age in seconds.
+ */
+double orbit_age_limit(const BeidouCnav2Ephemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.beidou_max_age_s;
+}
+
+
+/**
+ * @brief Return the configured GLONASS orbit age limit.
+ * @param policy Selection policy.
+ * @return Maximum absolute clock-epoch age in seconds.
+ */
+double orbit_age_limit(const GlonassEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.glonass_max_age_s;
+}
+
+/**
  * @brief Return the configured clock age limit for GPS broadcast records.
  * @param policy Selection policy.
  * @return Maximum absolute TOC age in seconds.
  */
-double clock_age_limit(const GpsLnavEphemeris&, const EphemerisSelectionPolicy& policy) {
-    return policy.max_clock_age_s;
+double clock_age_limit(const GpsLnavEphemeris& e, const EphemerisSelectionPolicy& policy) {
+    return e.satellite.constellation == Constellation::Qzss ?
+        policy.qzss_max_clock_age_s : policy.max_clock_age_s;
 }
 
 /**
@@ -395,8 +486,9 @@ double clock_age_limit(const GpsLnavEphemeris&, const EphemerisSelectionPolicy& 
  * @param policy Selection policy.
  * @return Maximum absolute TOC age in seconds.
  */
-double clock_age_limit(const GpsCnavEphemeris&, const EphemerisSelectionPolicy& policy) {
-    return policy.max_clock_age_s;
+double clock_age_limit(const GpsCnavEphemeris& e, const EphemerisSelectionPolicy& policy) {
+    return e.satellite.constellation == Constellation::Qzss ?
+        policy.qzss_max_clock_age_s : policy.max_clock_age_s;
 }
 
 /**
@@ -417,6 +509,14 @@ double clock_age_limit(const BeidouEphemeris&, const EphemerisSelectionPolicy& p
     return policy.beidou_max_clock_age_s;
 }
 
+double clock_age_limit(const BeidouCnav2Ephemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.beidou_max_clock_age_s;
+}
+
+double clock_age_limit(const GlonassEphemeris&, const EphemerisSelectionPolicy& policy) {
+    return policy.glonass_max_age_s;
+}
+
 /**
  * @brief Check whether a catalog signal belongs to GPS.
  * @param signal Requested tracking signal.
@@ -428,6 +528,16 @@ bool gps_signal(SignalId signal) noexcept {
 }
 
 /**
+ * @brief Check whether a catalog signal belongs to QZSS.
+ * @param signal Requested tracking signal.
+ * @return True for QZSS L1 C/A or L5 I/Q.
+ */
+bool qzss_signal(SignalId signal) noexcept {
+    return signal == SignalId::QzssL1Ca || signal == SignalId::QzssL5I ||
+           signal == SignalId::QzssL5Q;
+}
+
+/**
  * @brief Validate configurable age caps.
  * @param policy Selection policy.
  * @throws std::invalid_argument For invalid caps or availability policy.
@@ -436,7 +546,8 @@ void validate_policy(const EphemerisSelectionPolicy& policy) {
     for (const double limit : {policy.lnav_max_age_s, policy.modern_max_age_s,
                                policy.galileo_max_age_s, policy.beidou_max_age_s,
                                policy.max_clock_age_s, policy.galileo_max_clock_age_s,
-                               policy.beidou_max_clock_age_s}) {
+                               policy.beidou_max_clock_age_s, policy.qzss_max_age_s,
+                               policy.qzss_max_clock_age_s, policy.glonass_max_age_s}) {
         if (!std::isfinite(limit) || limit <= 0.0 || limit >= kHalfWeekS) {
             throw std::invalid_argument("Oracle age limits must be finite and within (0, half week)");
         }
@@ -450,17 +561,91 @@ void validate_policy(const EphemerisSelectionPolicy& policy) {
 }
 
 /**
- * @brief Evaluate one explicitly supplied GPS, Galileo or BeiDou broadcast record.
+ * @brief Integrate a GLONASS broadcast state from the clock epoch to the requested GPST.
+ * @param e GLONASS FDMA record with PZ-90 position, velocity and lunar-solar acceleration.
+ * @param time Requested GPST instant.
+ * @return ECEF state and clock, or an explicit domain/numerical failure.
+ * @note Uses the GLONASS ICD 5.1 rotating-frame model. PZ-90.11 is treated as coincident
+ * with WGS84 at broadcast code-SPP level. The broadcast clock already includes relativity.
+ */
+OrbitResult propagate_glonass(const GlonassEphemeris& e, GnssTime time) {
+    if (!glonass_satellite(e.satellite) || e.leap_seconds < 0 || e.health > 1 ||
+        !e.position_pz90_m.allFinite() || !e.velocity_pz90_mps.allFinite() ||
+        !e.acceleration_pz90_mps2.allFinite() || !std::isfinite(e.clock_bias_s) ||
+        !std::isfinite(e.relative_frequency_bias)) {
+        return {OrbitStatus::InvalidEphemeris, std::nullopt};
+    }
+    const double dt = elapsed(time, e.toe);
+    if (!std::isfinite(dt) || std::abs(dt) > 1800.0) {
+        return {OrbitStatus::TimeOutsideDomain, std::nullopt};
+    }
+    constexpr double mu = 3.986004418e14;
+    constexpr double ae = 6378136.0;
+    constexpr double j2 = 1.08262575e-3;
+    constexpr double omega = 7.292115e-5;
+    const auto derivative = [&](const Eigen::Matrix<double, 6, 1>& state) {
+        Eigen::Matrix<double, 6, 1> rate;
+        const Eigen::Vector3d r = state.head<3>();
+        const Eigen::Vector3d v = state.tail<3>();
+        const double radius = r.norm();
+        rate.head<3>() = v;
+        if (!(radius > 0.0) || !std::isfinite(radius)) {
+            rate.tail<3>().setConstant(std::numeric_limits<double>::quiet_NaN());
+            return rate;
+        }
+        const double r2 = radius * radius;
+        const double r3 = r2 * radius;
+        const double r5 = r3 * r2;
+        const double z2 = r.z() * r.z();
+        const double factor = 1.5 * j2 * mu * ae * ae / r5;
+        rate(3) = -mu * r.x() / r3 - factor * r.x() * (1.0 - 5.0 * z2 / r2) +
+                  omega * omega * r.x() + 2.0 * omega * v.y() + e.acceleration_pz90_mps2.x();
+        rate(4) = -mu * r.y() / r3 - factor * r.y() * (1.0 - 5.0 * z2 / r2) +
+                  omega * omega * r.y() - 2.0 * omega * v.x() + e.acceleration_pz90_mps2.y();
+        rate(5) = -mu * r.z() / r3 - factor * r.z() * (3.0 - 5.0 * z2 / r2) +
+                  e.acceleration_pz90_mps2.z();
+        return rate;
+    };
+    Eigen::Matrix<double, 6, 1> state;
+    state.head<3>() = e.position_pz90_m;
+    state.tail<3>() = e.velocity_pz90_mps;
+    double remaining = dt;
+    const double direction = remaining < 0.0 ? -1.0 : 1.0;
+    while (std::abs(remaining) > 1e-9) {
+        const double step = direction * std::min(30.0, std::abs(remaining));
+        const auto k1 = derivative(state);
+        const auto k2 = derivative(state + 0.5 * step * k1);
+        const auto k3 = derivative(state + 0.5 * step * k2);
+        const auto k4 = derivative(state + step * k3);
+        state += (step / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        if (!state.allFinite()) {
+            return {OrbitStatus::NonConvergence, std::nullopt};
+        }
+        remaining -= step;
+    }
+    const double clock = e.clock_bias_s + e.relative_frequency_bias * dt;
+    const double clock_rate = e.relative_frequency_bias;
+    if (!std::isfinite(clock) || !std::isfinite(clock_rate)) {
+        return {OrbitStatus::InvalidEphemeris, std::nullopt};
+    }
+    return {OrbitStatus::Success, SatelliteState{e.satellite, time, state.head<3>(), state.tail<3>(),
+                                                clock, clock_rate, 0.0, 0.0}};
+}
+
+/**
+ * @brief Evaluate one explicitly supplied broadcast record.
  * @param ephemeris Record with full GPST epochs and SI orbit parameters.
  * @param time GPST evaluation instant, normally satellite signal transmission.
- * @return Native-time ECEF antenna phase center state and common clock, or failure.
+ * @return Native-time ECEF state and common clock, or failure.
  * @note Does not establish health, fit validity, information availability or apply TGD/ISC/BGD.
  * @see docs/mathematical-reference.md, Section 7, Oracle.
  */
 OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris, GnssTime time) {
     return std::visit([time](const auto& e) -> OrbitResult {
         using Record = std::decay_t<decltype(e)>;
-        if constexpr (std::is_same_v<Record, GpsCnavEphemeris>) {
+        if constexpr (std::is_same_v<Record, GlonassEphemeris>) {
+            return propagate_glonass(e, time);
+        } else if constexpr (std::is_same_v<Record, GpsCnavEphemeris>) {
             if (e.toe != e.toc || (e.message != GpsCnavMessage::Cnav &&
                                     e.message != GpsCnavMessage::Cnav2)) {
                 return {OrbitStatus::InvalidEphemeris, std::nullopt};
@@ -473,7 +658,8 @@ OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris, GnssTime time)
             if (e.gal_week != e.toe.week_tow().week) {
                 return {OrbitStatus::InvalidEphemeris, std::nullopt};
             }
-        } else {
+        } else if constexpr (std::is_same_v<Record, BeidouEphemeris> ||
+                             std::is_same_v<Record, BeidouCnav2Ephemeris>) {
             try {
                 const auto bdt_toe = e.toe.add_ns(-kBdtToGpstOffsetNs);
                 if (e.bdt_week < 0 || e.bdt_week + kBdtWeekOffset != bdt_toe.week_tow().week) {
@@ -496,7 +682,10 @@ OrbitResult propagate_gps(const GpsBroadcastEphemeris& ephemeris, GnssTime time)
  * @throws std::invalid_argument For an invalid satellite identity.
  */
 Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris> modern,
-               std::vector<GalileoEphemeris> galileo, std::vector<BeidouEphemeris> beidou) {
+               std::vector<GalileoEphemeris> galileo, std::vector<BeidouEphemeris> beidou,
+               std::vector<GpsLnavEphemeris> qzss_lnav, std::vector<GpsCnavEphemeris> qzss_cnav,
+               std::vector<BeidouCnav2Ephemeris> beidou_cnav2,
+               std::vector<GlonassEphemeris> glonass) {
     for (auto& e : lnav) {
         if (!gps_satellite(e.satellite)) {
             throw std::invalid_argument("Invalid LNAV satellite identity");
@@ -521,6 +710,30 @@ Oracle::Oracle(std::vector<GpsLnavEphemeris> lnav, std::vector<GpsCnavEphemeris>
         }
         records_[e.satellite].emplace_back(std::move(e));
     }
+    for (auto& e : qzss_lnav) {
+        if (!qzss_satellite(e.satellite)) {
+            throw std::invalid_argument("Invalid QZSS LNAV satellite identity");
+        }
+        records_[e.satellite].emplace_back(std::move(e));
+    }
+    for (auto& e : qzss_cnav) {
+        if (!qzss_satellite(e.satellite)) {
+            throw std::invalid_argument("Invalid QZSS modern satellite identity");
+        }
+        records_[e.satellite].emplace_back(std::move(e));
+    }
+    for (auto& e : beidou_cnav2) {
+        if (!beidou_satellite(e.satellite)) {
+            throw std::invalid_argument("Invalid BeiDou CNAV-2 satellite identity");
+        }
+        records_[e.satellite].emplace_back(std::move(e));
+    }
+    for (auto& e : glonass) {
+        if (!glonass_satellite(e.satellite)) {
+            throw std::invalid_argument("Invalid GLONASS satellite identity");
+        }
+        records_[e.satellite].emplace_back(std::move(e));
+    }
 }
 
 /**
@@ -540,6 +753,10 @@ std::optional<GpsBroadcastEphemeris> Oracle::select(
         default_signal = SignalId::GalileoE1C;
     } else if (satellite.constellation == Constellation::Beidou) {
         default_signal = SignalId::BeidouB1I;
+    } else if (satellite.constellation == Constellation::Qzss) {
+        default_signal = SignalId::QzssL1Ca;
+    } else if (satellite.constellation == Constellation::Glonass) {
+        default_signal = SignalId::GlonassG1Ca;
     }
     return select_for_signal(satellite, default_signal, time, available_at, policy);
 }
@@ -579,9 +796,27 @@ std::optional<BroadcastEphemeris> Oracle::select_for_signal(
                     return;
                 }
                 family = 0;
+            } else if constexpr (std::is_same_v<Record, BeidouCnav2Ephemeris>) {
+                if (!beidou_cnav2_record_compatible(e, signal)) {
+                    return;
+                }
+                family = 1;
+            } else if constexpr (std::is_same_v<Record, GlonassEphemeris>) {
+                if (!glonass_record_compatible(e, signal)) {
+                    return;
+                }
+                family = 0;
             } else {
                 constexpr bool legacy = std::is_same_v<Record, GpsLnavEphemeris>;
-                if (!gps_signal(signal) || (!legacy && !policy.allow_cnav_fallback) || !healthy(e)) {
+                const bool gps = e.satellite.constellation == Constellation::Gps && gps_signal(signal);
+                const bool qzss = e.satellite.constellation == Constellation::Qzss && qzss_signal(signal);
+                bool signal_healthy = false;
+                if constexpr (std::is_same_v<Record, GpsLnavEphemeris>) {
+                    signal_healthy = qzss ? qzss_lnav_healthy(e, signal) : healthy(e);
+                } else {
+                    signal_healthy = healthy(e);
+                }
+                if ((!gps && !qzss) || (!legacy && !policy.allow_cnav_fallback) || !signal_healthy) {
                     return;
                 }
                 family = legacy ? 0 : 1;
@@ -595,8 +830,10 @@ std::optional<BroadcastEphemeris> Oracle::select_for_signal(
                 (!e.transmission_time || *e.transmission_time > available_at)) {
                 return;
             }
-            if (!valid_parameters(orbit_parameters(e))) {
-                return;
+            if constexpr (!std::is_same_v<Record, GlonassEphemeris>) {
+                if (!valid_parameters(orbit_parameters(e))) {
+                    return;
+                }
             }
             /* Prefer the most recent TOE on an exact age tie, without negating int64_min. */
             const auto week_time = e.toe.gpst_ns();

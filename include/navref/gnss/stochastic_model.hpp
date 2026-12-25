@@ -90,6 +90,11 @@ struct CodeNoisePolicy {
     std::map<SignalId,CodeTrackingPolicy> signal_tracking;
     double min_elevation_rad{0.08726646259971647};
     double multipath_zenith_sigma_m{0.50};
+    /* Multipath CN0 law is 10^((C_ref-C)/divisor). Default 10 makes a 10 dB drop a factor of 10. */
+    double multipath_cn0_reference_dbhz{45.0};
+    double multipath_cn0_divisor{10.0};
+    /* Multipath elevation blend: 1 + gain*(mapping-1). Default 0.25 keeps elevation weaker than CN0. */
+    double multipath_elevation_gain{0.25};
     CodeErrorBudget broadcast{2.0,0.30};
     CodeErrorBudget precise{0.10,0.10};
     double zenith_tropo_sigma_m{0.15};

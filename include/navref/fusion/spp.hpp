@@ -52,9 +52,10 @@ struct SppPolicy {
     std::size_t max_backtracks{8};
     double position_tolerance_m{1e-4};
     double clock_tolerance_m{1e-4};
-    bool allow_independent_multicode{false};
-    /* Clock absorbs receiver bias of this exact signal; every other signal
-     * requires a receiver-attested calibration. Do not also put it in other_code_m. */
+    bool allow_independent_multicode{true};
+    /* Clock absorbs receiver bias of this exact signal. Every other signal uses a
+     * caller-attested calibration when supplied, otherwise the default estimator
+     * adds one receiver-bias state. Do not also put that bias in other_code_m. */
     SignalId clock_reference_signal{SignalId::GpsL1Ca};
     /* Reference Galileo signal absorbed into the Galileo-minus-GPS ISB state
      * when Galileo observations are present alongside GPS (or into the four-state
@@ -64,6 +65,10 @@ struct SppPolicy {
      * observations are present alongside GPS or Galileo (or into the four-state
      * receiver clock for BeiDou-only epochs). */
     SignalId beidou_clock_reference_signal{SignalId::BeidouB1I};
+    /* Reference QZSS signal absorbed into the QZSS ISB, or into the clock for QZSS-only epochs. */
+    SignalId qzss_clock_reference_signal{SignalId::QzssL1Ca};
+    /* Reference GLONASS signal absorbed into the GLONASS ISB, or into the clock for GLONASS-only epochs. */
+    SignalId glonass_clock_reference_signal{SignalId::GlonassG1Ca};
     std::string receiver_id;
     std::map<SignalId,SppReceiverBiasCalibration> receiver_bias_calibration;
     /* Number of additional outer solves after the initial solve. Zero freezes
@@ -88,10 +93,26 @@ struct SppPolicy {
     bool enable_raim{false};
     /* Upper-tail false-alarm probability used by the RAIM chi-square gate. */
     double raim_false_alarm{1.0e-3};
-    /* Maximum satellites removed by FDE after a RAIM or residual-RMS failure. */
+    /* Maximum code rows removed by FDE after a RAIM or residual-RMS failure.
+     * One satellite may keep its other frequencies after a single row is removed. */
     std::size_t max_fde_exclusions{3};
     /* Optional minimum residual degrees of freedom; zero disables the check. */
     std::size_t min_degrees_of_freedom{0};
+    /* Opt-in offline subset consensus. Default false preserves greedy FDE. */
+    bool enable_subset_consensus{false};
+    /* Worst satellites, ranked by absolute residual and leave-one-out shift. */
+    std::size_t subset_candidate_satellites{6};
+    /* Maximum satellites omitted from a consensus seed subset. */
+    std::size_t subset_max_exclusions{3};
+    /* Inlier gate |r| / sigma used when expanding a seed subset. */
+    double subset_inlier_sigma{3.0};
+    /* Reject the epoch when two large consistent subsets differ by more than this horizontal distance. */
+    double subset_separation_m{10.0};
+    /* Minimum accepted satellites; zero uses the active state dimension plus minimum redundancy. */
+    std::size_t subset_min_satellites{0};
+    /* Estimate one receiver bias per uncalibrated non-reference code signal.
+     * Default true admits every frequency of a satellite before RAIM. */
+    bool estimate_uncalibrated_signal_bias{true};
 };
 
 enum class SppStatus {
@@ -166,7 +187,22 @@ struct SppSolution {
     std::size_t irls_iterations{0};
     std::size_t downweighted_count{0};
     bool irls_converged{true};
+    /* Code rows removed by FDE. With one code per satellite this equals the satellite count. */
     std::size_t fde_excluded_satellites{0};
+    /* Distinct satellites in the accepted consensus inlier set; zero if consensus is off. */
+    std::size_t consensus_inlier_satellites{0};
+    /* Largest horizontal separation among comparable consensus candidates, in metres. */
+    double consensus_separation_m{0.0};
+    /* Estimated receiver bias of each uncalibrated non-reference signal, in metres. */
+    std::map<SignalId,double> estimated_signal_bias_m{};
+    /* Marginal standard deviation of each estimated signal bias, in metres. */
+    std::map<SignalId,double> estimated_signal_bias_sigma_m{};
+    std::optional<double> qzss_isb_m{};
+    std::optional<double> qzss_isb_sigma_m{};
+    std::optional<SignalId> qzss_clock_reference_signal{};
+    std::optional<double> glonass_isb_m{};
+    std::optional<double> glonass_isb_sigma_m{};
+    std::optional<SignalId> glonass_clock_reference_signal{};
 };
 
 struct SppResult {
@@ -198,7 +234,12 @@ struct SppResult {
  * seed, corrections and noise. One begin_epoch per call. ReceptionTimeConvention
  * defaults to PhysicalGpst (no time-tag shift); ReceiverLocalTag performs bounded
  * outer fixed-point refinement t_phys = t_rcv - b_m / c. No automatic cold start,
- * product switch, outlier rejection or inter-epoch state carry-over. */
+ * product switch, outlier rejection or inter-epoch state carry-over.
+ * Optional subset consensus is an offline search over leave-k-out and
+ * constellation-pair seeds; it is disabled by default.
+ * Uncalibrated non-reference codes are estimated by default: each such signal
+ * with at least two accepted rows adds one receiver-bias state. Set
+ * estimate_uncalibrated_signal_bias to false to restore exclusion. */
 [[nodiscard]] SppResult solve_pseudorange_position_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,
     double clock_seed_m, const std::vector<gnss::EpochLinkRequest>& requests,
@@ -206,7 +247,7 @@ struct SppResult {
     const SppPolicy& policy = {});
 
 /* Correlated multicode path: one eligible code per satellite/frequency band.
- * Non-reference signals require explicit receiver calibration. Each inner solve
+ * Uncalibrated non-reference signals are estimated by default. Each inner solve
  * freezes R; outer re-screening may change weights and accepted rows. */
 [[nodiscard]] SppResult solve_pseudorange_position_epoch(gnss::EpochProductSelector& selector,
     GnssTime reception, GnssTime available_at, const gnss::EpochAntennaKinematics& seed,

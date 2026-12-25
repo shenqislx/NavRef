@@ -192,16 +192,18 @@ static DopplerResult solve_doppler_impl(const gnss::EpochProductContext& plan,
         result.status=DopplerStatus::InvalidInput;
         return result;
     }
-    bool has_gps=false,has_galileo=false,has_beidou=false;
+    bool has_gps=false,has_galileo=false,has_beidou=false,has_qzss=false,has_glonass=false;
     for(const auto& row:rows) {
         has_gps=has_gps || row.satellite.constellation==Constellation::Gps;
         has_galileo=has_galileo || row.satellite.constellation==Constellation::Galileo;
         has_beidou=has_beidou || row.satellite.constellation==Constellation::Beidou;
+        has_qzss=has_qzss || row.satellite.constellation==Constellation::Qzss;
+        has_glonass=has_glonass || row.satellite.constellation==Constellation::Glonass;
     }
     const std::string frame=precise?precise->link.context->frame:
-        gnss::broadcast_frame(has_gps,has_galileo);
+        gnss::broadcast_frame(has_gps,has_galileo,has_qzss,has_glonass);
     const std::string datum=precise?plan.transition().current_datum:
-        gnss::broadcast_clock_datum(has_gps,has_galileo,has_beidou);
+        gnss::broadcast_clock_datum(has_gps,has_galileo,has_beidou,has_qzss,has_glonass);
     result.solution=DopplerSolution{seed.position_ecef_m,velocity,delta(3),*fit.covariance,
         plan.mode(),frame,datum,plan.reception_time(),
         std::move(rows),cost,n-4,plan.epoch_time(),plan.reception_time_status(),

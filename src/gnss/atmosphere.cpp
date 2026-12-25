@@ -3,6 +3,7 @@
 #include "navref/math/atlas.hpp"
 #include "navref/math/physical_constants.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <variant>
@@ -71,6 +72,8 @@ bool valid_broadcast_atmosphere_policy(const BroadcastAtmospherePolicy& policy) 
         policy.klobuchar_residual_fraction > 0.0 &&
         std::isfinite(policy.gim_fallback_zenith_sigma_m) &&
         policy.gim_fallback_zenith_sigma_m > 0.0 &&
+        std::isfinite(policy.gim_residual_zenith_sigma_m) &&
+        policy.gim_residual_zenith_sigma_m > 0.0 &&
         std::isfinite(policy.neglected_iono_zenith_sigma_m) &&
         policy.neglected_iono_zenith_sigma_m > 0.0;
     const bool names_ok = !policy.tropo_source_id.empty() && !policy.gim_source_id.empty() &&
@@ -162,12 +165,11 @@ std::optional<BroadcastAtmosphereEvaluation> evaluate_broadcast_atmosphere(
         if (gim.status == GimStatus::Success && gim.estimate) {
             iono_delay = gim.estimate->delay_l1_m;
             iono_id = policy.gim_source_id;
-            if (gim.estimate->rms_l1_m && std::isfinite(*gim.estimate->rms_l1_m) &&
-                *gim.estimate->rms_l1_m > 0.0) {
+            iono_sigma = slant_sigma(
+                policy.gim_residual_zenith_sigma_m, out.look_angles.elevation_rad);
+            if (iono_sigma && gim.estimate->rms_l1_m && std::isfinite(*gim.estimate->rms_l1_m) &&
+                *gim.estimate->rms_l1_m > *iono_sigma) {
                 iono_sigma = *gim.estimate->rms_l1_m;
-            } else {
-                iono_sigma = slant_sigma(
-                    policy.gim_fallback_zenith_sigma_m, out.look_angles.elevation_rad);
             }
         } else if (policy.allow_klobuchar_fallback && policy.klobuchar) {
             iono_delay = klobuchar_delay_l1_m(

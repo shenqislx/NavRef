@@ -291,15 +291,27 @@ TEST(Spp, PreciseCorrelatedMulticode) {
     EXPECT_TRUE(r.solution->covariance.isApprox(expected,1e-6));
     EXPECT_EQ(r.solution->degrees_of_freedom,8);
 
-    // The exact reference code is safe without any non-reference calibration.
-    // All L5 rows (including I/Q) must be explicitly excluded.
+    // Default estimation keeps uncalibrated L5 in the fix and recovers the IFB.
     auto uncalibrated=selector(ProductMode::Precise,b);
     const auto single=fusion::solve_pseudorange_position_epoch(uncalibrated,t,t,seed,0,requests,path,noise);
     ASSERT_EQ(single.status,fusion::SppStatus::Success);
     ASSERT_TRUE(single.solution);
-    EXPECT_EQ(single.solution->rows.size(),6u);
-    ASSERT_EQ(single.exclusions.size(),7u);
-    for(const auto& e:single.exclusions)
+    EXPECT_EQ(single.solution->rows.size(),12u);
+    ASSERT_TRUE(single.solution->estimated_signal_bias_m.count(SignalId::GpsL5Q));
+    EXPECT_NEAR(single.solution->estimated_signal_bias_m.at(SignalId::GpsL5Q),ifb_q,1e-3);
+    EXPECT_LT((single.solution->position_ecef_m-truth).norm(),1e-3);
+
+    // Explicit exclusion still drops every uncalibrated non-reference code.
+    fusion::SppPolicy excluded_policy;
+    excluded_policy.estimate_uncalibrated_signal_bias=false;
+    auto excluded_selector=selector(ProductMode::Precise,b);
+    const auto excluded=fusion::solve_pseudorange_position_epoch(
+        excluded_selector,t,t,seed,0,requests,path,noise,excluded_policy);
+    ASSERT_EQ(excluded.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(excluded.solution);
+    EXPECT_EQ(excluded.solution->rows.size(),6u);
+    ASSERT_EQ(excluded.exclusions.size(),7u);
+    for(const auto& e:excluded.exclusions)
         EXPECT_EQ(e.reason,fusion::SppExclusionReason::UncalibratedReceiverBias);
 
     // Expired calibration is equally inadmissible; I is deliberately removed.
@@ -1457,6 +1469,290 @@ TEST(Spp, PdopGateRejectsPoorGeometry) {
         selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;},policy);
     EXPECT_EQ(result.status,fusion::SppStatus::PoorGeometry);
     EXPECT_FALSE(result.solution);
+}
+
+/** @brief Distinct-satellite PDOP stays defined when an estimated IFB makes the state wider than the satellite count. */
+TEST(Spp, PdopIgnoresInterFrequencyBiasColumns) {
+    const auto truth=receiver().position_ecef_m;
+    constexpr double rx_clock=2500.0;
+    constexpr double sv_clock=2e-4;
+    constexpr double ifb_q=1.60;
+    const std::array<Eigen::Vector3d,4> directions{{
+        Eigen::Vector3d(1,0,0),Eigen::Vector3d(0,1,0),Eigen::Vector3d(0,0,1),
+        Eigen::Vector3d(-1,-1,-1)}};
+    Sp3Data orbit{"sp3","IGS20","COD",30,{},{}, "FIT",{}};
+    ClockData clk{"clk",false,{},{}};
+    BiasSinexData bia{};
+    bia.source_id="bia";bia.agency="COD";bia.mode=BiasMode::Absolute;bia.time_system="G";
+    bia.gps_clock_reference=std::make_pair(std::string("C1W"),std::string("C2W"));
+    std::vector<EpochLinkRequest> requests;
+    for(std::size_t i=0;i<directions.size();++i) {
+        auto r=code();
+        r.observation.satellite.number=static_cast<decltype(kSat.number)>(i+1);
+        const auto sat=r.observation.satellite;
+        const Eigen::Vector3d pos=truth+directions[i].normalized()*22000000.0;
+        for(int j=0;j<=12;++j) {
+            orbit.satellites[sat].push_back({at(j*30),pos,false,false,false,"sp3"});
+            clk.satellites[sat].push_back({at(j*30),sv_clock,{},"clk"});
+        }
+        for(auto record:{osb("C1W",0,{},3*i+1),osb("C2W",0,{},3*i+2),osb("C1C",0,{},3*i+3),
+                         osb("C5Q",0,{},3*i+4)}) {
+            record.satellite=sat;
+            record.svn="G"+std::to_string(100+i);
+            bia.records.push_back(record);
+        }
+        r.observation.pseudorange_m.value=static_range(pos,truth)+rx_clock-
+            kSpeedOfLightMps*sv_clock+5.0+2.4+0.3;
+        requests.push_back(r);
+        auto l5=r;l5.observation.signal=SignalId::GpsL5Q;
+        const double gamma=std::pow(1575420000.0/1176450000.0,2);
+        l5.observation.pseudorange_m.value=static_range(pos,truth)+rx_clock-
+            kSpeedOfLightMps*sv_clock+gamma*5.0+2.4+0.3+ifb_q;
+        requests.push_back(l5);
+    }
+    PreciseInterpolationPolicy ip;ip.orbit_nodes=9;ip.rotate_orbit_nodes=false;
+    auto model=binding();
+    model.periodic_relativity=PeriodicRelativity::Included;
+    const auto zero_offset=[](SatelliteId sat,SignalId sig,GnssTime t)->std::optional<SatelliteAntennaOffset>{
+        return SatelliteAntennaOffset{sat,sig,t,"IGS20","antenna",Eigen::Vector3d::Zero(),Eigen::Vector3d::Zero()};
+    };
+    PreciseProductBundle b{PreciseProducts({orbit},{clk},ip,{"test",false,datum()}),
+        PreciseBiasStore(std::move(bia),{"test-if",{"clk"},"C1W","C2W",0.2,"COD-test"}),model,zero_offset};
+    auto s=selector(ProductMode::Precise,b);
+    auto seed=antenna_states();seed.broadcast.reset();
+    seed.precise->position_ecef_m+=Eigen::Vector3d(80,-50,40);
+    const auto path=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    const auto t=at(150);
+    const auto result=fusion::solve_pseudorange_position_epoch(
+        s,t,t,seed,0,requests,path,[](const EpochProductLink&){return 1.0;});
+    ASSERT_EQ(result.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(result.solution);
+    EXPECT_EQ(result.solution->distinct_satellites,4u);
+    EXPECT_EQ(result.solution->rows.size(),8u);
+    EXPECT_LT((result.solution->position_ecef_m-truth).norm(),1e-3);
+    EXPECT_NEAR(result.solution->clock_bias_m,rx_clock,1e-3);
+    ASSERT_TRUE(result.solution->estimated_signal_bias_m.count(SignalId::GpsL5Q));
+    EXPECT_NEAR(result.solution->estimated_signal_bias_m.at(SignalId::GpsL5Q),ifb_q,1e-3);
+    EXPECT_TRUE(std::isfinite(result.solution->pdop));
+    EXPECT_GT(result.solution->pdop,0.0);
+}
+
+/** @brief Subset consensus removes a blundered satellite and keeps the true fix. */
+TEST(Spp, SubsetConsensusRecoversGrossOutlier) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double clock=8000.0;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<8;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.85*i;
+        e.omega0_rad+=0.9*i;
+        e.source_line=i+1;
+        const auto geometry=solve_gps_geometry(e,t,truth);
+        ASSERT_TRUE(geometry.geometry);
+        auto r=code();r.observation.satellite=e.satellite;
+        const auto predicted=predict_gps_observation(*geometry.geometry,r.observation,
+            {clock},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(predicted.pseudorange.value);
+        r.observation.pseudorange_m.value=predicted.pseudorange.value->predicted;
+        if(i==2) *r.observation.pseudorange_m.value+=80.0;
+        records.push_back(e);requests.push_back(r);
+    }
+    EpochProductPolicy product_policy;product_policy.requested_mode=ProductMode::Broadcast;
+    EpochProductSelector selector(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        product_policy,std::nullopt);
+    auto seed=antenna_states();seed.precise.reset();
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    fusion::SppPolicy policy;
+    policy.enable_subset_consensus=true;
+    policy.enable_raim=true;
+    policy.raim_false_alarm=1e-3;
+    policy.max_residual_rms_m=8.0;
+    policy.min_degrees_of_freedom=3;
+    policy.subset_min_satellites=7;
+    const auto result=fusion::solve_pseudorange_position_epoch(
+        selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;},policy);
+    ASSERT_EQ(result.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(result.solution);
+    EXPECT_LT((result.solution->position_ecef_m-truth.position_ecef_m).norm(),1.0);
+    EXPECT_GE(result.solution->consensus_inlier_satellites,7u);
+    EXPECT_LT(result.solution->residual_rms_m,5.0);
+}
+
+/** @brief Two internally consistent satellite clusters that disagree are rejected. */
+TEST(Spp, SubsetConsensusRejectsSeparatedClusters) {
+    const auto truth=receiver();
+    auto shifted=truth;
+    shifted.position_ecef_m+=Eigen::Vector3d(40.0,-25.0,15.0);
+    const auto t=at(150);
+    constexpr double clock=5000.0;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<12;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.7*i;
+        e.omega0_rad+=0.8*i;
+        e.source_line=i+1;
+        const auto& rx=i<6?truth:shifted;
+        const auto geometry=solve_gps_geometry(e,t,rx);
+        ASSERT_TRUE(geometry.geometry);
+        auto r=code();r.observation.satellite=e.satellite;
+        const auto predicted=predict_gps_observation(*geometry.geometry,r.observation,
+            {clock},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(predicted.pseudorange.value);
+        r.observation.pseudorange_m.value=predicted.pseudorange.value->predicted;
+        records.push_back(e);requests.push_back(r);
+    }
+    EpochProductPolicy product_policy;product_policy.requested_mode=ProductMode::Broadcast;
+    EpochProductSelector selector(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        product_policy,std::nullopt);
+    auto seed=antenna_states();seed.precise.reset();
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    fusion::SppPolicy policy;
+    policy.enable_subset_consensus=true;
+    policy.max_residual_rms_m=5.0;
+    policy.min_degrees_of_freedom=2;
+    policy.subset_min_satellites=6;
+    policy.subset_separation_m=10.0;
+    policy.subset_candidate_satellites=6;
+    policy.subset_max_exclusions=3;
+    const auto result=fusion::solve_pseudorange_position_epoch(
+        selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 2.0;},policy);
+    EXPECT_EQ(result.status,fusion::SppStatus::IntegrityFailure);
+    EXPECT_FALSE(result.solution);
+}
+
+/** @brief A high-RMS rival cluster still vetoes a separated accepted subset. */
+TEST(Spp, SubsetConsensusRejectsHighRmsCompetitor) {
+    const auto truth=receiver();
+    auto shifted=truth;
+    shifted.position_ecef_m+=Eigen::Vector3d(40.0,-25.0,15.0);
+    const auto t=at(150);
+    constexpr double clock=5000.0;
+    std::vector<GpsLnavEphemeris> records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<14;++i) {
+        auto e=broadcast_record();
+        e.satellite.number=static_cast<decltype(e.satellite.number)>(i+1);
+        e.m0_rad+=0.7*i;
+        e.omega0_rad+=0.8*i;
+        e.source_line=i+1;
+        const auto& rx=i<7?truth:shifted;
+        const auto geometry=solve_gps_geometry(e,t,rx);
+        ASSERT_TRUE(geometry.geometry);
+        auto r=code();r.observation.satellite=e.satellite;
+        const auto predicted=predict_gps_observation(*geometry.geometry,r.observation,
+            {clock},corrections(),SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(predicted.pseudorange.value);
+        r.observation.pseudorange_m.value=predicted.pseudorange.value->predicted;
+        if(i>=7) *r.observation.pseudorange_m.value+=(i%2==0?12.0:-12.0);
+        records.push_back(e);requests.push_back(r);
+    }
+    EpochProductPolicy product_policy;product_policy.requested_mode=ProductMode::Broadcast;
+    EpochProductSelector selector(Oracle(records,{}),SignalBiasStore(std::vector<GpsCnavEphemeris>{}),
+        product_policy,std::nullopt);
+    auto seed=antenna_states();seed.precise.reset();
+    const auto evaluate=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    fusion::SppPolicy policy;
+    policy.enable_subset_consensus=true;
+    policy.enable_raim=true;
+    policy.raim_false_alarm=1e-3;
+    policy.max_residual_rms_m=8.0;
+    policy.min_degrees_of_freedom=2;
+    policy.subset_min_satellites=6;
+    policy.subset_separation_m=10.0;
+    const auto result=fusion::solve_pseudorange_position_epoch(
+        selector,t,t,seed,0,requests,evaluate,[](const EpochProductLink&){return 6.0;},policy);
+    EXPECT_EQ(result.status,fusion::SppStatus::IntegrityFailure);
+    EXPECT_FALSE(result.solution);
+}
+
+/** @brief Uncalibrated Galileo E5a stays excluded unless receiver IFB estimation is enabled. */
+TEST(Spp, EstimatesUncalibratedGalileoE5aBias) {
+    const auto truth=receiver();
+    const auto t=at(150);
+    constexpr double clock=4100.0;
+    constexpr double ifb_e5a_m=2.40;
+    std::vector<GalileoEphemeris> gal_records;
+    std::vector<EpochLinkRequest> requests;
+    for(int i=0;i<6;++i) {
+        const auto t0=at(0);
+        const GalileoEphemeris inav{{Constellation::Galileo,static_cast<std::uint16_t>(i+1)},
+            t0,t0,t0.week_tow().week,static_cast<double>(t0.week_tow().tow_ns)/1e9,
+            8.0e-5,2.0e-12,0.0,1,0.0,0.0,0.15+0.92*i,0.0,5.0e-4,0.0,5440.6,
+            0.0,0.3+1.05*i,0.0,0.96,0.0,0.7,0.0,0.0,
+            517,3.12,0,-3.2e-9,-4.4e-9,0.0,t0,"gal",static_cast<std::uint64_t>(300+i)};
+        auto fnav=inav;
+        fnav.data_sources=258;
+        fnav.bgd_e5b_e1_s.reset();
+        fnav.source_line=static_cast<std::uint64_t>(400+i);
+        gal_records.push_back(inav);
+        gal_records.push_back(fnav);
+        const auto g_inav=solve_gps_geometry(inav,t,truth);
+        const auto g_fnav=solve_gps_geometry(fnav,t,truth);
+        ASSERT_TRUE(g_inav.geometry && g_fnav.geometry);
+        auto e1=code(SignalId::GalileoE1C);e1.observation.satellite=inav.satellite;
+        const auto p1=predict_gps_observation(*g_inav.geometry,e1.observation,{clock},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p1.pseudorange.value);
+        e1.observation.pseudorange_m.value=p1.pseudorange.value->predicted;
+        auto e5=code(SignalId::GalileoE5aQ);e5.observation.satellite=inav.satellite;
+        const auto p5=predict_gps_observation(*g_fnav.geometry,e5.observation,{clock},corrections(),
+            SignalHealth::Healthy,std::nullopt,std::nullopt);
+        ASSERT_TRUE(p5.pseudorange.value);
+        e5.observation.pseudorange_m.value=p5.pseudorange.value->predicted+ifb_e5a_m;
+        requests.push_back(e1);requests.push_back(e5);
+    }
+    EpochProductSelector selector(Oracle({}, {}, gal_records),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{},std::nullopt);
+    auto seed=antenna_states();seed.precise.reset();
+    seed.broadcast->position_ecef_m+=Eigen::Vector3d(80,-60,40);
+    const auto path=[](const EpochProductLink&)->std::optional<fusion::SppPathTerms> {
+        return fusion::SppPathTerms{corrections(),Eigen::Vector3d::Zero(),kIndependent};
+    };
+    const auto sigma=[](const EpochProductLink&){return 1.0;};
+    fusion::SppPolicy excluded;
+    excluded.allow_independent_multicode=true;
+    excluded.estimate_uncalibrated_signal_bias=false;
+    const auto without=fusion::solve_pseudorange_position_epoch(
+        selector,t,t,seed,0.0,requests,path,sigma,excluded);
+    ASSERT_EQ(without.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(without.solution);
+    EXPECT_EQ(without.solution->rows.size(),6u);
+    EXPECT_TRUE(without.solution->estimated_signal_bias_m.empty());
+
+    EpochProductSelector estimate_selector(Oracle({}, {}, gal_records),
+        SignalBiasStore(std::vector<GpsCnavEphemeris>{}),EpochProductPolicy{},std::nullopt);
+    fusion::SppPolicy estimated=excluded;
+    estimated.estimate_uncalibrated_signal_bias=true;
+    const auto with=fusion::solve_pseudorange_position_epoch(
+        estimate_selector,t,t,seed,0.0,requests,path,sigma,estimated);
+    ASSERT_EQ(with.status,fusion::SppStatus::Success);
+    ASSERT_TRUE(with.solution);
+    EXPECT_EQ(with.solution->rows.size(),12u);
+    EXPECT_LT((with.solution->position_ecef_m-truth.position_ecef_m).norm(),1e-3);
+    ASSERT_TRUE(with.solution->estimated_signal_bias_m.count(SignalId::GalileoE5aQ));
+    EXPECT_NEAR(with.solution->estimated_signal_bias_m.at(SignalId::GalileoE5aQ),ifb_e5a_m,1e-3);
+    EXPECT_GT(with.solution->estimated_signal_bias_sigma_m.at(SignalId::GalileoE5aQ),0.0);
+}
+
+/** @brief Consensus policy rejects a non-positive separation threshold. */
+TEST(Spp, SubsetConsensusRejectsInvalidPolicy) {
+    fusion::SppPolicy policy;
+    policy.enable_subset_consensus=true;
+    policy.subset_separation_m=0.0;
+    EXPECT_FALSE(fusion::valid_spp_policy(policy));
 }
 
 }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
@@ -12,8 +13,10 @@
 namespace navref::io {
 namespace {
 
+using gnss::BeidouCnav2Ephemeris;
 using gnss::BeidouEphemeris;
 using gnss::GalileoEphemeris;
+using gnss::GlonassEphemeris;
 using gnss::GpsCnavEphemeris;
 using gnss::GpsCnavMessage;
 using gnss::GpsLnavEphemeris;
@@ -222,10 +225,11 @@ void check_continuation(std::string_view line, bool final_line) {
 GpsLnavEphemeris decode_gps(const NavRows& rows,
                             const std::string& source_id, std::uint64_t source_line) {
     const auto& first = rows[0];
-    if (first.size() < 23 || first[0] != 'G') {
-        throw std::invalid_argument("Expected GPS LNAV epoch line");
+    if (first.size() < 23 || (first[0] != 'G' && first[0] != 'J')) {
+        throw std::invalid_argument("Expected GPS or QZSS LNAV epoch line");
     }
-    const auto prn = decimal(field(first, 1, 2), 1, 32);
+    const bool qzss = first[0] == 'J';
+    const auto prn = decimal(field(first, 1, 2), 1, qzss ? 10 : 32);
     const auto toc = calendar_gpst(first);
     const auto at = [&rows](std::size_t row, std::size_t column) {
         return real(field(rows[row], 4 + 19 * column, 19));
@@ -261,18 +265,24 @@ GpsLnavEphemeris decode_gps(const NavRows& rows,
             std::llround(*transmission_s * kNanosecondsPerSecond));
     }
     auto fit = optional_real(field(rows[7], 23, 19));
-    if (fit && *fit < 0.0) {
-        throw std::invalid_argument("Negative GPS fit interval");
-    }
-    if (fit && *fit == 0.0) {
+    if (qzss) {
+        /* QZSS LNAV stores a fit-interval flag, not a GPS hour count. */
         fit.reset();
+    } else {
+        if (fit && *fit < 0.0) {
+            throw std::invalid_argument("Negative GPS fit interval");
+        }
+        if (fit && *fit == 0.0) {
+            fit.reset();
+        }
     }
     const double accuracy = at(6, 0);
     if (accuracy < 0.0) {
         throw std::invalid_argument("Negative GPS SV accuracy");
     }
     return GpsLnavEphemeris{
-        {Constellation::Gps, static_cast<std::uint16_t>(prn)}, toc, toe, week, toe_s,
+        {qzss ? Constellation::Qzss : Constellation::Gps, static_cast<std::uint16_t>(prn)},
+        toc, toe, week, toe_s,
         real(field(first, 23, 19)), real(field(first, 42, 19)), real(field(first, 61, 19)),
         static_cast<std::uint16_t>(integer(at(1, 0), 0, 255)),
         at(1, 1), at(1, 2), at(1, 3), at(2, 0), eccentricity, at(2, 2), sqrt_a,
@@ -280,7 +290,14 @@ GpsLnavEphemeris decode_gps(const NavRows& rows,
         static_cast<std::uint8_t>(integer(at(5, 1), 0, 3)),
         static_cast<std::uint8_t>(integer(at(5, 3), 0, 1)),
         accuracy, static_cast<std::uint8_t>(integer(at(6, 1), 0, 63)),
-        at(6, 2), static_cast<std::uint16_t>(integer(at(6, 3), 0, 1023)),
+        qzss ? [&]() {
+            const auto parsed = optional_real(field(rows[6], 42, 19));
+            if (!parsed || is_unknown_sentinel(*parsed)) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            return *parsed;
+        }() : at(6, 2),
+        static_cast<std::uint16_t>(integer(at(6, 3), 0, 1023)),
         transmission_s, transmission, fit, source_id, source_line};
 }
 
@@ -325,10 +342,11 @@ GpsCnavEphemeris decode_modern_gps(const NavRows& rows, GpsCnavMessage message,
     const bool cnav2 = message == GpsCnavMessage::Cnav2;
     const std::size_t last = cnav2 ? 9 : 8;
     const auto& first = rows[0];
-    if (first.size() < 23 || first[0] != 'G') {
-        throw std::invalid_argument("Expected modern GPS epoch line");
+    if (first.size() < 23 || (first[0] != 'G' && first[0] != 'J')) {
+        throw std::invalid_argument("Expected modern GPS or QZSS epoch line");
     }
-    const int prn = decimal(field(first, 1, 2), 1, 32);
+    const bool qzss = first[0] == 'J';
+    const int prn = decimal(field(first, 1, 2), 1, qzss ? 10 : 32);
     const auto toc = calendar_gpst(first);
     const auto at = [&rows](std::size_t row, std::size_t column) {
         return real(field(rows[row], 4 + 19 * column, 19));
@@ -374,7 +392,7 @@ GpsCnavEphemeris decode_modern_gps(const NavRows& rows, GpsCnavMessage message,
         biases.isc_l1cp_s = delay(8, 1);
     }
     return GpsCnavEphemeris{
-        {Constellation::Gps, static_cast<std::uint16_t>(prn)}, message,
+        {qzss ? Constellation::Qzss : Constellation::Gps, static_cast<std::uint16_t>(prn)}, message,
         toc, toc, top, prediction_week, top_s,
         real(field(first, 23, 19)), real(field(first, 42, 19)), real(field(first, 61, 19)),
         at(1, 0), at(1, 1), at(1, 2), at(1, 3),
@@ -593,6 +611,132 @@ BeidouEphemeris decode_beidou(const NavRows& rows,
 }
 
 /**
+ * @brief Parse an optional BeiDou CNAV group delay in seconds.
+ * @param value Fixed-width RINEX field.
+ * @return Delay in seconds, or nullopt when blank or sentinel-encoded.
+ * @throws std::invalid_argument For malformed or out-of-range values.
+ */
+std::optional<double> beidou_cnav_delay(std::string_view value) {
+    const auto parsed = optional_real(value);
+    if (!parsed || is_unknown_sentinel(*parsed)) {
+        return std::nullopt;
+    }
+    if (!gnss::beidou_valid_cnav_delay(parsed)) {
+        throw std::invalid_argument("BeiDou CNAV delay outside broadcast range");
+    }
+    return parsed;
+}
+
+/**
+ * @brief Decode one BeiDou CNAV-2 record from the B2a navigation message.
+ * @param rows Ten data lines, excluding the RINEX 4 marker.
+ * @param source_id Input identity.
+ * @param source_line One-based first data line.
+ * @return Parsed CNAV-2 parameters with GPST-converted epochs.
+ * @throws std::exception On invalid fields or BDT time.
+ * @see RINEX 4.02 Table A25 and BDS-SIS-ICD-B2a-1.0.
+ */
+BeidouCnav2Ephemeris decode_beidou_cnav2(const NavRows& rows, const std::string& source_id,
+                                         std::uint64_t source_line) {
+    const auto& first = rows[0];
+    if (first.size() < 23 || first[0] != 'C') {
+        throw std::invalid_argument("Expected BeiDou CNAV-2 epoch line");
+    }
+    const auto prn = decimal(field(first, 1, 2), 1, 63);
+    const SatelliteId satellite{Constellation::Beidou, static_cast<std::uint16_t>(prn)};
+    const auto toc_bdt = calendar_gpst(first);
+    if (toc_bdt.week_tow().week < gnss::kBdtWeekOffset) {
+        throw std::invalid_argument("BeiDou CNAV-2 TOC precedes BDT origin");
+    }
+    const auto toc = toc_bdt.add_ns(gnss::kBdtToGpstOffsetNs);
+    const auto at = [&rows](std::size_t row, std::size_t column) {
+        return real(field(rows[row], 4 + 19 * column, 19));
+    };
+    const double toe_bdt_s = at(3, 0);
+    const double eccentricity = at(2, 1);
+    const double sqrt_a0 = at(2, 3);
+    if (toe_bdt_s < 0.0 || toe_bdt_s >= kSecondsPerWeek ||
+        eccentricity < 0.0 || eccentricity >= 1.0 || sqrt_a0 <= 0.0) {
+        throw std::invalid_argument("Invalid BeiDou CNAV-2 orbit parameters");
+    }
+    const auto toe_bdt_ns = std::llround(toe_bdt_s * kNanosecondsPerSecond);
+    if (toe_bdt_ns >= kNanosecondsPerGpsWeek) {
+        throw std::invalid_argument("BeiDou CNAV-2 TOE rounds outside its BDT week");
+    }
+    std::int64_t bdt_week = toc_bdt.week_tow().week - gnss::kBdtWeekOffset;
+    auto toe_bdt = GnssTime::from_week_tow(toc_bdt.week_tow().week, toe_bdt_ns);
+    const double toc_tow =
+        static_cast<double>(toc_bdt.week_tow().tow_ns) / kNanosecondsPerSecond;
+    if (toe_bdt_s - toc_tow > kSecondsPerWeek / 2) {
+        toe_bdt = toe_bdt.add_ns(-kSecondsPerWeek * kNanosecondsPerSecond);
+        --bdt_week;
+    } else if (toc_tow - toe_bdt_s > kSecondsPerWeek / 2) {
+        toe_bdt = toe_bdt.add_ns(kSecondsPerWeek * kNanosecondsPerSecond);
+        ++bdt_week;
+    }
+    const auto toe = toe_bdt.add_ns(gnss::kBdtToGpstOffsetNs);
+    const auto sat_type = static_cast<std::uint8_t>(integer(at(5, 2), 0, 3));
+    const auto health = static_cast<std::uint8_t>(integer(at(8, 1), 0, 3));
+    auto transmission_bdt_s = optional_real(field(rows[9], 4, 19));
+    if (transmission_bdt_s && is_unknown_sentinel(*transmission_bdt_s)) {
+        transmission_bdt_s.reset();
+    }
+    std::optional<GnssTime> transmission;
+    if (transmission_bdt_s) {
+        if (*transmission_bdt_s < -kSecondsPerWeek || *transmission_bdt_s >= 2 * kSecondsPerWeek) {
+            throw std::invalid_argument("BeiDou CNAV-2 transmission time outside adjusted BDT week range");
+        }
+        transmission = GnssTime::from_week_tow(toe_bdt.week_tow().week, 0).add_ns(
+            std::llround(*transmission_bdt_s * kNanosecondsPerSecond) + gnss::kBdtToGpstOffsetNs);
+    }
+    return BeidouCnav2Ephemeris{
+        satellite, toc, toe, bdt_week, toe_bdt_s,
+        real(field(first, 23, 19)), real(field(first, 42, 19)), real(field(first, 61, 19)),
+        at(1, 0), at(1, 1), at(1, 2), at(1, 3),
+        at(2, 0), eccentricity, at(2, 2), sqrt_a0,
+        at(3, 1), at(3, 2), at(3, 3), at(4, 0), at(4, 1), at(4, 2), at(4, 3),
+        at(5, 0), at(5, 1), sat_type, at(5, 3), health,
+        beidou_cnav_delay(field(rows[7], 23, 19)),
+        beidou_cnav_delay(field(rows[7], 42, 19)),
+        beidou_cnav_delay(field(rows[7], 61, 19)),
+        transmission_bdt_s, transmission, source_id, source_line};
+}
+
+/**
+ * @brief Decode one GLONASS FDMA broadcast record and convert its UTC epoch to GPST.
+ * @param rows Four or five data lines.
+ * @param leap_seconds GPS-UTC leap seconds from the navigation header.
+ * @param source_id Input identity.
+ * @param source_line One-based first data line.
+ * @return Parsed GLONASS state in PZ-90 units converted to SI.
+ * @throws std::exception On invalid fields or missing leap seconds.
+ * @see RINEX 4.02 Table A15 and GLONASS ICD 5.1.
+ */
+GlonassEphemeris decode_glonass(const NavRows& rows, int leap_seconds,
+                               const std::string& source_id, std::uint64_t source_line) {
+    const auto& first = rows[0];
+    if (first.size() < 23 || first[0] != 'R') {
+        throw std::invalid_argument("Expected GLONASS epoch line");
+    }
+    const auto slot = decimal(field(first, 1, 2), 1, 31);
+    const auto toc = calendar_gpst(first).add_ns(
+        static_cast<std::int64_t>(leap_seconds) * kNanosecondsPerSecond);
+    const auto at = [&rows](std::size_t row, std::size_t column) {
+        return real(field(rows[row], 4 + 19 * column, 19));
+    };
+    const int channel = integer(at(2, 3), -7, 13);
+    const auto health = static_cast<std::uint8_t>(integer(at(1, 3), 0, 1));
+    return GlonassEphemeris{
+        {Constellation::Glonass, static_cast<std::uint16_t>(slot)},
+        toc, toc, leap_seconds,
+        real(field(first, 23, 19)), real(field(first, 42, 19)),
+        Eigen::Vector3d(at(1, 0), at(2, 0), at(3, 0)) * 1000.0,
+        Eigen::Vector3d(at(1, 1), at(2, 1), at(3, 1)) * 1000.0,
+        Eigen::Vector3d(at(1, 2), at(2, 2), at(3, 2)) * 1000.0,
+        health, channel, toc, source_id, source_line};
+}
+
+/**
  * @brief Determine the number of data rows in a known RINEX 3 satellite record.
  * @param system RINEX constellation code.
  * @param version RINEX file version.
@@ -668,6 +812,9 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
         bool end_header = false;
         while (read_line(stream, line, number)) {
             result.header_lines.push_back(line);
+            if (trim(field(line, 60, 20)) == "LEAP SECONDS") {
+                result.leap_seconds = integer(real(field(line, 0, 6)), 0, 128);
+            }
             if (trim(field(line, 60, 20)) == "END OF HEADER") {
                 end_header = true;
                 break;
@@ -701,6 +848,11 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                     result.galileo.push_back(decode_galileo(rows, std::nullopt, source_id, start));
                 } else if (system == 'C') {
                     result.beidou.push_back(decode_beidou(rows, std::nullopt, source_id, start));
+                } else if (system == 'J') {
+                    result.qzss_lnav.push_back(decode_gps(rows, source_id, start));
+                } else if (system == 'R' && result.leap_seconds) {
+                    result.glonass.push_back(
+                        decode_glonass(rows, *result.leap_seconds, source_id, start));
                 } else {
                     ++result.skipped_records;
                 }
@@ -727,7 +879,13 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                                      (message == "INAV" || message == "FNAV");
                 const bool bds_eph = type == "EPH" && satellite[0] == 'C' &&
                                      (message == "D1" || message == "D2");
-                if (gps_lnav || gps_modern || gal_eph || bds_eph) {
+                const bool bds_cnav2 = type == "EPH" && satellite[0] == 'C' && message == "CNV2";
+                const bool qzss_lnav = type == "EPH" && satellite[0] == 'J' && message == "LNAV";
+                const bool qzss_modern = type == "EPH" && satellite[0] == 'J' &&
+                                         (message == "CNAV" || message == "CNV2");
+                const bool glo_eph = type == "EPH" && satellite[0] == 'R' && message == "FDMA";
+                if (gps_lnav || gps_modern || gal_eph || bds_eph || bds_cnav2 ||
+                    qzss_lnav || qzss_modern || glo_eph) {
                     if (marker >> subtype) {
                         throw std::invalid_argument("Unexpected ephemeris subtype");
                     }
@@ -745,12 +903,32 @@ RinexNavData read_rinex_nav(std::istream& stream, const std::string& source_id) 
                     } else if (bds_eph) {
                         read_rows(stream, number, rows, 8);
                         result.beidou.push_back(decode_beidou(rows, message, source_id, start));
-                    } else {
+                    } else if (bds_cnav2) {
+                        read_rows(stream, number, rows, 10, true);
+                        result.beidou_cnav2.push_back(decode_beidou_cnav2(rows, source_id, start));
+                    } else if (qzss_lnav) {
+                        read_rows(stream, number, rows, 8);
+                        result.qzss_lnav.push_back(decode_gps(rows, source_id, start));
+                    } else if (glo_eph) {
+                        read_rows(stream, number, rows, 5);
+                        if (result.leap_seconds) {
+                            result.glonass.push_back(
+                                decode_glonass(rows, *result.leap_seconds, source_id, start));
+                        } else {
+                            ++result.skipped_records;
+                        }
+                    } else if (gps_modern || qzss_modern) {
                         const auto family = message == "CNAV" ? GpsCnavMessage::Cnav :
                                                                GpsCnavMessage::Cnav2;
                         read_rows(stream, number, rows, family == GpsCnavMessage::Cnav ? 9 : 10, true);
-                        result.gps_cnav.push_back(
-                            decode_modern_gps(rows, family, result.version, source_id, start));
+                        auto modern = decode_modern_gps(rows, family, result.version, source_id, start);
+                        if (qzss_modern) {
+                            result.qzss_cnav.push_back(std::move(modern));
+                        } else {
+                            result.gps_cnav.push_back(std::move(modern));
+                        }
+                    } else {
+                        throw std::invalid_argument("Unhandled supported RINEX 4 ephemeris");
                     }
                     available = read_line(stream, line, number);
                 } else {

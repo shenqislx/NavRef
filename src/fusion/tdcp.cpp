@@ -496,6 +496,7 @@ TdcpResult solve_tdcp_impl(
     rows.reserve(static_cast<std::size_t>(n));
     std::size_t downweighted = 0;
     bool has_gps = false, has_galileo = false, has_beidou = false;
+    bool has_qzss = false, has_glonass = false;
     for (Eigen::Index i = 0; i < n; ++i) {
         const auto& pair = pairs[static_cast<std::size_t>(i)];
         rows.push_back({pair.satellite, pair.signal, post(i), pair.sigma_m, weights(i)});
@@ -505,13 +506,15 @@ TdcpResult solve_tdcp_impl(
         has_gps = has_gps || pair.satellite.constellation == Constellation::Gps;
         has_galileo = has_galileo || pair.satellite.constellation == Constellation::Galileo;
         has_beidou = has_beidou || pair.satellite.constellation == Constellation::Beidou;
+        has_qzss = has_qzss || pair.satellite.constellation == Constellation::Qzss;
+        has_glonass = has_glonass || pair.satellite.constellation == Constellation::Glonass;
     }
 
     const auto* precise = std::get_if<gnss::PreciseLinkGeometry>(&current.links().front().geometry);
     const std::string frame = precise ? precise->link.context->frame :
-        gnss::broadcast_frame(has_gps, has_galileo);
+        gnss::broadcast_frame(has_gps, has_galileo, has_qzss, has_glonass);
     const std::string datum = precise ? current.transition().current_datum :
-        gnss::broadcast_clock_datum(has_gps, has_galileo, has_beidou);
+        gnss::broadcast_clock_datum(has_gps, has_galileo, has_beidou, has_qzss, has_glonass);
 
     result.solution = TdcpSolution{
         origin, dr, mean_vel, dclk, *fit.covariance,

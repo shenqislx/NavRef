@@ -40,6 +40,41 @@ TEST(StochasticModel, HybridAndElevation) {
     EXPECT_EQ(evaluate_code_noise(o,1,ProductMode::Precise,kIndependent,p).status,CodeNoiseStatus::MissingTrackingNoise);
 }
 
+/** @brief L5 code sigma is much smaller than L1 at the same CN0 and elevation. */
+TEST(StochasticModel, L5SigmaMuchSmallerThanL1) {
+    CodeNoisePolicy p;
+    p.tracking.mode=TrackingNoiseMode::Cn0Based;
+    auto l1=sample();
+    auto l5=sample(SignalId::GpsL5Q);
+    l1.pseudorange_m.standard_deviation.reset();
+    l5.pseudorange_m.standard_deviation.reset();
+    const auto a=evaluate_code_noise(l1,0.7,ProductMode::Broadcast,kIndependent,p);
+    const auto b=evaluate_code_noise(l5,0.7,ProductMode::Broadcast,kIndependent,p);
+    ASSERT_TRUE(a.terms && b.terms);
+    EXPECT_LT(b.terms->tracking_sigma_m,0.2*a.terms->tracking_sigma_m);
+    EXPECT_LT(b.terms->multipath_sigma_m,0.2*a.terms->multipath_sigma_m);
+    const double sigma_l1=std::hypot(a.terms->tracking_sigma_m,a.terms->multipath_sigma_m);
+    const double sigma_l5=std::hypot(b.terms->tracking_sigma_m,b.terms->multipath_sigma_m);
+    EXPECT_LT(sigma_l5,0.25*sigma_l1);
+}
+
+/** @brief Urban multipath weighting follows CN0 more strongly than elevation. */
+TEST(StochasticModel, Cn0DominatesMultipathOverElevation) {
+    CodeNoisePolicy p;
+    auto high=sample();
+    high.pseudorange_m.standard_deviation.reset();
+    p.tracking.mode=TrackingNoiseMode::Cn0Based;
+    const auto zenith=evaluate_code_noise(high,1.2,ProductMode::Broadcast,kIndependent,p);
+    auto low_elev=high;
+    const auto low=evaluate_code_noise(low_elev,0.26,ProductMode::Broadcast,kIndependent,p);
+    auto weak=high;
+    weak.cn0_dbhz.value=30.0;
+    const auto cn0=evaluate_code_noise(weak,1.2,ProductMode::Broadcast,kIndependent,p);
+    ASSERT_TRUE(zenith.terms && low.terms && cn0.terms);
+    EXPECT_LT(low.terms->multipath_sigma_m/zenith.terms->multipath_sigma_m,2.5);
+    EXPECT_GT(cn0.terms->multipath_sigma_m/zenith.terms->multipath_sigma_m,10.0);
+}
+
 /** @brief Same-satellite common error gives explicit L1/L5 covariance; others independent. */
 TEST(StochasticModel, CommonSources) {
     CodeNoisePolicy p;

@@ -234,7 +234,17 @@ private:
  * @return Canonical broadcast clock datum identifier for the constellation subset.
  */
 [[nodiscard]] inline std::string broadcast_clock_datum(
-    bool has_gps, bool has_galileo, bool has_beidou) {
+    bool has_gps, bool has_galileo, bool has_beidou,
+    bool has_qzss = false, bool has_glonass = false) {
+    if (has_qzss || has_glonass) {
+        std::string datum = has_gps ? "gps" : (has_galileo ? "galileo" :
+            (has_beidou ? "beidou" : (has_qzss ? "qzss" : "glonass")));
+        if (has_gps && has_galileo) datum += "-galileo";
+        if ((has_gps || has_galileo) && has_beidou) datum += "-beidou";
+        if (has_qzss && datum != "qzss") datum += "-qzss";
+        if (has_glonass && datum != "glonass") datum += "-glonass";
+        return datum + "-broadcast-reference";
+    }
     if (has_gps && has_galileo && has_beidou) {
         return "gps-galileo-beidou-broadcast-reference";
     }
@@ -262,12 +272,16 @@ private:
  * @param has_galileo True if Galileo rows are present.
  * @return WGS84 when GPS is present, GTRF for Galileo without GPS, CGCS2000 for BeiDou-only.
  */
-[[nodiscard]] inline std::string broadcast_frame(bool has_gps, bool has_galileo) {
-    if (has_gps) {
+[[nodiscard]] inline std::string broadcast_frame(
+    bool has_gps, bool has_galileo, bool has_qzss = false, bool has_glonass = false) {
+    if (has_gps || has_qzss) {
         return "WGS84";
     }
     if (has_galileo) {
         return "GTRF";
+    }
+    if (has_glonass) {
+        return "PZ-90";
     }
     return "CGCS2000";
 }

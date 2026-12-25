@@ -155,7 +155,12 @@ LinkGeometryResult solve_gps_link_geometry(SatelliteId satellite,GnssTime recept
         satellite.number >= 1 && satellite.number <= 36;
     const bool bds_sat = satellite.constellation == Constellation::Beidou &&
         satellite.number >= 1 && satellite.number <= 63;
-    if ((!gps_sat && !gal_sat && !bds_sat) || !evaluate || !antenna.position_ecef_m.allFinite() ||
+    const bool qzss_sat = satellite.constellation == Constellation::Qzss &&
+        satellite.number >= 1 && satellite.number <= 10;
+    const bool glo_sat = satellite.constellation == Constellation::Glonass &&
+        satellite.number >= 1 && satellite.number <= 31;
+    if ((!gps_sat && !gal_sat && !bds_sat && !qzss_sat && !glo_sat) || !evaluate ||
+        !antenna.position_ecef_m.allFinite() ||
         !antenna.velocity_ecef_mps.allFinite() ||
         antenna.velocity_ecef_mps.stableNorm() >= kSpeedOfLightMps * 0.01) {
         return {GeometryStatus::InvalidInput, std::nullopt};
@@ -277,8 +282,14 @@ LinkObservationPrediction predict_gps_link_observation(
         observation.signal==SignalId::GalileoE5aQ || observation.signal==SignalId::GalileoE5bI ||
         observation.signal==SignalId::GalileoE5bQ;
     const bool bds_sig = observation.signal==SignalId::BeidouB1I ||
-        observation.signal==SignalId::BeidouB3I;
-    if((!gps_sig && !gal_sig && !bds_sig) || !observation.has_supported_signal())
+        observation.signal==SignalId::BeidouB3I || observation.signal==SignalId::BeidouB2aData ||
+        observation.signal==SignalId::BeidouB2aPilot;
+    const bool qzss_sig = observation.signal==SignalId::QzssL1Ca ||
+        observation.signal==SignalId::QzssL5I || observation.signal==SignalId::QzssL5Q;
+    const bool glo_sig = observation.signal==SignalId::GlonassG1Ca ||
+        observation.signal==SignalId::GlonassG2Ca;
+    if((!gps_sig && !gal_sig && !bds_sig && !qzss_sig && !glo_sig) ||
+       !observation.has_supported_signal())
         return rejected_all(ObservationStatus::UnsupportedSignal);
     if(!(observation.satellite==geometry.satellite.satellite))
         return rejected_all(ObservationStatus::SatelliteMismatch);
@@ -297,7 +308,7 @@ LinkObservationPrediction predict_gps_link_observation(
         geometry.context->antenna_reference!=AntennaReference::BroadcastReferenceApc))
         return rejected_all(ObservationStatus::ModelContextMismatch);
     const bool precise=geometry.context->mode==ProductMode::Precise;
-    const auto frequency=carrier_frequency_hz(observation.signal);
+    const auto frequency=carrier_frequency_hz(observation.signal,observation.frequency_channel);
     if(!frequency) return rejected_all(ObservationStatus::UnsupportedSignal);
     const double lambda=kSpeedOfLightMps / *frequency;
     const double ratio=kL1FrequencyHz / *frequency;
@@ -395,7 +406,8 @@ GpsObservationPrediction predict_gps_observation(
     const ReceiverClock& clock,const PathCorrections& corrections,
     SignalHealth l5_health,const std::optional<L5BiasRecord>& l5_bias,
     std::optional<double> ambiguity_cycles) {
-    const bool l5=observation.signal==SignalId::GpsL5I || observation.signal==SignalId::GpsL5Q;
+    const bool l5=observation.signal==SignalId::GpsL5I || observation.signal==SignalId::GpsL5Q ||
+        observation.signal==SignalId::QzssL5I || observation.signal==SignalId::QzssL5Q;
     const auto health=l5?l5_health:SignalHealth::Healthy;
     const auto orbit_satellite=std::visit([](const auto& e){return e.satellite;},geometry.ephemeris);
     if(!(orbit_satellite==geometry.satellite.satellite)) {
@@ -413,16 +425,23 @@ GpsObservationPrediction predict_gps_observation(
     const auto& s=geometry.satellite;
     const auto source=std::visit([](const auto& e){return e.source_id;},geometry.ephemeris);
     const bool is_galileo=std::holds_alternative<GalileoEphemeris>(geometry.ephemeris);
-    const bool is_beidou=std::holds_alternative<BeidouEphemeris>(geometry.ephemeris);
+    const bool is_beidou=std::holds_alternative<BeidouEphemeris>(geometry.ephemeris) ||
+        std::holds_alternative<BeidouCnav2Ephemeris>(geometry.ephemeris);
+    const bool is_qzss=orbit_satellite.constellation==Constellation::Qzss;
+    const bool is_glonass=std::holds_alternative<GlonassEphemeris>(geometry.ephemeris);
     ObservationModelContext context{ProductMode::Broadcast,s.satellite,observation.signal,s.time,
-        is_galileo?"galileo-broadcast":(is_beidou?"beidou-broadcast":"gps-broadcast"),
+        is_galileo?"galileo-broadcast":(is_beidou?"beidou-broadcast":
+            (is_qzss?"qzss-broadcast":(is_glonass?"glonass-broadcast":"gps-broadcast"))),
         is_galileo?"galileo-broadcast-if-reference":
-            (is_beidou?"beidou-broadcast-b3i-reference":"gps-broadcast-if-reference"),
+            (is_beidou?"beidou-broadcast-b3i-reference":
+            (is_qzss?"qzss-broadcast-if-reference":
+            (is_glonass?"glonass-broadcast-if-reference":"gps-broadcast-if-reference"))),
         geometry.antenna_reference,{source},{source}};
     context.product_family=is_galileo?"Galileo broadcast":
-        (is_beidou?"BeiDou broadcast":"GPS broadcast");
+        (is_beidou?"BeiDou broadcast":(is_qzss?"QZSS broadcast":
+        (is_glonass?"GLONASS broadcast":"GPS broadcast")));
     context.frame=is_galileo?"GTRF broadcast":
-        (is_beidou?"CGCS2000 broadcast":"WGS84 broadcast");
+        (is_beidou?"CGCS2000 broadcast":(is_glonass?"PZ-90 broadcast":"WGS84 broadcast"));
     context.broadcast_record_id=std::visit([](const auto& e){
         return e.source_id+":"+std::to_string(e.source_line);
     },geometry.ephemeris);
@@ -439,11 +458,18 @@ GpsObservationPrediction predict_gps_observation(
                                                 observation.signal)) {
             bias=LinkCodeBias{*bgd_m,0,context};
         }
-    } else if(is_beidou) {
+    } else if(std::holds_alternative<BeidouEphemeris>(geometry.ephemeris)) {
         if(const auto tgd_m=beidou_code_bias_m(std::get<BeidouEphemeris>(geometry.ephemeris),
                                                observation.signal)) {
             bias=LinkCodeBias{*tgd_m,0,context};
         }
+    } else if(std::holds_alternative<BeidouCnav2Ephemeris>(geometry.ephemeris)) {
+        if(const auto tgd_m=beidou_cnav2_code_bias_m(
+               std::get<BeidouCnav2Ephemeris>(geometry.ephemeris),observation.signal)) {
+            bias=LinkCodeBias{*tgd_m,0,context};
+        }
+    } else if(is_glonass) {
+        bias=LinkCodeBias{0.0,0,context};
     } else {
         b=gps_code_bias(geometry.ephemeris,observation.signal,l5_bias);
         if(b) bias=LinkCodeBias{b->predicted_range_bias_m,0,context};

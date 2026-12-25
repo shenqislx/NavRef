@@ -278,9 +278,12 @@ TEST(RinexNav, MixedRinex3) {
             opaque_record("R01", version == "3.05" ? 5 : 4) +
             opaque_record("S20", 4) +
             beidou_record("C01 2020 01 05 00 00 00", 731, 0.0) +
-            galileo_record("E01 2020 01 05 00 00 00") + opaque_record("J01", 8) +
+            galileo_record("E01 2020 01 05 00 00 00") +
+            ("J02" + gps_record().substr(3)) +
             opaque_record("I01", 8) + gps_record());
-        EXPECT_EQ(result.skipped_records, 4u);
+        EXPECT_EQ(result.skipped_records, 3u);
+        ASSERT_EQ(result.qzss_lnav.size(), 1u);
+        EXPECT_EQ(result.qzss_lnav.front().satellite, (SatelliteId{Constellation::Qzss, 2}));
         ASSERT_EQ(result.beidou.size(), 1u);
         EXPECT_EQ(result.beidou.front().satellite, (SatelliteId{Constellation::Beidou, 1}));
         ASSERT_EQ(result.galileo.size(), 1u);
@@ -295,7 +298,7 @@ TEST(RinexNav, MixedRinex3) {
 TEST(RinexNav, MixedRinex4) {
     for (const std::string version : {"4.00", "4.01", "4.02"}) {
         const auto result = parse(header(version) + "> ION G   LNAV\n    opaque\n" +
-            "> EPH J01 CNAV\n" + opaque_record("J01", 9) +
+            "> EPH J01 XXXX\n" + opaque_record("J01", 9) +
             "> EPH E01 INAV\n" + galileo_record("E01 2020 01 05 00 00 00") +
             "> EPH C01 D2\n" + beidou_record("C01 2020 01 05 00 00 00", 731, 0.0) +
             "> EPH C19 D1\n" + beidou_record("C19 2020 01 05 00 00 00", 731, 0.0) +
@@ -642,6 +645,56 @@ TEST(RinexNav, RejectMalformed) {
     corrupt = gps_record();
     corrupt.replace(23, 19, "     1.0D+00garbage");
     EXPECT_THROW(static_cast<void>(parse(header("3.05") + corrupt)), std::runtime_error);
+}
+
+/** @brief Decode QZSS LNAV, BeiDou CNAV-2 and GLONASS FDMA records from RINEX 4. */
+TEST(RinexNav, QzssBeidouCnav2AndGlonassFields) {
+    const std::string text = header("4.02") +
+        "    18                                                      LEAP SECONDS\n"
+        "> EPH J02 LNAV\n"
+        "J02 2026 12 18 00 00 00-4.284083843231e-07-1.136868377216e-13 0.000000000000e+00\n"
+        "     2.900000000000e+01 3.390312500000e+02 2.574750105820e-09 1.423738082920e+00\n"
+        "     1.154653728008e-05 7.531013747212e-02 1.025013625622e-05 6.493006956100e+03\n"
+        "     4.320000000000e+05 8.977949619293e-07 2.772481559134e+00-4.731118679047e-07\n"
+        "     6.836435607498e-01-2.103750000000e+02-1.580129529092e+00-2.239378993409e-09\n"
+        "     4.714482091388e-11 2.000000000000e+00 2.449000000000e+03 1.000000000000e+00\n"
+        "     2.800000000000e+00 1.000000000000e+00 9.313225746155e-10 7.970000000000e+02\n"
+        "     4.284180000000e+05 0.000000000000e+00\n"
+        "> EPH C06 CNV2\n"
+        "C06 2026 12 18 00 00 00 3.238396602683e-04 1.826983009323e-12 0.000000000000e+00\n"
+        "    -2.788782119751e-02-1.591289062500e+02 5.064496670900e-10-1.128857668127e+00\n"
+        "    -5.125999450684e-06 2.880949759856e-03 1.269578933716e-05 6.493126186952e+03\n"
+        "     4.320000000000e+05 2.607703208923e-08-8.007514279283e-01-2.551823854446e-07\n"
+        "     1.028867531205e+00-1.238085937500e+02-2.193648591549e+00-1.836862226970e-09\n"
+        "     3.798372503175e-10 9.044478998899e-14 2.000000000000e+00 4.320000000000e+05\n"
+        "     0.000000000000e+00-2.000000000000e+00-1.000000000000e+00-1.000000000000e+00\n"
+        "                       -2.735760062933e-09 5.587935447693e-09-5.646143108606e-09\n"
+        "     0.000000000000e+00 0.000000000000e+00 0.000000000000e+00 8.000000000000e+00\n"
+        "     4.320000000000e+05                                       8.000000000000e+00\n"
+        "> EPH R01 FDMA\n"
+        "R01 2026 12 18 00 15 00-6.278045475483e-06 0.000000000000e+00 4.320000000000e+05\n"
+        "    -2.091739990234e+04-8.126697540283e-01 0.000000000000e+00 0.000000000000e+00\n"
+        "     1.272759814453e+04 5.788879394531e-01 1.862645149231e-09 1.000000000000e+00\n"
+        "     7.199001953125e+03-3.418251037598e+00-1.862645149231e-09 0.000000000000e+00\n"
+        "     1.830000000000e+02 2.793967723846e-09 2.000000000000e+00 3.000000000000e+00\n";
+    /* The leap-seconds line must be inside the header. Rebuild with a proper header. */
+    std::string file = header("4.02");
+    const auto end = file.rfind('\n', file.size() - 2);
+    file.insert(end + 1, "    18                                                      LEAP SECONDS\n");
+    file += text.substr(text.find("> EPH"));
+    const auto result = parse(file);
+    ASSERT_EQ(result.qzss_lnav.size(), 1u);
+    EXPECT_EQ(result.qzss_lnav.front().satellite, (SatelliteId{Constellation::Qzss, 2}));
+    EXPECT_FALSE(result.qzss_lnav.front().fit_interval_hours);
+    ASSERT_EQ(result.beidou_cnav2.size(), 1u);
+    EXPECT_EQ(result.beidou_cnav2.front().satellite.number, 6);
+    EXPECT_EQ(result.beidou_cnav2.front().sat_type, 2);
+    ASSERT_TRUE(result.beidou_cnav2.front().tgd_b2ap_s);
+    EXPECT_NEAR(*result.beidou_cnav2.front().tgd_b2ap_s, -5.646143108606e-09, 1e-18);
+    ASSERT_EQ(result.glonass.size(), 1u);
+    EXPECT_EQ(result.glonass.front().frequency_channel, 1);
+    EXPECT_EQ(result.glonass.front().health, 0);
+    EXPECT_NEAR(result.glonass.front().position_pz90_m.norm() / 1000.0, 25521.7, 0.2);
 }
 
 /** @brief Verify empty navigation data and I/O errors are distinguishable. */

@@ -14,6 +14,9 @@ endif()
 include(CTest)
 include(cmake/dependencies.cmake)
 
+option(NAVREF_BYPASS_GPS_L5_HEALTH
+    "Admit GPS L5 when the CNAV L5 health bit is set" ON)
+
 add_library(navref_core STATIC
     src/core/version.cpp
     src/core/gnss_time.cpp
@@ -92,6 +95,8 @@ endif()
 add_library(navref_gnss STATIC src/gnss/oracle.cpp src/gnss/signal_bias_store.cpp src/gnss/observation_model.cpp src/gnss/gim.cpp src/gnss/klobuchar.cpp src/gnss/atmosphere.cpp src/gnss/ionosphere.cpp src/gnss/precise_products.cpp src/gnss/precise_bias.cpp src/gnss/precise_observation_model.cpp src/gnss/epoch_products.cpp src/gnss/stochastic_model.cpp src/gnss/doppler_noise.cpp)
 target_link_libraries(navref_gnss PUBLIC navref_core)
 target_compile_features(navref_gnss PUBLIC cxx_std_17)
+target_compile_definitions(navref_gnss PUBLIC
+    NAVREF_BYPASS_GPS_L5_HEALTH=$<BOOL:${NAVREF_BYPASS_GPS_L5_HEALTH}>)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_gnss PRIVATE -Wall -Wextra -Wpedantic)
 endif()

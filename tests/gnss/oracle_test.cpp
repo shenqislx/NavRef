@@ -338,10 +338,13 @@ TEST(SignalBias, LatestHealthAndCnav2Limit) {
     unhealthy.transmission_time = t.add_ns(-1000000000LL);
     unhealthy.sv_health = 1;
     const SignalBiasStore store({c, unhealthy});
-    EXPECT_EQ(store.l5_health(c.satellite, t, t), SignalHealth::Unhealthy);
+    SignalBiasPolicy strict;
+    strict.bypass_gps_l5_health = false;
+    EXPECT_EQ(store.l5_health(c.satellite, t, t), SignalHealth::Healthy);
+    EXPECT_EQ(store.l5_health(c.satellite, t, t, strict), SignalHealth::Unhealthy);
     EXPECT_TRUE(store.select_l5(c.satellite, SignalId::GpsL5Q, t, t));
     unhealthy.transmission_time = c.transmission_time;
-    EXPECT_EQ(SignalBiasStore({unhealthy, c}).l5_health(c.satellite, t, t),
+    EXPECT_EQ(SignalBiasStore({unhealthy, c}).l5_health(c.satellite, t, t, strict),
               SignalHealth::Unhealthy);
     unhealthy.sv_health = 0;
     unhealthy.flags = 4;
@@ -357,6 +360,15 @@ TEST(SignalBias, LatestHealthAndCnav2Limit) {
     EXPECT_FALSE(only_cnav2.select_l5(c.satellite, SignalId::GpsL5I, t, t));
     EXPECT_EQ(SignalBiasStore({c, cnav2}).l5_health(c.satellite, t, t),
               SignalHealth::Healthy);
+    auto only_unhealthy = c;
+    only_unhealthy.sv_health = 1;
+    const SignalBiasStore unhealthy_only({only_unhealthy});
+    EXPECT_EQ(unhealthy_only.l5_health(c.satellite, t, t), SignalHealth::Healthy);
+    EXPECT_EQ(unhealthy_only.l5_health(c.satellite, t, t, strict), SignalHealth::Unhealthy);
+    EXPECT_TRUE(unhealthy_only.select_l5(c.satellite, SignalId::GpsL5Q, t, t));
+    only_unhealthy.flags = 4;
+    EXPECT_EQ(SignalBiasStore({only_unhealthy}).l5_health(c.satellite, t, t),
+              SignalHealth::Unhealthy);
 }
 
 /** @brief Preserve valid zeros and reject invalid/missing TGD or ISC without changing orbit health. */

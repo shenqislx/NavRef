@@ -26,7 +26,11 @@ struct BroadcastAtmospherePolicy {
     /* Residual zenith sigmas after applying the selected models, in metres. */
     double tropo_residual_zenith_sigma_m{0.05};
     double klobuchar_residual_fraction{0.50};
+    /* Kept for callers that still name the previous GIM fallback budget.
+     * Measurement sigma uses gim_residual_zenith_sigma_m. */
     double gim_fallback_zenith_sigma_m{0.80};
+    /* Post-GIM residual zenith sigma. Mapped RMS may raise this floor, not lower it. */
+    double gim_residual_zenith_sigma_m{4.00};
     double neglected_iono_zenith_sigma_m{4.00};
     std::string tropo_source_id{"saastamoinen"};
     std::string gim_source_id{"ionex-gim"};

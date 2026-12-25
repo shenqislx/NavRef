@@ -46,7 +46,15 @@ bool supported(SatelliteId sat,SignalId signal) {
                signal==SignalId::GalileoE5bI || signal==SignalId::GalileoE5bQ;
     }
     if(sat.constellation==Constellation::Beidou && sat.number>=1 && sat.number<=63) {
-        return signal==SignalId::BeidouB1I || signal==SignalId::BeidouB3I;
+        return signal==SignalId::BeidouB1I || signal==SignalId::BeidouB3I ||
+               signal==SignalId::BeidouB2aData || signal==SignalId::BeidouB2aPilot;
+    }
+    if(sat.constellation==Constellation::Qzss && sat.number>=1 && sat.number<=10) {
+        return signal==SignalId::QzssL1Ca || signal==SignalId::QzssL5I ||
+               signal==SignalId::QzssL5Q;
+    }
+    if(sat.constellation==Constellation::Glonass && sat.number>=1 && sat.number<=31) {
+        return signal==SignalId::GlonassG1Ca || signal==SignalId::GlonassG2Ca;
     }
     return false;
 }
@@ -60,6 +68,42 @@ std::optional<double> mapping(ElevationMapping kind,double elevation,const CodeN
 
 /** @brief Validate an optional residual sigma override. @param x Override. @return Validity. */
 bool valid_override(const std::optional<double>& x) {return !x || nonnegative(*x);}
+
+constexpr double kReferenceChipRateHz=1.023e6;
+
+/**
+ * @brief Nominal spreading-code chip rate used to scale code noise.
+ * @param signal Tracking signal.
+ * @return Chip rate in Hz, or absence for an unsupported signal.
+ */
+std::optional<double> code_chip_rate_hz(SignalId signal) {
+    switch(signal) {
+    case SignalId::GpsL1Ca:
+    case SignalId::QzssL1Ca:
+    case SignalId::GalileoE1B:
+    case SignalId::GalileoE1C:
+        return 1.023e6;
+    case SignalId::GpsL5I:
+    case SignalId::GpsL5Q:
+    case SignalId::QzssL5I:
+    case SignalId::QzssL5Q:
+    case SignalId::GalileoE5aI:
+    case SignalId::GalileoE5aQ:
+    case SignalId::GalileoE5bI:
+    case SignalId::GalileoE5bQ:
+    case SignalId::BeidouB2aData:
+    case SignalId::BeidouB2aPilot:
+    case SignalId::BeidouB3I:
+        return 10.23e6;
+    case SignalId::BeidouB1I:
+        return 2.046e6;
+    case SignalId::GlonassG1Ca:
+    case SignalId::GlonassG2Ca:
+        return 0.511e6;
+    default:
+        return std::nullopt;
+    }
+}
 
 }
 
@@ -125,13 +169,18 @@ bool valid_code_noise_policy(const CodeNoisePolicy& p) noexcept {
         p.min_elevation_rad>kHalfPi || !nonnegative(p.multipath_zenith_sigma_m) ||
         !valid_budget(p.broadcast) || !valid_budget(p.precise) ||
         !nonnegative(p.zenith_tropo_sigma_m) || !nonnegative(p.zenith_iono_l1_sigma_m) ||
+        !std::isfinite(p.multipath_cn0_reference_dbhz) || p.multipath_cn0_reference_dbhz<=0.0 ||
+        p.multipath_cn0_reference_dbhz>80.0 || !noise_detail::positive(p.multipath_cn0_divisor) ||
+        !nonnegative(p.multipath_elevation_gain) ||
         !noise_detail::valid_mapping(p.multipath_mapping) || !noise_detail::valid_mapping(p.tropo_mapping) ||
         !noise_detail::valid_mapping(p.iono_mapping) || !noise_detail::positive(p.iono_earth_radius_m) ||
         !noise_detail::positive(p.iono_shell_height_m)) return false;
     for(const auto& item:p.signal_tracking) {
         const bool ok=supported({Constellation::Gps,1},item.first) ||
             supported({Constellation::Galileo,1},item.first) ||
-            supported({Constellation::Beidou,1},item.first);
+            supported({Constellation::Beidou,1},item.first) ||
+            supported({Constellation::Qzss,1},item.first) ||
+            supported({Constellation::Glonass,1},item.first);
         if(!ok || !valid_tracking(item.second)) return false;
     }
     return true;
@@ -154,7 +203,10 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
        !std::isfinite(elevation_rad) || elevation_rad < -kHalfPi || elevation_rad>kHalfPi ||
        !std::isfinite(policy.min_elevation_rad) || policy.min_elevation_rad<=0 ||
        policy.min_elevation_rad>kHalfPi || !nonnegative(policy.multipath_zenith_sigma_m) ||
-       (mode!=ProductMode::Broadcast && mode!=ProductMode::Precise)) return out;
+       (mode!=ProductMode::Broadcast && mode!=ProductMode::Precise) ||
+       !std::isfinite(policy.multipath_cn0_reference_dbhz) || policy.multipath_cn0_reference_dbhz<=0.0 ||
+       policy.multipath_cn0_reference_dbhz>80.0 || !noise_detail::positive(policy.multipath_cn0_divisor) ||
+       !nonnegative(policy.multipath_elevation_gain)) return out;
     out.elevation_rad=elevation_rad;
     if(!valid_code_correction(context) || (context.filtered && !(context.filtered->satellite==observation.satellite))) {
         out.status=CodeNoiseStatus::UnsupportedCorrectionProvenance;return out;
@@ -178,7 +230,11 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
         (!p.allow_single_source_hybrid && !(raw && cn0))))) {
         out.status=CodeNoiseStatus::MissingTrackingNoise;return out;
     }
-    double tracking=p.floor_m;
+    const auto chip=code_chip_rate_hz(observation.signal);
+    if(!chip || *chip<=0.0 || !std::isfinite(*chip)) return out;
+    const double chip_scale=kReferenceChipRateHz/ *chip;
+    if(!std::isfinite(chip_scale) || chip_scale<=0.0) return out;
+    double tracking=p.floor_m*chip_scale;
     out.dominant_source=TrackingNoiseDominantSource::Floor;
     if(out.used_receiver_sigma) {
         out.receiver_candidate_sigma_m=p.receiver_scale* *observation.pseudorange_m.standard_deviation;
@@ -188,7 +244,8 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
         }
     }
     if(out.used_cn0) {
-        out.cn0_candidate_sigma_m=noise_detail::cn0_sigma(p.cn0_reference_sigma_m,p.cn0_reference_dbhz,*observation.cn0_dbhz.value);
+        out.cn0_candidate_sigma_m=noise_detail::cn0_sigma(p.cn0_reference_sigma_m*chip_scale,
+            p.cn0_reference_dbhz,*observation.cn0_dbhz.value);
         if(*out.cn0_candidate_sigma_m>tracking) {
             tracking=*out.cn0_candidate_sigma_m;
             out.dominant_source=TrackingNoiseDominantSource::Cn0Based;
@@ -203,9 +260,18 @@ CodeNoiseResult evaluate_code_noise(const GnssObservation& observation,double el
         mapping(policy.iono_mapping,elevation_rad,policy);
     if(!mp || !tropo || !iono || !std::isfinite(*mp) || !std::isfinite(*tropo) || !std::isfinite(*iono))
         return out;
+    const double mild_elevation=1.0+policy.multipath_elevation_gain*(*mp-1.0);
+    double cn0_multipath=1.0;
+    if(cn0) {
+        cn0_multipath=std::pow(10.0,(policy.multipath_cn0_reference_dbhz-*observation.cn0_dbhz.value)/
+            policy.multipath_cn0_divisor);
+    }
+    if(!std::isfinite(mild_elevation) || mild_elevation<=0.0 || !std::isfinite(cn0_multipath) ||
+       cn0_multipath<=0.0) return out;
     const double gamma=std::pow(1575420000.0/ *f,2);
     CodeNoiseTerms terms{observation.satellite,observation.signal,tracking,
-        policy.multipath_zenith_sigma_m* *mp,context.satellite_bias_sigma_m.value_or(b.independent_bias_sigma_m),
+        policy.multipath_zenith_sigma_m*chip_scale*cn0_multipath*mild_elevation,
+        context.satellite_bias_sigma_m.value_or(b.independent_bias_sigma_m),
         context.orbit_clock_sigma_m.value_or(b.orbit_clock_sigma_m),
         context.slant_tropo_sigma_m.value_or(policy.zenith_tropo_sigma_m* *tropo),
         context.filtered?0.0:context.slant_iono_l1_sigma_m.value_or(policy.zenith_iono_l1_sigma_m* *iono)*gamma};

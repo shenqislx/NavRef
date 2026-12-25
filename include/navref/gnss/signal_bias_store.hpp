@@ -8,6 +8,10 @@
 #include <string>
 #include <vector>
 
+#ifndef NAVREF_BYPASS_GPS_L5_HEALTH
+#define NAVREF_BYPASS_GPS_L5_HEALTH 1
+#endif
+
 namespace navref::gnss {
 
 enum class SignalHealth { Unknown, Healthy, Unhealthy };
@@ -16,6 +20,9 @@ struct SignalBiasPolicy {
     double l5_bias_max_age_s{86400.0};
     double l5_health_max_age_s{7200.0};
     EphemerisAvailability availability{EphemerisAvailability::ReportedTransmission};
+    /* Admit GPS L5 even when the CNAV L5 health bit is set. The alert flag still
+     * marks the report Unhealthy. Default follows NAVREF_BYPASS_GPS_L5_HEALTH. */
+    bool bypass_gps_l5_health{NAVREF_BYPASS_GPS_L5_HEALTH != 0};
 };
 
 struct L5BiasRecord {
@@ -78,5 +85,8 @@ private:
 
 [[nodiscard]] std::optional<double> beidou_code_bias_m(
     const BeidouEphemeris& orbit, SignalId signal);
+
+[[nodiscard]] std::optional<double> beidou_cnav2_code_bias_m(
+    const BeidouCnav2Ephemeris& orbit, SignalId signal);
 
 }

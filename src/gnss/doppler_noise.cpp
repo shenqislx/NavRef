@@ -25,7 +25,10 @@ bool supported_signal(SignalId signal) {
            signal==SignalId::GalileoE1B || signal==SignalId::GalileoE1C ||
            signal==SignalId::GalileoE5aI || signal==SignalId::GalileoE5aQ ||
            signal==SignalId::GalileoE5bI || signal==SignalId::GalileoE5bQ ||
-           signal==SignalId::BeidouB1I || signal==SignalId::BeidouB3I;
+           signal==SignalId::BeidouB1I || signal==SignalId::BeidouB3I ||
+           signal==SignalId::BeidouB2aData || signal==SignalId::BeidouB2aPilot ||
+           signal==SignalId::QzssL1Ca || signal==SignalId::QzssL5I || signal==SignalId::QzssL5Q ||
+           signal==SignalId::GlonassG1Ca || signal==SignalId::GlonassG2Ca;
 }
 
 /**
@@ -44,7 +47,14 @@ bool supported(SatelliteId sat,SignalId sig) {
                sig==SignalId::GalileoE5bI || sig==SignalId::GalileoE5bQ;
     }
     if(sat.constellation==Constellation::Beidou && sat.number>=1 && sat.number<=63) {
-        return sig==SignalId::BeidouB1I || sig==SignalId::BeidouB3I;
+        return sig==SignalId::BeidouB1I || sig==SignalId::BeidouB3I ||
+               sig==SignalId::BeidouB2aData || sig==SignalId::BeidouB2aPilot;
+    }
+    if(sat.constellation==Constellation::Qzss && sat.number>=1 && sat.number<=10) {
+        return sig==SignalId::QzssL1Ca || sig==SignalId::QzssL5I || sig==SignalId::QzssL5Q;
+    }
+    if(sat.constellation==Constellation::Glonass && sat.number>=1 && sat.number<=31) {
+        return sig==SignalId::GlonassG1Ca || sig==SignalId::GlonassG2Ca;
     }
     return false;
 }
