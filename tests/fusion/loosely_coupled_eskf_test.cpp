@@ -941,5 +941,231 @@ TEST(LooselyCoupledEskfTest, GuardStatusesNhcConstraintAndVanLoanDiscretizationC
     EXPECT_LT((eskf_fast.ins_covariance() - eskf_exact.ins_covariance()).cwiseAbs().maxCoeff(), 1e-6);
 }
 
+TEST(LooselyCoupledEskfTest, TwoStageYawFreezeHeadingAndMountingCalibration) {
+    const atlas::GeodeticPosition origin{0.545, 2.095, 42.0};
+    const Eigen::Vector3d r_e = atlas::geodetic_to_ecef(origin);
+    const auto g = ins::wgs84_gravity_ecef(r_e);
+    ASSERT_TRUE(g.has_value());
+    const Eigen::Matrix3d r_e_n = atlas::rotation_ecef_to_ned(origin);
+    const double true_yaw = -1.503;
+    const Eigen::Matrix3d r_b_n_true =
+        (Eigen::AngleAxisd(true_yaw, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(0.038, Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(0.010, Eigen::Vector3d::UnitX()))
+            .toRotationMatrix();
+    const Eigen::Matrix3d r_b_e_true = r_e_n.transpose() * r_b_n_true;
+    const Eigen::Vector3d omega_ie(0.0, 0.0, kWgs84EarthRotationRadps);
+    const Eigen::Vector3d f_stat = -r_b_e_true.transpose() * g->gravity_ecef_mps2;
+    const Eigen::Vector3d w_stat = r_b_e_true.transpose() * omega_ie;
+
+    TwoStageAlignmentPolicy align_policy;
+    align_policy.min_horizontal_speed_mps = 0.8;
+    align_policy.min_horizontal_dv_mps = 0.20;
+    align_policy.min_coherence = 0.90;
+    align_policy.min_motion_pairs = 4;
+    align_policy.min_motion_span_s = 4.0;
+    TwoStageInsAligner aligner(align_policy);
+    ASSERT_TRUE(aligner.valid_policy());
+
+    const GnssTime t_static = GnssTime::from_gpst_ns(20 * kNsPerSec);
+    std::vector<ins::ImuRateSample> static_window;
+    for (int i = 0; i <= 50; ++i) {
+        static_window.push_back(
+            make_imu_sample(t_static.gpst_ns() - (50 - i) * 20000000LL, w_stat, f_stat));
+    }
+    ASSERT_TRUE(aligner.ingest_static_epoch(
+        t_static, r_e, Eigen::Vector3d::Zero(), static_window));
+    EXPECT_EQ(aligner.phase(), TwoStageAlignmentPhase::CollectingMotion);
+    EXPECT_FALSE(aligner.result().has_value());
+
+    const Eigen::Vector3d heading_ned(std::cos(true_yaw), std::sin(true_yaw), 0.0);
+    const double accel_mps2 = 0.9;
+    GnssTime t_prev = static_window.back().physical_time;
+    Eigen::Vector3d velocity_ned = Eigen::Vector3d::Zero();
+    std::vector<ins::ImuRateSample> imu_all = static_window;
+    for (int epoch = 1; epoch <= 8; ++epoch) {
+        const GnssTime t_now = GnssTime::from_gpst_ns(t_static.gpst_ns() + epoch * kNsPerSec);
+        std::vector<ins::ImuRateSample> cover;
+        cover.push_back(imu_all.back());
+        for (std::int64_t t_ns = t_prev.gpst_ns() + 20000000LL; t_ns <= t_now.gpst_ns();
+             t_ns += 20000000LL) {
+            const double speed = accel_mps2 * static_cast<double>(epoch - 1) +
+                                 accel_mps2 * static_cast<double>(t_ns - t_prev.gpst_ns()) * 1e-9;
+            (void)speed;
+            const Eigen::Vector3d a_ned = heading_ned * accel_mps2;
+            const Eigen::Vector3d f_b =
+                r_b_e_true.transpose() * (r_e_n.transpose() * a_ned - g->gravity_ecef_mps2);
+            const auto sample = make_imu_sample(t_ns, w_stat, f_b);
+            cover.push_back(sample);
+            imu_all.push_back(sample);
+        }
+        velocity_ned = heading_ned * (accel_mps2 * static_cast<double>(epoch));
+        const Eigen::Vector3d v_ecef = r_e_n.transpose() * velocity_ned;
+        ASSERT_TRUE(aligner.ingest_motion_epoch(t_now, r_e, v_ecef, cover));
+        t_prev = t_now;
+        if (aligner.phase() == TwoStageAlignmentPhase::Ready) {
+            break;
+        }
+    }
+    const auto aligned = aligner.result();
+    ASSERT_TRUE(aligned.has_value());
+    EXPECT_NEAR(aligned->yaw.yaw_rad, true_yaw, 0.05);
+    EXPECT_GE(aligned->yaw.coherence, 0.90);
+    EXPECT_GT(aligned->state.velocity_ecef_mps.norm(), 3.0);
+    EXPECT_NEAR(aligned->state.position_ecef_m.x(), r_e.x(), 1e-9);
+
+    LooselyCoupledEskfPolicy policy;
+    policy.estimate_lever_arm = true;
+    LooselyCoupledEskf eskf(policy);
+    EskfInitialUncertainty uncertainty;
+    uncertainty.yaw_sigma_rad = 0.75;
+    auto init_state = aligned->coarse.state;
+    init_state.attitude_body_to_ecef =
+        align_coarse_leveling(r_e, Eigen::Vector3d::Zero(), f_stat, w_stat, 0.0)->state
+            .attitude_body_to_ecef;
+    ASSERT_TRUE(eskf.initialize(t_static, init_state, uncertainty));
+    const auto yaw_sigma0 = eskf.heading_sigma_rad();
+    ASSERT_TRUE(yaw_sigma0.has_value());
+    EXPECT_NEAR(*yaw_sigma0, 0.75, 1e-6);
+
+    eskf.set_accelerometer_bias_frozen(true);
+    eskf.set_lever_arm_frozen(true);
+    EXPECT_TRUE(eskf.accelerometer_bias_frozen());
+    EXPECT_TRUE(eskf.lever_arm_frozen());
+    const Eigen::Vector3d ba_before = eskf.state().accelerometer_bias_mps2;
+    const Eigen::Vector3d lever_before = eskf.lever_arm_body_m();
+    GnssVelocityMeasurement vel;
+    vel.physical_time = t_static;
+    vel.velocity_ecef_mps = r_e_n.transpose() * Eigen::Vector3d(4.0, 0.0, 0.0);
+    vel.covariance_ecef_mps2 = Eigen::Matrix3d::Identity() * 0.04;
+    ASSERT_EQ(eskf.update_gnss_velocity(vel).status, EskfUpdateStatus::Success);
+    EXPECT_LT((eskf.state().accelerometer_bias_mps2 - ba_before).norm(), 1e-12);
+    EXPECT_LT((eskf.lever_arm_body_m() - lever_before).norm(), 1e-12);
+
+    ASSERT_TRUE(eskf.apply_heading_alignment(aligned->yaw.yaw_rad, 0.08));
+    const Eigen::Matrix3d r_b_n_snap =
+        r_e_n * eskf.state().attitude_body_to_ecef.toRotationMatrix();
+    const double snapped_yaw = std::atan2(r_b_n_snap(1, 0), r_b_n_snap(0, 0));
+    EXPECT_NEAR(snapped_yaw, true_yaw, 0.05);
+    const auto yaw_sigma1 = eskf.heading_sigma_rad();
+    ASSERT_TRUE(yaw_sigma1.has_value());
+    EXPECT_NEAR(*yaw_sigma1, 0.08, 1e-6);
+    eskf.set_accelerometer_bias_frozen(false);
+    eskf.set_lever_arm_frozen(false);
+
+    const Eigen::Matrix3d r_b_v_true =
+        (Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(0.04, Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(kPi, Eigen::Vector3d::UnitX()))
+            .toRotationMatrix();
+    BodyToVehicleCalibrationPolicy mount_policy;
+    mount_policy.min_samples = 12;
+    mount_policy.min_horizontal_speed_mps = 4.0;
+    BodyToVehicleMountingCalibrator calibrator(mount_policy);
+    NavState mount_state = eskf.state();
+    mount_state.velocity_ecef_mps = r_e_n.transpose() * (heading_ned * 8.0);
+    const Eigen::Vector3d gnss_vel = mount_state.velocity_ecef_mps;
+    /* Re-express body attitude so that R_b^v matches the inverted mounting. */
+    const Eigen::Matrix3d r_v_n =
+        (Eigen::AngleAxisd(true_yaw, Eigen::Vector3d::UnitZ())).toRotationMatrix();
+    mount_state.attitude_body_to_ecef =
+        Eigen::Quaterniond(r_e_n.transpose() * r_v_n * r_b_v_true).normalized();
+    const Eigen::Vector3d f_level =
+        -mount_state.attitude_body_to_ecef.toRotationMatrix().transpose() *
+        g->gravity_ecef_mps2;
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_TRUE(calibrator.add_sample(mount_state, gnss_vel, w_stat, f_level));
+    }
+    const auto mounting = calibrator.result();
+    ASSERT_TRUE(mounting.has_value());
+    const Eigen::Matrix3d r_est = mounting->body_to_vehicle.toRotationMatrix();
+    EXPECT_LT((r_est - r_b_v_true).norm(), 0.05);
+    EXPECT_LT(mounting->residual_rms_rad, 0.05);
+}
+
+TEST(LooselyCoupledEskfTest, TwoStageAlignerSyncsImuEpochAndHeadingSnapRollsBack) {
+    const atlas::GeodeticPosition origin{0.545, 2.095, 42.0};
+    const Eigen::Vector3d r_e = atlas::geodetic_to_ecef(origin);
+    const auto g = ins::wgs84_gravity_ecef(r_e);
+    ASSERT_TRUE(g.has_value());
+    const Eigen::Matrix3d r_e_n = atlas::rotation_ecef_to_ned(origin);
+    const double true_yaw = -1.503;
+    const Eigen::Matrix3d r_b_n_true =
+        (Eigen::AngleAxisd(true_yaw, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(0.038, Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(-3.134, Eigen::Vector3d::UnitX()))
+            .toRotationMatrix();
+    const Eigen::Matrix3d r_b_e_true = r_e_n.transpose() * r_b_n_true;
+    const Eigen::Vector3d omega_ie(0.0, 0.0, kWgs84EarthRotationRadps);
+    const Eigen::Vector3d f_stat = -r_b_e_true.transpose() * g->gravity_ecef_mps2;
+    const Eigen::Vector3d w_stat = r_b_e_true.transpose() * omega_ie;
+
+    TwoStageAlignmentPolicy align_policy;
+    align_policy.min_horizontal_speed_mps = 0.8;
+    align_policy.min_horizontal_dv_mps = 0.20;
+    align_policy.min_motion_pairs = 4;
+    align_policy.min_motion_span_s = 4.0;
+    TwoStageInsAligner aligner(align_policy);
+
+    const GnssTime t_static = GnssTime::from_gpst_ns(20 * kNsPerSec);
+    const std::int64_t lag_ns = 9000000LL;
+    std::vector<ins::ImuRateSample> static_window;
+    for (int i = 0; i <= 50; ++i) {
+        static_window.push_back(make_imu_sample(
+            t_static.gpst_ns() - lag_ns - (50 - i) * 20000000LL, w_stat, f_stat));
+    }
+    ASSERT_TRUE(aligner.ingest_static_epoch(
+        t_static, r_e, Eigen::Vector3d::Zero(), static_window));
+
+    const Eigen::Vector3d heading_ned(std::cos(true_yaw), std::sin(true_yaw), 0.0);
+    std::vector<ins::ImuRateSample> imu_all = static_window;
+    GnssTime t_prev = t_static;
+    for (int epoch = 1; epoch <= 8; ++epoch) {
+        const GnssTime t_now = GnssTime::from_gpst_ns(t_static.gpst_ns() + epoch * kNsPerSec);
+        while (imu_all.back().physical_time < t_now.add_ns(20000000LL)) {
+            const std::int64_t t_ns = imu_all.back().physical_time.gpst_ns() + 20000000LL;
+            const Eigen::Vector3d a_ned = heading_ned * 0.9;
+            const Eigen::Vector3d f_b =
+                r_b_e_true.transpose() * (r_e_n.transpose() * a_ned - g->gravity_ecef_mps2);
+            imu_all.push_back(make_imu_sample(t_ns, w_stat, f_b));
+        }
+        std::vector<ins::ImuRateSample> cover;
+        for (const auto& sample : imu_all) {
+            if (sample.physical_time < t_prev.add_ns(-20000000LL)) {
+                continue;
+            }
+            cover.push_back(sample);
+            if (sample.physical_time >= t_now.add_ns(20000000LL)) {
+                break;
+            }
+        }
+        const Eigen::Vector3d v_ecef =
+            r_e_n.transpose() * (heading_ned * (0.9 * static_cast<double>(epoch)));
+        const Eigen::Vector3d p_ecef =
+            r_e + r_e_n.transpose() * (heading_ned * (0.5 * 0.9 * epoch * epoch));
+        ASSERT_TRUE(aligner.ingest_motion_epoch(t_now, p_ecef, v_ecef, cover));
+        t_prev = t_now;
+        if (aligner.phase() == TwoStageAlignmentPhase::Ready) {
+            break;
+        }
+    }
+    const auto aligned = aligner.result();
+    ASSERT_TRUE(aligned.has_value());
+    EXPECT_NEAR(aligned->yaw.yaw_rad, true_yaw, 0.02);
+    EXPECT_GT(aligned->state.velocity_ecef_mps.norm(), 3.0);
+    EXPECT_GT((aligned->state.position_ecef_m - r_e).norm(), 1.0);
+
+    LooselyCoupledEskf eskf;
+    EskfInitialUncertainty uncertainty;
+    ASSERT_TRUE(eskf.initialize(t_static, aligned->state, uncertainty));
+    ASSERT_TRUE(eskf.clone_tdcp_anchor());
+    const Eigen::Quaterniond attitude_before = eskf.state().attitude_body_to_ecef;
+    const Eigen::MatrixXd covariance_before = eskf.covariance();
+    EXPECT_FALSE(eskf.apply_heading_alignment(true_yaw, 0.08));
+    EXPECT_LT(so3::log(attitude_before.conjugate() * eskf.state().attitude_body_to_ecef).norm(),
+              1e-12);
+    EXPECT_LT((eskf.covariance() - covariance_before).norm(), 1e-12);
+}
+
 }
 }

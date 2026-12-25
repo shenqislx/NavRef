@@ -100,7 +100,7 @@ Following `native-ins-design.md`:
 Never initialize attitude from stale F9K NVRAM `ESF-ALG` angles (which were `~24.5°` yaw / `~9.0°` roll off on Dec 18):
 1. **Position & velocity seed**: From converged `G+E+C` SPP + Doppler (or multi-epoch median when stationary).
 2. **Coarse tilt (roll/pitch) leveling**: From stationary IMU specific-force mean ($\bar{\mathbf{f}}^b \approx -R_e^b \mathbf{g}^e$) and gyro bias seed ($\bar{\boldsymbol{\omega}}^b - R_e^b\boldsymbol{\omega}_{ie}^e$) when stationary interval is detected.
-3. **Yaw alignment**: Seeded dynamically once horizontal speed exceeds threshold (e.g., `v_h > 3.0 m/s`) from GNSS course-over-ground (using body-to-vehicle mounting prior if known, or inflated initial yaw prior $\sigma_\psi \approx 0.5\text{–}1.0\ \mathrm{rad}$ refined rapidly by Doppler/TDCP updates).
+3. **Yaw alignment**: Stage-1 static leveling uses a yaw-zero seed. Stage-2 `TwoStageInsAligner` buffers IMU/GNSS velocity increments and applies Kabsch heading once speed, pair count, span and coherence gates pass. Accelerometer bias and lever arm stay frozen until heading 1-sigma falls below 5 deg. Body-to-vehicle mounting $R_b^v$ is then estimated on straight GNSS course before NHC is enabled.
 
 #### 2.2.3 Measurement Updates
 All measurement models are pure functions returning `(innovation, H, R_m)` and sharing the same Joseph-form update + continuous Student-t / Huber robust weighting + right-Jacobian `SO(3)` reset (`error_reset_jacobian`):
@@ -114,7 +114,7 @@ All measurement models are pure functions returning `(innovation, H, R_m)` and s
    using exact stochastic cloning of `(r_0^e, θ_0^b)` at $t_0$ and marginalization after the update at $t_1$. Provides centimetre-level 1 s relative constraints that strongly observe roll, pitch, yaw, and accelerometer/gyro biases even under broadcast SPP metre-level code biases.
 4. **Zero-Velocity Update (ZUPT)** & **Optional Non-Holonomic Constraints (NHC)**:
    - Conservative static detector combining IMU gyro/accel variance over a short window (e.g., `0.5 s`) with GNSS speed confirmation when available; updates $\mathbf{h}_{\mathrm{zupt}} = \mathbf{v}^e = \mathbf{0}$ (plus zero-angular-rate ZAR optional bias constraint when stationary).
-   - NHC ($v_y^v = 0, v_z^v = 0$) is strictly opt-in and requires an explicit body-to-vehicle rotation $R_b^v$ (never silently assuming body == vehicle).
+   - NHC ($v_y^v = 0, v_z^v = 0$) is strictly opt-in and requires an explicit body-to-vehicle rotation $R_b^v$ (never silently assuming body == vehicle). `BodyToVehicleMountingCalibrator` supplies that rotation from straight-drive GNSS course and INS attitude.
 
 ---
 
@@ -159,6 +159,6 @@ Since NavRef's core objective is an **offline reference trajectory engine**, for
 ## 4. Open Decisions and Risks
 
 1. **Time-anchor strategy (`calibTtag` vs wire-order)**: Confirm whether `ESF-MEAS.calibTtag` / `NAV-STATUS.msss` de-embedding stays consistent across receiver clock resets and 10 Hz vs 1 Hz RAWX configurations before adopting it as default; until verified, `calibrate_tdcp_time_offset` remains the authoritative physical offset gate.
-2. **Body-to-vehicle mounting frame for NHC**: `ESF-ALG` on Dec 18 showed `24.5°` stale NVRAM yaw error at startup and repeated `yawError`/`tiltError` flags. Phase 2.2 must never blindly trust `ESF-ALG` for NHC; NHC remains opt-in with explicit caller-supplied mounting angles or kinematic validation.
+2. **Body-to-vehicle mounting frame for NHC**: `ESF-ALG` on Dec 18 showed `24.5°` stale NVRAM yaw error at startup and repeated `yawError`/`tiltError` flags. NHC never trusts `ESF-ALG`; `BodyToVehicleMountingCalibrator` estimates $R_b^v$ from straight GNSS course after heading alignment.
 3. **Thermal IMU bias walk during cold starts**: Both Dec 15 and Dec 18 exhibited `+7–10 °C` cold-start warming with observable accelerometer/gyro bias drift (`Δf ≈ 0.08–0.13 m/s²`). Bias random-walk spectral densities (`w_a`, `w_g`) must be tuned conservatively (or optionally warmed up during initial minutes) so the ESKF tracks thermal bias without over-fitting GNSS multipath.
 4. **Broadcast SPP metre-level code biases vs TDCP centimetre-level increments**: Because broadcast SPP has 1–3 m slowly correlated ionospheric/multipath biases, SPP position updates must carry realistic correlated/inflated noise budgets (or soft weighting) so they anchor absolute drift without fighting the centimetre-precision TDCP velocity/attitude constraints.
