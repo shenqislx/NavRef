@@ -4,7 +4,7 @@
 
 NavRef aims to generate ground-truth-grade reference trajectories from native GNSS and inertial measurements recorded by the u-blox ZED-F9K module, using off-receiver sensor fusion, carrier-phase positioning, and offline smoothing.
 
-Phase 0 and Phase 1 through **Phase 1.9c** (`1e76652`) are implemented in the library. The libraries decode mixed UBX/NMEA and multi-constellation RINEX/IONEX/SP3/CLK/Bias-SINEX inputs, solve multi-constellation (`GPS + Galileo + BeiDou`) code SPP, Huber-IRLS Doppler velocity, and nonlinear Time-Differenced Carrier Phase (TDCP) displacement, track IMU-to-GNSS relative clock rate via `ChronosClockTracker`, and calibrate physical IMU-to-GNSS time offset via a 21-state Delayed-State TDCP-ESKF (`calibrate_tdcp_time_offset`). Experiment CLI commands prepare runs, run native timing audits (`sensor-audit`), and execute bounded-memory long-duration clock diagnostics (`clock-assess`). Native ECEF INS mechanization, loosely/tightly coupled GNSS/INS ESKF, ambiguity resolution, offline RTS smoothing, trajectory export, and a navigation `solve` CLI command are Phase 2 and later. Reference trajectory accuracy must be validated against an independent reference system before a result can be treated as ground truth.
+Phase 0, Phase 1, and Phase 2 through the offline RTS smoother are implemented in the library. The libraries decode mixed UBX/NMEA and multi-constellation RINEX/IONEX/SP3/CLK/Bias-SINEX inputs, solve multi-constellation (`GPS + Galileo + BeiDou`) code SPP, Huber-IRLS Doppler velocity, and nonlinear Time-Differenced Carrier Phase (TDCP) displacement, track IMU-to-GNSS relative clock rate via `ChronosClockTracker`, and calibrate physical IMU-to-GNSS time offset via a 21-state Delayed-State TDCP-ESKF (`calibrate_tdcp_time_offset`). Native ECEF strapdown mechanization, a loosely coupled GNSS/INS ESKF, and a fixed-interval manifold RTS smoother are available as library entry points. Experiment CLI commands prepare runs, run native timing audits (`sensor-audit`), execute bounded-memory long-duration clock diagnostics (`clock-assess`), and calibrate time (`calibrate-time`). Tight coupling, ambiguity resolution, trajectory export, and a navigation `solve` CLI command remain later work. Reference trajectory accuracy must be validated against an independent reference system before a result can be treated as ground truth.
 
 ## Programming language and tooling
 
@@ -13,7 +13,7 @@ Phase 0 and Phase 1 through **Phase 1.9c** (`1e76652`) are implemented in the li
 - Build: CMake and CMakePresets. Pin dependency versions through FetchContent to ensure consistent dependencies on WSL and macOS. Common dependencies include Eigen, fmt, CLI11, yaml-cpp, nlohmann/json, and GoogleTest.
 - Math:
   - Eigen 3.4: use fixed-size matrices for the 15–21 dimensional INS error-state blocks and dynamic matrices for blocks whose size varies with satellite count or ambiguity states.
-  - Attitude representation and error: in-house SO(3) primitives using Eigen Hamilton quaternions. The 15-dimensional manifold primitives exist; native ECEF INS mechanization is designed in [Phase 2 INS design](docs/phase2-ins-design.md) and scheduled next.
+  - Attitude representation and error: in-house SO(3) primitives using Eigen Hamilton quaternions. Native ECEF INS mechanization, the loosely coupled ESKF, and the manifold RTS smoother are implemented; remaining Phase 2 work is the `solve` CLI and real-data benchmark suite in [Phase 2 INS design](docs/phase2-ins-design.md).
   - Integer ambiguity resolution: refer to the mLAMBDA implementation in RTKLIB. It is not implemented in this tree.
   - Ceres Solver or GTSAM: candidates for batch smoothing and factor graph optimization.
 - Python: NumPy, SciPy, and Matplotlib for validation, visualization, and comparison against reference solutions.
@@ -41,7 +41,7 @@ Static libraries:
 | `navref_gnss` | Multi-constellation (`G+E+C`) broadcast oracle, geometry, atmosphere, precise products, epoch selection, code and Doppler noise |
 | `navref_estimation` | Generic whitened SVD weighted least squares |
 | `navref_ins` | WGS-84 J2 ECEF gravity/gradient, IMU increment assembly, two-sample coning/sculling ECEF strapdown mechanization, and 15-state Van Loan / fast error-state propagation |
-| `navref_fusion` | Multi-constellation (`G+E+C`) code SPP, Huber-IRLS Doppler velocity, sequential position/velocity, nonlinear TDCP displacement, and 21-state Delayed-State TDCP-ESKF time-offset calibrator |
+| `navref_fusion` | Multi-constellation (`G+E+C`) code SPP, Huber-IRLS Doppler velocity, sequential position/velocity, nonlinear TDCP displacement, 21-state Delayed-State TDCP-ESKF time-offset calibrator, loosely coupled GNSS/INS ESKF, and offline manifold RTS smoother |
 | `navref_experiment` | YAML configuration, manifests, logs, `sensor-audit`, and bounded-memory `clock-assess` |
 
 ## Command line
@@ -102,7 +102,7 @@ Offline post-processing and backward RTS smoothing
 Reference trajectory, quality metrics, and analysis
 ```
 
-This is the intended offline pipeline. The current tree implements decoding, product models, multi-constellation single-epoch SPP/Doppler/TDCP, clock tracking, and dynamic time-offset calibration. INS mechanization, sequential ESKF, RTS smoothing, and `navref solve` are the next phase ([Phase 2 INS design](docs/phase2-ins-design.md)).
+This is the intended offline pipeline. The current tree implements decoding, product models, multi-constellation single-epoch SPP/Doppler/TDCP, clock tracking, dynamic time-offset calibration, native ECEF INS mechanization, loosely coupled ESKF, and offline RTS smoothing. The `navref solve` CLI and Schema v2 benchmark suite remain the next experiment integration step ([Phase 2 INS design](docs/phase2-ins-design.md)).
 
 ## Rules
 
@@ -130,8 +130,8 @@ Phase 1 remaining hygiene / optional extensions:
 Phase 2 and later (see [Phase 2 INS design](docs/phase2-ins-design.md)):
 
 - [x] Phase 2.1: Native ECEF strapdown INS mechanization (coning/sculling + WGS-84 gravity) and 15-state error-state propagation model.
-- [ ] Phase 2.2: Loosely coupled GNSS/INS ESKF (SPP + Doppler + Delayed-State TDCP + ZUPT/NHC) and real-data benchmark against F9K RTK/DR.
-- [ ] Phase 2.3: Offline backward RTS smoother (`Mnemosyne` history + `Penelope` smoother).
+- [x] Phase 2.2: Loosely coupled GNSS/INS ESKF (SPP + Doppler + Delayed-State TDCP + ZUPT/NHC) and real-data benchmark against F9K RTK/DR.
+- [x] Phase 2.3: Offline backward RTS smoother (`Mnemosyne` history + `Penelope` smoother).
 - [ ] Phase 3: Tightly coupled GNSS/INS integration (pseudorange, Doppler, and carrier-phase differences).
 - [ ] Phase 4: Differential GNSS and RTK, including carrier-phase ambiguity resolution.
 - [ ] Phase 6: Batch estimation / factor graph optimization.

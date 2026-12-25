@@ -1,6 +1,6 @@
 # Naming Convention and Coding Style
 
-Status: accepted design v0.4. Chronos, Atlas, and Oracle are adopted names. Other glossary entries remain proposals until their modules exist.
+Status: accepted design v0.5. Chronos, Atlas, Oracle, Mnemosyne, and Penelope are adopted names. Other glossary entries remain proposals until their modules exist.
 
 ## 1. Naming philosophy
 
@@ -25,7 +25,7 @@ Keep one canonical name per concept, distinguish similarly named roles, and docu
 | Oracle | Ephemeris provider | Source of predictions |
 | Ithaca | Reference trajectory result | Destination |
 
-ChronosClockMapper and ChronosClockTracker are the adopted Chronos component names, for the single-segment affine clock mapping primitive and the two-state bias-drift Kalman clock tracker respectively. Atlas is adopted as the namespace navref::atlas for geodetic and local-frame transformations. Oracle is adopted as navref::gnss::Oracle, the owning broadcast ephemeris selection index; the pure propagate_gps function remains independently callable. Other names remain proposals. Keep established algorithm names such as WLS, ESKF, RTS, LAMBDA and UD identifiable. Prefer descriptive directory names and namespaces at first, and use the glossary for component names. Public data names should not require knowing mythology.
+ChronosClockMapper and ChronosClockTracker are the adopted Chronos component names, for the single-segment affine clock mapping primitive and the two-state bias-drift Kalman clock tracker respectively. Atlas is adopted as the namespace navref::atlas for geodetic and local-frame transformations. Oracle is adopted as navref::gnss::Oracle, the owning broadcast ephemeris selection index; the pure propagate_gps function remains independently callable. MnemosyneFilterHistory is the adopted filter-history buffer, and PenelopeRtsSmoother is the adopted backward RTS smoother. Other names remain proposals. Keep established algorithm names such as WLS, ESKF, RTS, LAMBDA and UD identifiable. Prefer descriptive directory names and namespaces at first, and use the glossary for component names. Public data names should not require knowing mythology.
 
 ## 3. C++17 conventions
 

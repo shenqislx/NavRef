@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.44. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.45. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -967,6 +967,28 @@ P_{k|N}&=P_{k|k}+A_k(P_{k+1|N}-P_{k+1|k})A_k^T.
 $$
 
 These Euclidean equations are a reference, not a complete manifold/dynamic-state RTS implementation. For rotations, compute differences and injections through boxminus/boxplus and transport covariances to consistent tangent spaces. For changing state sets retain cross-covariance and identity maps, including reset transforms. Derive and validate these mappings before coding the smoother. Do not treat two filters that share observations as independent; derive a consistent information combination.
+
+### Implemented manifold RTS smoother (Phase 2.3)
+
+The first smoother records a consistent persistent state: 15D INS, or 18D when the antenna lever arm is estimated. A predicted snapshot may be taken while a 6D TDCP clone is still active; the recorded predicted covariance is then the persistent marginal block. The clone is marginalized before the filtered snapshot, so adjacent filtered epochs keep the same dimension. History is recorded at filter epochs, not at every IMU sample. The stored transition is the composite map from the previous filtered tangent to the current predicted tangent: $\Phi=\mathrm{diag}(\Phi_{15},I_3)$ when the lever arm is present. Process covariance is retained for diagnostics; the RTS gain uses the recorded predicted covariance, which already contains that process noise.
+
+Right perturbations remain $R_{\mathrm{true}}=R\operatorname{Exp}(\delta\theta^b)$. After a forward injection $d$, the ESKF reset is $P^+=G(d)P_{\mathrm{post}}G(d)^T$ with $G(d)$ equal to $J_r(d_\theta)$ on each attitude block and identity elsewhere. The same map is inverted when a covariance must move from a corrected tangent back to its reference tangent:
+
+$$
+P_{\mathrm{ref}}=G(d)^{-1}P_{\mathrm{corr}}G(d)^{-T}.
+$$
+
+At the last epoch the smoothed estimate is the filtered estimate. For $k=N-1,\ldots,0$:
+
+1. Form $\Delta_{k+1}=x_{k+1|N}\boxminus x_{k+1|k}$ in the predicted tangent of epoch $k+1$.
+2. Transport $P_{k+1|N}$ from the smoothed tangent of epoch $k+1$ into the filtered tangent of that epoch, then into the predicted tangent, using the two recorded injections $x_{k+1|N}\boxminus x_{k+1|k+1}$ and $x_{k+1|k+1}\boxminus x_{k+1|k}$.
+3. Solve $A_k P_{k+1|k}=P_{k|k}\Phi_{k+1,k}^T$ by LDLT, without an explicit inverse.
+4. Inject $\delta_k=A_k\Delta_{k+1}$ into the filtered nominal state at epoch $k$.
+5. Update the covariance in the filtered tangent of epoch $k$, then reset it into the smoothed tangent with $G(\delta_k)$.
+
+The last-epoch covariance stays in the filtered tangent, which coincides with the smoothed tangent there. Loewner checks transport $P_{k|N}$ back to the filtered tangent before comparing it with $P_{k|k}$. A rank-deficient predicted covariance is a numerical failure; the smoother does not invent constraints on null directions. Changing state sets, integer ambiguity decisions and fusion of a float solution with its derived fixed solution remain out of scope.
+
+Code: `src/fusion/rts_smoother.cpp`. Tests: `tests/fusion/rts_smoother_test.cpp` (linear-Gaussian batch MAP agreement, clone-aware history guards, 18D lever-arm recording, covariance contraction, and a synthetic 60 s GNSS outage).
 
 ## 9. State lifecycle and estimator interfaces — accepted baseline
 

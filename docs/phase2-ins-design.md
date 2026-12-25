@@ -1,6 +1,6 @@
 # Phase 2 Design — Native ECEF INS Mechanization, Loosely Coupled GNSS/INS ESKF, and Offline RTS Smoother
 
-Status: proposed design (v0.1), prepared after Phase 1.9c (`1e76652`) and cross-day ZED-F9K dynamic time-offset validation ([Issue #30](https://github.com/shenqislx/NavRef/issues/30)).
+Status: Phase 2.0–2.3 library modules are implemented; Phase 2.4 (`navref solve` and Schema v2 benchmarks) remains. Original text is the proposed design (v0.1), prepared after Phase 1.9c (`1e76652`) and cross-day ZED-F9K dynamic time-offset validation ([Issue #30](https://github.com/shenqislx/NavRef/issues/30)).
 
 Mathematical derivations, sign conventions, and perturbation definitions live in [Mathematical Reference](mathematical-reference.md) §§2–8. This document specifies module boundaries, public C++17 interfaces, state/update architecture, sub-phase sequencing, and verification gates.
 
@@ -130,6 +130,7 @@ Since NavRef's core objective is an **offline reference trajectory engine**, for
   $$\mathbf{P}_{k|N} = \mathbf{P}_{k|k} + \mathbf{C}_k\big(\mathbf{P}_{k+1|N} - \mathbf{P}_{k+1|k}\big)\mathbf{C}_k^T,$$
   evaluated with stable Cholesky/LDLT linear solves (no explicit matrix inversion), plus Joseph-equivalent / symmetry-verified covariance checks (`covariance_diagnostics`) and `SO(3)` tangent-space transport across large attitude corrections.
 - **Validation**: Verify smoothed covariance $\mathbf{P}_{k|N} \preceq \mathbf{P}_{k|k}$ (Loewner order) at every epoch, exact agreement with batch WLS on linear-Gaussian synthetic problems, and marked drift reduction across simulated GNSS outages.
+- **Implemented library**: `MnemosyneFilterHistory` and `PenelopeRtsSmoother` in `include/navref/fusion/rts_smoother.hpp`. The first implementation smooths a consistent 15D or 18D persistent state. Predicted snapshots may be taken while a TDCP clone is active; filtered snapshots require the clone to be marginalized. Synthetic tests cover batch-MAP agreement, covariance contraction, and a 60 s outage. The Dec 18 real-data RTS gate remains for the later benchmark suite.
 
 ---
 
