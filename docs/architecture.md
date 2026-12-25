@@ -55,7 +55,7 @@ NavRef/
   CMakePresets.json
 ```
 
-`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_ins` holds native ECEF mechanization and the 15-state error model. `navref_fusion` holds the multi-constellation (`G+E+C`) single-epoch SPP, Huber-IRLS Doppler, sequential position/velocity, nonlinear TDCP displacement, 21-state Delayed-State TDCP-ESKF dynamic time-offset calibrator, loosely coupled GNSS/INS ESKF, and offline manifold RTS smoother. `navref_experiment` holds configuration, manifests, `sensor-audit`, and bounded-memory `clock-assess`. Quality classification and the `navref solve` CLI remain later work ([Phase 2 INS design](phase2-ins-design.md)).
+`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_ins` holds native ECEF mechanization and the 15-state error model. `navref_fusion` holds the multi-constellation (`G+E+C`) single-epoch SPP, Huber-IRLS Doppler, sequential position/velocity, nonlinear TDCP displacement, 21-state Delayed-State TDCP-ESKF dynamic time-offset calibrator, loosely coupled GNSS/INS ESKF with two-stage yaw and mounting calibration, and offline manifold RTS smoother. `navref_experiment` holds configuration, manifests, `sensor-audit`, and bounded-memory `clock-assess`. Quality classification and the `navref solve` CLI remain later work ([Phase 2 INS design](phase2-ins-design.md)).
 
 ## Common data types
 

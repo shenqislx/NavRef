@@ -6,6 +6,7 @@
 #include "navref/math/so3.hpp"
 
 #include <Eigen/Cholesky>
+#include <Eigen/SVD>
 
 #include <algorithm>
 #include <cmath>
@@ -351,6 +352,232 @@ bool valid_static_detection_policy(const StaticDetectionPolicy& policy) noexcept
            std::isfinite(policy.max_gravity_residual_mps2) &&
            policy.max_gravity_residual_mps2 > 0.0 &&
            std::isfinite(policy.max_gnss_speed_mps) && policy.max_gnss_speed_mps > 0.0;
+}
+
+/**
+ * @brief Validate a two-stage static-then-kinematic yaw alignment policy.
+ * @param policy Static, IMU, speed, excitation and coherence gates.
+ * @return True if nested policies and scalar gates are finite and admissible.
+ */
+bool valid_two_stage_alignment_policy(const TwoStageAlignmentPolicy& policy) noexcept {
+    return valid_static_detection_policy(policy.static_policy) &&
+           ins::valid_imu_increment_policy(policy.imu_policy) &&
+           std::isfinite(policy.min_horizontal_speed_mps) &&
+           policy.min_horizontal_speed_mps > 0.0 &&
+           std::isfinite(policy.min_horizontal_dv_mps) && policy.min_horizontal_dv_mps > 0.0 &&
+           std::isfinite(policy.min_coherence) && policy.min_coherence > 0.0 &&
+           policy.min_coherence <= 1.0 && policy.min_motion_pairs >= 2u &&
+           std::isfinite(policy.min_motion_span_s) && policy.min_motion_span_s > 0.0;
+}
+
+/**
+ * @brief Validate a straight-drive body-to-vehicle mounting calibration policy.
+ * @param policy Speed, yaw-rate, sample-count and residual gates.
+ * @return True if all thresholds are finite and admissible.
+ */
+bool valid_body_to_vehicle_calibration_policy(
+    const BodyToVehicleCalibrationPolicy& policy) noexcept {
+    return std::isfinite(policy.min_horizontal_speed_mps) &&
+           policy.min_horizontal_speed_mps > 0.0 &&
+           std::isfinite(policy.max_abs_yaw_rate_radps) &&
+           policy.max_abs_yaw_rate_radps > 0.0 &&
+           std::isfinite(policy.max_lateral_specific_force_mps2) &&
+           policy.max_lateral_specific_force_mps2 > 0.0 && policy.min_samples >= 3u &&
+           std::isfinite(policy.max_residual_rms_rad) && policy.max_residual_rms_rad > 0.0;
+}
+
+/**
+ * @brief Wrap an angle in radians to (-pi, pi].
+ * @param angle_rad Input angle in radians.
+ * @return Wrapped angle.
+ */
+double wrap_pi(double angle_rad) noexcept {
+    double wrapped = std::remainder(angle_rad, 2.0 * kPi);
+    if (wrapped <= -kPi) {
+        wrapped += 2.0 * kPi;
+    }
+    return wrapped;
+}
+
+/**
+ * @brief Convert ECEF velocity to local NED and return the horizontal speed.
+ * @param position_ecef_m ECEF position in metres.
+ * @param velocity_ecef_mps ECEF velocity in m/s.
+ * @param velocity_ned_mps Output NED velocity.
+ * @return Horizontal speed in m/s, or nullopt on invalid input.
+ */
+std::optional<double> ned_horizontal_speed_mps(
+    const Eigen::Vector3d& position_ecef_m,
+    const Eigen::Vector3d& velocity_ecef_mps,
+    Eigen::Vector3d& velocity_ned_mps) noexcept {
+    Eigen::Matrix3d r_e_n;
+    if (!velocity_ecef_mps.allFinite() ||
+        !safe_rotation_ecef_to_ned(position_ecef_m, r_e_n)) {
+        return std::nullopt;
+    }
+    velocity_ned_mps = r_e_n * velocity_ecef_mps;
+    const double speed = std::hypot(velocity_ned_mps.x(), velocity_ned_mps.y());
+    if (!velocity_ned_mps.allFinite() || !std::isfinite(speed)) {
+        return std::nullopt;
+    }
+    return speed;
+}
+
+/**
+ * @brief Average a set of rotation matrices by SVD projection onto SO(3).
+ * @param rotations Finite rotation matrices.
+ * @return Mean rotation, or nullopt if the set is empty or the SVD fails.
+ */
+std::optional<Eigen::Matrix3d> average_rotation_matrices(
+    const std::vector<Eigen::Matrix3d>& rotations) noexcept {
+    if (rotations.empty()) {
+        return std::nullopt;
+    }
+    Eigen::Matrix3d accumulator = Eigen::Matrix3d::Zero();
+    for (const auto& rotation : rotations) {
+        if (!rotation.allFinite()) {
+            return std::nullopt;
+        }
+        accumulator += rotation;
+    }
+    Eigen::JacobiSVD<Eigen::Matrix3d> svd(
+        accumulator, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    if (svd.matrixU().size() == 0 || svd.matrixV().size() == 0) {
+        return std::nullopt;
+    }
+    Eigen::Matrix3d u = svd.matrixU();
+    const Eigen::Matrix3d v = svd.matrixV();
+    Eigen::Matrix3d mean = u * v.transpose();
+    if (mean.determinant() < 0.0) {
+        u.col(2) *= -1.0;
+        mean = u * v.transpose();
+    }
+    if (!mean.allFinite()) {
+        return std::nullopt;
+    }
+    return mean;
+}
+
+/**
+ * @brief Propagate an open-loop INS state from the last IMU sample to a target GNSS epoch.
+ * @param state Nominal state at last_imu.physical_time.
+ * @param last_imu IMU sample at the current open-loop epoch.
+ * @param target_time Target physical epoch, not earlier than last_imu.
+ * @param imu_cover Chronological IMU samples covering [last_imu, target_time].
+ * @param policy IMU gap and synchronization policy.
+ * @param propagated_state Output state at target_time.
+ * @param propagated_imu Output IMU sample at target_time.
+ * @return True on successful propagation or a zero-length hold.
+ */
+bool propagate_open_loop_to_epoch(
+    const NavState& state,
+    const ins::ImuRateSample& last_imu,
+    GnssTime target_time,
+    const std::vector<ins::ImuRateSample>& imu_cover,
+    const ins::ImuIncrementPolicy& policy,
+    NavState& propagated_state,
+    ins::ImuRateSample& propagated_imu) noexcept {
+    if (target_time < last_imu.physical_time) {
+        return false;
+    }
+    if (target_time == last_imu.physical_time) {
+        propagated_state = state;
+        propagated_imu = last_imu;
+        return true;
+    }
+
+    std::vector<ins::ImuRateSample> sequence;
+    sequence.push_back(last_imu);
+    const ins::ImuRateSample* after_target = nullptr;
+    for (const auto& sample : imu_cover) {
+        if (sample.physical_time <= last_imu.physical_time) {
+            continue;
+        }
+        if (sample.physical_time <= target_time) {
+            sequence.push_back(sample);
+            continue;
+        }
+        after_target = &sample;
+        break;
+    }
+    if (sequence.size() < 2u && after_target == nullptr) {
+        return false;
+    }
+    if (sequence.back().physical_time < target_time) {
+        if (after_target == nullptr) {
+            return false;
+        }
+        const auto interpolated =
+            ins::interpolate_imu_rate(sequence.back(), *after_target, target_time, policy);
+        if (!interpolated) {
+            return false;
+        }
+        sequence.push_back(*interpolated);
+    }
+    const auto propagated = ins::propagate_ins_sequence(state, sequence, policy);
+    if (propagated.status != ins::InsMechanizationStatus::Success || !propagated.state) {
+        return false;
+    }
+    propagated_state = *propagated.state;
+    propagated_imu = sequence.back();
+    return true;
+}
+
+/**
+ * @brief Obtain an IMU sample at a target epoch from a previous sample and a covering sequence.
+ * @param last_imu IMU sample at or before target_time.
+ * @param target_time Desired sample epoch.
+ * @param imu_cover Chronological IMU samples covering target_time.
+ * @param policy IMU gap and synchronization policy.
+ * @return Sample at target_time, or nullopt if the cover cannot bracket that epoch.
+ */
+std::optional<ins::ImuRateSample> imu_sample_at_time(
+    const ins::ImuRateSample& last_imu,
+    GnssTime target_time,
+    const std::vector<ins::ImuRateSample>& imu_cover,
+    const ins::ImuIncrementPolicy& policy) noexcept {
+    if (target_time < last_imu.physical_time) {
+        return std::nullopt;
+    }
+    if (target_time == last_imu.physical_time) {
+        return last_imu;
+    }
+    const ins::ImuRateSample* before = &last_imu;
+    for (const auto& sample : imu_cover) {
+        if (sample.physical_time <= last_imu.physical_time) {
+            continue;
+        }
+        if (sample.physical_time == target_time) {
+            return sample;
+        }
+        if (sample.physical_time < target_time) {
+            before = &sample;
+            continue;
+        }
+        return ins::interpolate_imu_rate(*before, sample, target_time, policy);
+    }
+    return std::nullopt;
+}
+
+/**
+ * @brief Extract local-NED heading from a body-to-ECEF attitude.
+ * @param position_ecef_m ECEF position in metres.
+ * @param attitude_body_to_ecef Body-to-ECEF attitude.
+ * @return Heading around local Down in radians, or nullopt on invalid input.
+ */
+std::optional<double> ned_yaw_from_attitude(
+    const Eigen::Vector3d& position_ecef_m,
+    const Eigen::Quaterniond& attitude_body_to_ecef) noexcept {
+    if (!valid_unit_quaternion(attitude_body_to_ecef)) {
+        return std::nullopt;
+    }
+    Eigen::Matrix3d r_e_n;
+    if (!safe_rotation_ecef_to_ned(position_ecef_m, r_e_n)) {
+        return std::nullopt;
+    }
+    const Eigen::Matrix3d r_b_n =
+        r_e_n * attitude_body_to_ecef.normalized().toRotationMatrix();
+    return std::atan2(r_b_n(1, 0), r_b_n(0, 0));
 }
 
 /**
@@ -704,6 +931,364 @@ std::optional<KinematicYawAlignmentResult> align_kinematic_yaw_from_acceleration
     out.yaw_rad = std::atan2(s_sum, c_sum);
     out.pairs_used = used;
     out.coherence = std::clamp(resultant / norm_prod_sum, 0.0, 1.0);
+    return out;
+}
+
+/**
+ * @brief Rebuild a coarse-leveled ECEF attitude with a new local-NED heading.
+ * @param position_ecef_m ECEF position in metres.
+ * @param current_attitude_body_to_ecef Current body-to-ECEF attitude.
+ * @param yaw_ned_rad Target heading around local Down (radians, clockwise from North).
+ * @return Body-to-ECEF quaternion with the current roll/pitch and the supplied yaw, or nullopt.
+ */
+std::optional<Eigen::Quaterniond> attitude_with_ned_yaw(
+    const Eigen::Vector3d& position_ecef_m,
+    const Eigen::Quaterniond& current_attitude_body_to_ecef,
+    double yaw_ned_rad) noexcept {
+    if (!valid_unit_quaternion(current_attitude_body_to_ecef) || !std::isfinite(yaw_ned_rad)) {
+        return std::nullopt;
+    }
+    Eigen::Matrix3d r_e_n;
+    if (!safe_rotation_ecef_to_ned(position_ecef_m, r_e_n)) {
+        return std::nullopt;
+    }
+    const Eigen::Matrix3d r_b_n =
+        r_e_n * current_attitude_body_to_ecef.normalized().toRotationMatrix();
+    const double pitch_rad = std::asin(std::clamp(-r_b_n(2, 0), -1.0, 1.0));
+    const double roll_rad = std::atan2(r_b_n(2, 1), r_b_n(2, 2));
+    const Eigen::Matrix3d r_b_n_yaw =
+        (Eigen::AngleAxisd(wrap_pi(yaw_ned_rad), Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(pitch_rad, Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(roll_rad, Eigen::Vector3d::UnitX()))
+            .toRotationMatrix();
+    const Eigen::Matrix3d r_b_e = r_e_n.transpose() * r_b_n_yaw;
+    if (!r_b_e.allFinite()) {
+        return std::nullopt;
+    }
+    return canonicalize_quaternion(Eigen::Quaterniond(r_b_e));
+}
+
+TwoStageInsAligner::TwoStageInsAligner(const TwoStageAlignmentPolicy& policy)
+    : policy_(policy), policy_valid_(valid_two_stage_alignment_policy(policy)) {}
+
+bool TwoStageInsAligner::valid_policy() const noexcept {
+    return policy_valid_;
+}
+
+TwoStageAlignmentPhase TwoStageInsAligner::phase() const noexcept {
+    return phase_;
+}
+
+/**
+ * @brief Clear stored leveling, motion pairs and open-loop state.
+ */
+void TwoStageInsAligner::reset() noexcept {
+    phase_ = TwoStageAlignmentPhase::WaitingForStatic;
+    coarse_ = CoarseAlignmentResult{};
+    open_loop_state_ = NavState{};
+    last_time_ = GnssTime::from_gpst_ns(0);
+    last_gnss_velocity_ecef_mps_.setZero();
+    last_leveled_velocity_mps_.setZero();
+    pairs_.clear();
+    last_imu_.reset();
+    yaw_.reset();
+    motion_span_s_ = 0.0;
+}
+
+/**
+ * @brief Attempt stage-1 static leveling from one GNSS epoch and a trailing IMU window.
+ * @param time Physical GNSS epoch.
+ * @param position_ecef_m GNSS/IMU ECEF position seed in metres.
+ * @param velocity_ecef_mps GNSS ECEF velocity seed in m/s.
+ * @param imu_window Chronological IMU samples covering the static detection window.
+ * @return True if a static window was accepted and yaw-zero leveling succeeded.
+ */
+bool TwoStageInsAligner::ingest_static_epoch(
+    GnssTime time,
+    const Eigen::Vector3d& position_ecef_m,
+    const Eigen::Vector3d& velocity_ecef_mps,
+    const std::vector<ins::ImuRateSample>& imu_window) noexcept {
+    if (!policy_valid_ || imu_window.empty()) {
+        return false;
+    }
+    if (phase_ != TwoStageAlignmentPhase::WaitingForStatic) {
+        return true;
+    }
+    if (std::abs(time.difference_seconds(imu_window.back().physical_time)) >
+        policy_.imu_policy.max_dt_s) {
+        return false;
+    }
+    const auto detected = detect_static_window(
+        imu_window, position_ecef_m, velocity_ecef_mps.norm(), policy_.static_policy);
+    if (!detected.is_static) {
+        return false;
+    }
+    const auto aligned = align_coarse_leveling(
+        position_ecef_m, velocity_ecef_mps, detected.mean_accel_mps2, detected.mean_gyro_radps,
+        0.0);
+    if (!aligned) {
+        return false;
+    }
+    Eigen::Vector3d leveled_velocity = Eigen::Vector3d::Zero();
+    if (!ned_horizontal_speed_mps(position_ecef_m, aligned->state.velocity_ecef_mps,
+                                  leveled_velocity)) {
+        return false;
+    }
+    coarse_ = *aligned;
+    open_loop_state_ = aligned->state;
+    last_imu_ = imu_window.back();
+    last_time_ = time;
+    last_gnss_velocity_ecef_mps_ = velocity_ecef_mps;
+    last_leveled_velocity_mps_ = leveled_velocity;
+    pairs_.clear();
+    yaw_.reset();
+    motion_span_s_ = 0.0;
+    phase_ = TwoStageAlignmentPhase::CollectingMotion;
+    return true;
+}
+
+/**
+ * @brief Propagate the leveled open-loop state and accumulate one kinematic yaw pair.
+ * @param time Physical GNSS epoch, strictly after the previous alignment epoch.
+ * @param position_ecef_m GNSS ECEF position in metres.
+ * @param velocity_ecef_mps GNSS ECEF velocity in m/s.
+ * @param imu_cover Chronological IMU samples covering [previous_time, time].
+ * @return True if the epoch was consumed; false on policy, timing or IMU failure.
+ */
+bool TwoStageInsAligner::ingest_motion_epoch(
+    GnssTime time,
+    const Eigen::Vector3d& position_ecef_m,
+    const Eigen::Vector3d& velocity_ecef_mps,
+    const std::vector<ins::ImuRateSample>& imu_cover) noexcept {
+    if (!policy_valid_ || phase_ == TwoStageAlignmentPhase::WaitingForStatic || !last_imu_ ||
+        time <= last_time_ || !position_ecef_m.allFinite() || !velocity_ecef_mps.allFinite()) {
+        return false;
+    }
+    if (phase_ == TwoStageAlignmentPhase::Ready) {
+        return true;
+    }
+
+    if (last_imu_->physical_time < last_time_) {
+        const auto synced =
+            imu_sample_at_time(*last_imu_, last_time_, imu_cover, policy_.imu_policy);
+        if (!synced) {
+            return false;
+        }
+        last_imu_ = *synced;
+    } else if (last_imu_->physical_time > last_time_) {
+        return false;
+    }
+
+    NavState propagated{};
+    ins::ImuRateSample propagated_imu{};
+    if (!propagate_open_loop_to_epoch(
+            open_loop_state_, *last_imu_, time, imu_cover, policy_.imu_policy, propagated,
+            propagated_imu)) {
+        return false;
+    }
+
+    Eigen::Vector3d leveled_velocity = Eigen::Vector3d::Zero();
+    Eigen::Vector3d gnss_velocity_ned = Eigen::Vector3d::Zero();
+    Eigen::Vector3d last_gnss_ned = Eigen::Vector3d::Zero();
+    const auto leveled_speed = ned_horizontal_speed_mps(
+        propagated.position_ecef_m, propagated.velocity_ecef_mps, leveled_velocity);
+    const auto gnss_speed =
+        ned_horizontal_speed_mps(position_ecef_m, velocity_ecef_mps, gnss_velocity_ned);
+    const auto last_gnss_speed = ned_horizontal_speed_mps(
+        position_ecef_m, last_gnss_velocity_ecef_mps_, last_gnss_ned);
+    if (!leveled_speed || !gnss_speed || !last_gnss_speed) {
+        return false;
+    }
+
+    const double dt_s = time.difference_seconds(last_time_);
+    if (!std::isfinite(dt_s) || dt_s <= 0.0) {
+        return false;
+    }
+    motion_span_s_ += dt_s;
+
+    if (*gnss_speed >= policy_.min_horizontal_speed_mps) {
+        KinematicMotionPair pair;
+        pair.delta_v_leveled_mps = leveled_velocity - last_leveled_velocity_mps_;
+        pair.delta_v_ned_mps = gnss_velocity_ned - last_gnss_ned;
+        pairs_.push_back(pair);
+    }
+
+    open_loop_state_ = propagated;
+    last_imu_ = propagated_imu;
+    last_time_ = time;
+    last_gnss_velocity_ecef_mps_ = velocity_ecef_mps;
+    last_leveled_velocity_mps_ = leveled_velocity;
+
+    if (pairs_.size() >= policy_.min_motion_pairs &&
+        motion_span_s_ >= policy_.min_motion_span_s) {
+        const auto yaw =
+            align_kinematic_yaw_from_acceleration(pairs_, policy_.min_horizontal_dv_mps);
+        if (yaw && yaw->coherence >= policy_.min_coherence &&
+            yaw->pairs_used >= policy_.min_motion_pairs) {
+            const auto static_attitude = attitude_with_ned_yaw(
+                coarse_.state.position_ecef_m, coarse_.state.attitude_body_to_ecef, yaw->yaw_rad);
+            const auto current_yaw = ned_yaw_from_attitude(
+                open_loop_state_.position_ecef_m, open_loop_state_.attitude_body_to_ecef);
+            if (!static_attitude || !current_yaw) {
+                return false;
+            }
+            const auto current_attitude = attitude_with_ned_yaw(
+                open_loop_state_.position_ecef_m, open_loop_state_.attitude_body_to_ecef,
+                wrap_pi(*current_yaw + yaw->yaw_rad));
+            if (!current_attitude) {
+                return false;
+            }
+            yaw_ = *yaw;
+            coarse_.state.attitude_body_to_ecef = *static_attitude;
+            coarse_.yaw_rad = yaw->yaw_rad;
+            open_loop_state_.attitude_body_to_ecef = *current_attitude;
+            open_loop_state_.position_ecef_m = position_ecef_m;
+            open_loop_state_.velocity_ecef_mps = velocity_ecef_mps;
+            phase_ = TwoStageAlignmentPhase::Ready;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Return the completed two-stage alignment when kinematic yaw is accepted.
+ * @return Alignment result with yaw-corrected NavState, or nullopt while incomplete.
+ */
+std::optional<TwoStageAlignmentResult> TwoStageInsAligner::result() const noexcept {
+    if (phase_ != TwoStageAlignmentPhase::Ready || !yaw_) {
+        return std::nullopt;
+    }
+    TwoStageAlignmentResult out{};
+    out.coarse = coarse_;
+    out.yaw = *yaw_;
+    out.state = open_loop_state_;
+    out.phase = phase_;
+    return out;
+}
+
+BodyToVehicleMountingCalibrator::BodyToVehicleMountingCalibrator(
+    const BodyToVehicleCalibrationPolicy& policy)
+    : policy_(policy), policy_valid_(valid_body_to_vehicle_calibration_policy(policy)) {}
+
+bool BodyToVehicleMountingCalibrator::valid_policy() const noexcept {
+    return policy_valid_;
+}
+
+/**
+ * @brief Clear retained mounting samples.
+ */
+void BodyToVehicleMountingCalibrator::reset() noexcept {
+    samples_r_b_v_.clear();
+}
+
+std::size_t BodyToVehicleMountingCalibrator::sample_count() const noexcept {
+    return samples_r_b_v_.size();
+}
+
+/**
+ * @brief Offer one straight-drive sample for mounting calibration.
+ * @param state Current INS nominal state.
+ * @param gnss_velocity_ecef_mps GNSS ECEF velocity in m/s.
+ * @param raw_gyro_radps Raw body angular rate in rad/s.
+ * @param raw_accel_mps2 Raw body specific force in m/s^2.
+ * @return True if the sample passed the straight-drive gates and was retained.
+ */
+bool BodyToVehicleMountingCalibrator::add_sample(
+    const NavState& state,
+    const Eigen::Vector3d& gnss_velocity_ecef_mps,
+    const Eigen::Vector3d& raw_gyro_radps,
+    const Eigen::Vector3d& raw_accel_mps2) noexcept {
+    if (!policy_valid_ || !ins::valid_nav_state(state) || !gnss_velocity_ecef_mps.allFinite() ||
+        !raw_gyro_radps.allFinite() || !raw_accel_mps2.allFinite()) {
+        return false;
+    }
+    Eigen::Vector3d velocity_ned = Eigen::Vector3d::Zero();
+    const auto speed =
+        ned_horizontal_speed_mps(state.position_ecef_m, gnss_velocity_ecef_mps, velocity_ned);
+    if (!speed || *speed < policy_.min_horizontal_speed_mps) {
+        return false;
+    }
+
+    Eigen::Matrix3d r_e_n;
+    if (!safe_rotation_ecef_to_ned(state.position_ecef_m, r_e_n)) {
+        return false;
+    }
+    const Eigen::Matrix3d r_b_e = state.attitude_body_to_ecef.normalized().toRotationMatrix();
+    const Eigen::Matrix3d r_b_n = r_e_n * r_b_e;
+    const Eigen::Vector3d omega_b = raw_gyro_radps - state.gyroscope_bias_radps;
+    const Eigen::Vector3d omega_n = r_b_n * omega_b;
+    if (!omega_n.allFinite() || std::abs(omega_n.z()) > policy_.max_abs_yaw_rate_radps) {
+        return false;
+    }
+
+    const auto gravity = ins::wgs84_gravity_ecef(state.position_ecef_m);
+    if (!gravity) {
+        return false;
+    }
+    const Eigen::Vector3d down_n = (r_e_n * gravity->gravity_ecef_mps2).normalized();
+    Eigen::Vector3d forward_n(velocity_ned.x(), velocity_ned.y(), 0.0);
+    if (std::abs(down_n.z()) > 0.5) {
+        forward_n.z() = 0.0;
+    }
+    if (forward_n.norm() < 1e-6) {
+        return false;
+    }
+    forward_n.normalize();
+    Eigen::Vector3d right_n = down_n.cross(forward_n);
+    if (right_n.norm() < 1e-6) {
+        return false;
+    }
+    right_n.normalize();
+    const Eigen::Vector3d down_ortho = forward_n.cross(right_n).normalized();
+
+    Eigen::Matrix3d r_v_n;
+    r_v_n.col(0) = forward_n;
+    r_v_n.col(1) = right_n;
+    r_v_n.col(2) = down_ortho;
+    const Eigen::Matrix3d r_b_v = r_v_n.transpose() * r_b_n;
+
+    const Eigen::Vector3d specific_force_v = r_b_v * raw_accel_mps2;
+    if (!specific_force_v.allFinite() ||
+        std::abs(specific_force_v.y()) > policy_.max_lateral_specific_force_mps2) {
+        return false;
+    }
+    if (!r_b_v.allFinite() || std::abs(r_b_v.determinant() - 1.0) > 1e-6) {
+        return false;
+    }
+    samples_r_b_v_.push_back(r_b_v);
+    return true;
+}
+
+/**
+ * @brief Return the averaged body-to-vehicle rotation when sample count and residual gates pass.
+ * @return Mounting calibration, or nullopt while incomplete or inconsistent.
+ */
+std::optional<BodyToVehicleCalibrationResult> BodyToVehicleMountingCalibrator::result()
+    const noexcept {
+    if (!policy_valid_ || samples_r_b_v_.size() < policy_.min_samples) {
+        return std::nullopt;
+    }
+    const auto mean = average_rotation_matrices(samples_r_b_v_);
+    if (!mean) {
+        return std::nullopt;
+    }
+    double sq_sum = 0.0;
+    for (const auto& sample : samples_r_b_v_) {
+        const Eigen::Matrix3d delta = mean->transpose() * sample;
+        const Eigen::AngleAxisd aa(delta);
+        if (!std::isfinite(aa.angle())) {
+            return std::nullopt;
+        }
+        sq_sum += aa.angle() * aa.angle();
+    }
+    const double rms = std::sqrt(sq_sum / static_cast<double>(samples_r_b_v_.size()));
+    if (!std::isfinite(rms) || rms > policy_.max_residual_rms_rad) {
+        return std::nullopt;
+    }
+    BodyToVehicleCalibrationResult out{};
+    out.body_to_vehicle = canonicalize_quaternion(Eigen::Quaterniond(*mean));
+    out.samples_used = samples_r_b_v_.size();
+    out.residual_rms_rad = rms;
     return out;
 }
 
@@ -1184,6 +1769,8 @@ bool LooselyCoupledEskf::initialize(
     tdcp_clone_.reset();
     last_raw_gyro_radps_.setZero();
     has_last_gyro_ = false;
+    freeze_accelerometer_bias_ = false;
+    freeze_lever_arm_ = false;
     initialized_ = true;
     return true;
 }
@@ -1706,7 +2293,13 @@ EskfUpdateResult LooselyCoupledEskf::apply_measurement_model(
         return out;
     }
 
-    const Eigen::MatrixXd K = llt_eff.solve(PHT.transpose()).transpose();
+    Eigen::MatrixXd K = llt_eff.solve(PHT.transpose()).transpose();
+    if (freeze_accelerometer_bias_) {
+        K.middleRows(12, 3).setZero();
+    }
+    if (freeze_lever_arm_ && policy_.estimate_lever_arm) {
+        K.middleRows(kInsErrorStateDimension, 3).setZero();
+    }
     const Eigen::VectorXd dx = K * model.innovation;
     if (!K.allFinite() || !dx.allFinite()) {
         out.status = EskfUpdateStatus::NumericalFailure;
@@ -1794,6 +2387,106 @@ EskfUpdateResult LooselyCoupledEskf::apply_measurement_model(
         out.injected_lever_arm_error_m = dx.segment<3>(kInsErrorStateDimension);
     }
     return out;
+}
+
+bool LooselyCoupledEskf::accelerometer_bias_frozen() const noexcept {
+    return freeze_accelerometer_bias_;
+}
+
+bool LooselyCoupledEskf::lever_arm_frozen() const noexcept {
+    return freeze_lever_arm_;
+}
+
+/**
+ * @brief Return local-NED heading 1-sigma uncertainty in radians.
+ * @return Yaw standard deviation, or nullopt if the filter is uninitialized or attitude covariance is invalid.
+ */
+std::optional<double> LooselyCoupledEskf::heading_sigma_rad() const noexcept {
+    if (!initialized_) {
+        return std::nullopt;
+    }
+    Eigen::Matrix3d r_e_n;
+    if (!safe_rotation_ecef_to_ned(state_.position_ecef_m, r_e_n)) {
+        return std::nullopt;
+    }
+    const Eigen::Matrix3d r_b_n =
+        r_e_n * state_.attitude_body_to_ecef.normalized().toRotationMatrix();
+    const Eigen::Matrix3d p_theta_b = covariance_.block<3, 3>(6, 6);
+    const Eigen::Matrix3d p_theta_n = r_b_n * p_theta_b * r_b_n.transpose();
+    const double yaw_var = p_theta_n(2, 2);
+    if (!std::isfinite(yaw_var) || yaw_var < 0.0) {
+        return std::nullopt;
+    }
+    return std::sqrt(yaw_var);
+}
+
+/**
+ * @brief Freeze or unfreeze accelerometer-bias injection on subsequent measurement updates.
+ * @param frozen When true, measurement updates leave b_a^b unchanged.
+ */
+void LooselyCoupledEskf::set_accelerometer_bias_frozen(bool frozen) noexcept {
+    freeze_accelerometer_bias_ = frozen;
+}
+
+/**
+ * @brief Freeze or unfreeze online lever-arm injection on subsequent measurement updates.
+ * @param frozen When true, measurement updates leave l^b unchanged.
+ */
+void LooselyCoupledEskf::set_lever_arm_frozen(bool frozen) noexcept {
+    freeze_lever_arm_ = frozen;
+}
+
+/**
+ * @brief Snap body heading to a kinematic yaw and reset the local-NED yaw covariance.
+ * @param yaw_ned_rad Heading around local Down (radians, clockwise from North).
+ * @param yaw_sigma_rad Positive yaw 1-sigma uncertainty in radians after the snap.
+ * @return True if initialized, no TDCP clone is active, and the attitude/covariance reset succeeds.
+ */
+bool LooselyCoupledEskf::apply_heading_alignment(
+    double yaw_ned_rad, double yaw_sigma_rad) noexcept {
+    if (!initialized_ || tdcp_clone_ || !std::isfinite(yaw_ned_rad) ||
+        !std::isfinite(yaw_sigma_rad) || yaw_sigma_rad <= 0.0) {
+        return false;
+    }
+    const auto attitude = attitude_with_ned_yaw(
+        state_.position_ecef_m, state_.attitude_body_to_ecef, yaw_ned_rad);
+    if (!attitude) {
+        return false;
+    }
+    Eigen::Matrix3d r_e_n;
+    if (!safe_rotation_ecef_to_ned(state_.position_ecef_m, r_e_n)) {
+        return false;
+    }
+    const Eigen::Matrix3d r_b_n_old =
+        r_e_n * state_.attitude_body_to_ecef.normalized().toRotationMatrix();
+    const Eigen::Matrix3d p_theta_n =
+        r_b_n_old * covariance_.block<3, 3>(6, 6) * r_b_n_old.transpose();
+    Eigen::Matrix3d p_theta_n_new = Eigen::Matrix3d::Zero();
+    p_theta_n_new(0, 0) = std::max(p_theta_n(0, 0), 1e-8);
+    p_theta_n_new(1, 1) = std::max(p_theta_n(1, 1), 1e-8);
+    p_theta_n_new(2, 2) = yaw_sigma_rad * yaw_sigma_rad;
+
+    NavState next_state = state_;
+    next_state.attitude_body_to_ecef = *attitude;
+    const Eigen::Matrix3d r_b_n_new =
+        r_e_n * next_state.attitude_body_to_ecef.normalized().toRotationMatrix();
+    Eigen::MatrixXd next_covariance = covariance_;
+    next_covariance.block<3, 3>(6, 6) = r_b_n_new.transpose() * p_theta_n_new * r_b_n_new;
+    next_covariance.block(6, 0, 3, 6).setZero();
+    next_covariance.block(0, 6, 6, 3).setZero();
+    const int dim = next_covariance.rows();
+    if (dim > 9) {
+        next_covariance.block(6, 9, 3, dim - 9).setZero();
+        next_covariance.block(9, 6, dim - 9, 3).setZero();
+    }
+    next_covariance = 0.5 * (next_covariance + next_covariance.transpose());
+    const auto diag = inspect_eskf_covariance(next_covariance, 1e-9);
+    if (!diag || !diag->symmetric || !diag->positive_semidefinite) {
+        return false;
+    }
+    state_ = next_state;
+    covariance_ = next_covariance;
+    return true;
 }
 
 }

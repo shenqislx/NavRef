@@ -121,6 +121,50 @@ struct KinematicYawAlignmentResult {
     double coherence{0.0};
 };
 
+enum class TwoStageAlignmentPhase {
+    WaitingForStatic,
+    CollectingMotion,
+    Ready
+};
+
+struct TwoStageAlignmentPolicy {
+    StaticDetectionPolicy static_policy{};
+    ins::ImuIncrementPolicy imu_policy{};
+    /* Minimum GNSS horizontal speed in m/s before a motion pair may be formed. */
+    double min_horizontal_speed_mps{3.0};
+    /* Minimum horizontal velocity-change norm in m/s required to keep a Kabsch pair. */
+    double min_horizontal_dv_mps{0.25};
+    /* Minimum Kabsch coherence in (0, 1] required to accept kinematic yaw. */
+    double min_coherence{0.90};
+    std::size_t min_motion_pairs{4};
+    /* Minimum elapsed motion-collection span in seconds. */
+    double min_motion_span_s{4.0};
+};
+
+struct TwoStageAlignmentResult {
+    CoarseAlignmentResult coarse{};
+    KinematicYawAlignmentResult yaw{};
+    /* Current-epoch state: yaw-corrected attitude with GNSS position and velocity. */
+    NavState state{};
+    TwoStageAlignmentPhase phase{TwoStageAlignmentPhase::WaitingForStatic};
+};
+
+struct BodyToVehicleCalibrationPolicy {
+    double min_horizontal_speed_mps{5.0};
+    double max_abs_yaw_rate_radps{0.08};
+    double max_lateral_specific_force_mps2{0.8};
+    std::size_t min_samples{15};
+    /* Maximum accepted RMS rotation residual of retained mounting samples, in radians. */
+    double max_residual_rms_rad{0.12};
+};
+
+struct BodyToVehicleCalibrationResult {
+    /* Body-to-vehicle rotation R_b^v with vehicle x forward, y right, z down. */
+    Eigen::Quaterniond body_to_vehicle{Eigen::Quaterniond::Identity()};
+    std::size_t samples_used{0};
+    double residual_rms_rad{0.0};
+};
+
 struct GnssPositionMeasurement {
     GnssTime physical_time{GnssTime::from_gpst_ns(0)};
     Eigen::Vector3d position_ecef_m{Eigen::Vector3d::Zero()};
@@ -335,6 +379,140 @@ struct EskfUpdateResult {
     double min_horizontal_dv_mps = 0.3) noexcept;
 
 /**
+ * @brief Validate a two-stage static-then-kinematic yaw alignment policy.
+ * @param policy Static, IMU, speed, excitation and coherence gates.
+ * @return True if nested policies and scalar gates are finite and admissible.
+ */
+[[nodiscard]] bool valid_two_stage_alignment_policy(
+    const TwoStageAlignmentPolicy& policy) noexcept;
+
+/**
+ * @brief Validate a straight-drive body-to-vehicle mounting calibration policy.
+ * @param policy Speed, yaw-rate, sample-count and residual gates.
+ * @return True if all thresholds are finite and admissible.
+ */
+[[nodiscard]] bool valid_body_to_vehicle_calibration_policy(
+    const BodyToVehicleCalibrationPolicy& policy) noexcept;
+
+/**
+ * @brief Rebuild a coarse-leveled ECEF attitude with a new local-NED heading.
+ * @param position_ecef_m ECEF position in metres.
+ * @param current_attitude_body_to_ecef Current body-to-ECEF attitude.
+ * @param yaw_ned_rad Target heading around local Down (radians, clockwise from North).
+ * @return Body-to-ECEF quaternion with the current roll/pitch and the supplied yaw, or nullopt.
+ */
+[[nodiscard]] std::optional<Eigen::Quaterniond> attitude_with_ned_yaw(
+    const Eigen::Vector3d& position_ecef_m,
+    const Eigen::Quaterniond& current_attitude_body_to_ecef,
+    double yaw_ned_rad) noexcept;
+
+/**
+ * @brief Two-stage INS alignment: static leveling, then kinematic Kabsch yaw from IMU/GNSS motion.
+ *
+ * Stage 1 stores a yaw-zero coarse leveling and gyro-bias seed from a detected static window.
+ * Stage 2 open-loop propagates that leveled state and forms Kabsch pairs from leveled IMU and
+ * NED GNSS velocity increments. ESF-ALG is never consulted.
+ */
+class TwoStageInsAligner {
+public:
+    explicit TwoStageInsAligner(const TwoStageAlignmentPolicy& policy = {});
+
+    [[nodiscard]] bool valid_policy() const noexcept;
+    [[nodiscard]] TwoStageAlignmentPhase phase() const noexcept;
+    void reset() noexcept;
+
+    /**
+     * @brief Attempt stage-1 static leveling from one GNSS epoch and a trailing IMU window.
+     * @param time Physical GNSS epoch.
+     * @param position_ecef_m GNSS/IMU ECEF position seed in metres.
+     * @param velocity_ecef_mps GNSS ECEF velocity seed in m/s.
+     * @param imu_window Chronological IMU samples covering the static detection window.
+     * @return True if a static window was accepted and yaw-zero leveling succeeded.
+     */
+    [[nodiscard]] bool ingest_static_epoch(
+        GnssTime time,
+        const Eigen::Vector3d& position_ecef_m,
+        const Eigen::Vector3d& velocity_ecef_mps,
+        const std::vector<ins::ImuRateSample>& imu_window) noexcept;
+
+    /**
+     * @brief Propagate the leveled open-loop state and accumulate one kinematic yaw pair.
+     * @param time Physical GNSS epoch, strictly after the previous alignment epoch.
+     * @param position_ecef_m GNSS ECEF position in metres.
+     * @param velocity_ecef_mps GNSS ECEF velocity in m/s.
+     * @param imu_cover Chronological IMU samples covering [previous_time, time], including a
+     *        sample at or after the static GNSS epoch when the static window ended early.
+     * @return True if the epoch was consumed; false on policy, timing or IMU failure.
+     */
+    [[nodiscard]] bool ingest_motion_epoch(
+        GnssTime time,
+        const Eigen::Vector3d& position_ecef_m,
+        const Eigen::Vector3d& velocity_ecef_mps,
+        const std::vector<ins::ImuRateSample>& imu_cover) noexcept;
+
+    /**
+     * @brief Return the completed two-stage alignment when kinematic yaw is accepted.
+     * @return Alignment result at the completing GNSS epoch, or nullopt while incomplete.
+     */
+    [[nodiscard]] std::optional<TwoStageAlignmentResult> result() const noexcept;
+
+private:
+    TwoStageAlignmentPolicy policy_{};
+    bool policy_valid_{false};
+    TwoStageAlignmentPhase phase_{TwoStageAlignmentPhase::WaitingForStatic};
+    CoarseAlignmentResult coarse_{};
+    NavState open_loop_state_{};
+    GnssTime last_time_{GnssTime::from_gpst_ns(0)};
+    Eigen::Vector3d last_gnss_velocity_ecef_mps_{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d last_leveled_velocity_mps_{Eigen::Vector3d::Zero()};
+    std::vector<KinematicMotionPair> pairs_{};
+    std::optional<ins::ImuRateSample> last_imu_{};
+    std::optional<KinematicYawAlignmentResult> yaw_{};
+    double motion_span_s_{0.0};
+};
+
+/**
+ * @brief Online body-to-vehicle mounting estimator from straight GNSS course and INS attitude.
+ *
+ * Vehicle axes are x forward, y right, z down. Samples are accepted only during sufficiently
+ * fast, low-yaw-rate motion after INS heading is usable. ESF-ALG is never consulted.
+ */
+class BodyToVehicleMountingCalibrator {
+public:
+    explicit BodyToVehicleMountingCalibrator(
+        const BodyToVehicleCalibrationPolicy& policy = {});
+
+    [[nodiscard]] bool valid_policy() const noexcept;
+    void reset() noexcept;
+    [[nodiscard]] std::size_t sample_count() const noexcept;
+
+    /**
+     * @brief Offer one straight-drive sample for mounting calibration.
+     * @param state Current INS nominal state.
+     * @param gnss_velocity_ecef_mps GNSS ECEF velocity in m/s.
+     * @param raw_gyro_radps Raw body angular rate in rad/s.
+     * @param raw_accel_mps2 Raw body specific force in m/s^2.
+     * @return True if the sample passed the straight-drive gates and was retained.
+     */
+    [[nodiscard]] bool add_sample(
+        const NavState& state,
+        const Eigen::Vector3d& gnss_velocity_ecef_mps,
+        const Eigen::Vector3d& raw_gyro_radps,
+        const Eigen::Vector3d& raw_accel_mps2) noexcept;
+
+    /**
+     * @brief Return the averaged body-to-vehicle rotation when sample count and residual gates pass.
+     * @return Mounting calibration, or nullopt while incomplete or inconsistent.
+     */
+    [[nodiscard]] std::optional<BodyToVehicleCalibrationResult> result() const noexcept;
+
+private:
+    BodyToVehicleCalibrationPolicy policy_{};
+    bool policy_valid_{false};
+    std::vector<Eigen::Matrix3d> samples_r_b_v_{};
+};
+
+/**
  * @brief Pure measurement model for ECEF GNSS antenna position updates with rigid lever arm.
  * @param state Nominal ECEF NavState.
  * @param lever_arm_body_m Rigid IMU-to-antenna lever arm in body frame (m).
@@ -489,6 +667,13 @@ public:
     [[nodiscard]] std::optional<Eigen::Matrix3d> lever_arm_covariance() const noexcept;
     [[nodiscard]] std::optional<CovarianceDiagnostics> check_covariance(
         double tolerance = 1e-10) const noexcept;
+    [[nodiscard]] bool accelerometer_bias_frozen() const noexcept;
+    [[nodiscard]] bool lever_arm_frozen() const noexcept;
+    /**
+     * @brief Return local-NED heading 1-sigma uncertainty in radians.
+     * @return Yaw standard deviation, or nullopt if the filter is uninitialized or attitude covariance is invalid.
+     */
+    [[nodiscard]] std::optional<double> heading_sigma_rad() const noexcept;
 
     /**
      * @brief Initialize the filter from a nominal ECEF NavState and local-NED prior uncertainties.
@@ -601,6 +786,27 @@ public:
     [[nodiscard]] EskfUpdateResult update_nhc(const NhcMeasurement& measurement) noexcept;
 
     /**
+     * @brief Freeze or unfreeze accelerometer-bias injection on subsequent measurement updates.
+     * @param frozen When true, measurement updates leave b_a^b unchanged.
+     */
+    void set_accelerometer_bias_frozen(bool frozen) noexcept;
+
+    /**
+     * @brief Freeze or unfreeze online lever-arm injection on subsequent measurement updates.
+     * @param frozen When true, measurement updates leave l^b unchanged.
+     */
+    void set_lever_arm_frozen(bool frozen) noexcept;
+
+    /**
+     * @brief Snap body heading to a kinematic yaw and reset the local-NED yaw covariance.
+     * @param yaw_ned_rad Heading around local Down (radians, clockwise from North).
+     * @param yaw_sigma_rad Positive yaw 1-sigma uncertainty in radians after the snap.
+     * @return True if initialized, no TDCP clone is active, and the attitude/covariance reset succeeds.
+     */
+    [[nodiscard]] bool apply_heading_alignment(
+        double yaw_ned_rad, double yaw_sigma_rad) noexcept;
+
+    /**
      * @brief Execute the unified Joseph-form robust ESKF update and SO(3) right-Jacobian reset.
      * @param model Pure measurement model (innovation, H, R_m) matching active_state_dimension().
      * @param robust Robust weighting and optional chi-squared gating policy.
@@ -621,6 +827,8 @@ private:
     Eigen::MatrixXd covariance_{};
     Eigen::Vector3d last_raw_gyro_radps_{Eigen::Vector3d::Zero()};
     bool has_last_gyro_{false};
+    bool freeze_accelerometer_bias_{false};
+    bool freeze_lever_arm_{false};
 };
 
 }
