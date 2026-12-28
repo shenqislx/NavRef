@@ -1,6 +1,6 @@
 # Configuration and Experiment Protocol
 
-Status: accepted design v0.2. Coding conventions are accepted. Schema v1 and the commands in Phase 0.5 and Phase 1.8b1 are the operational experiment interface. Other keys in this document remain design until a later schema accepts them.
+Status: accepted design v0.3. Coding conventions are accepted. Schema v1 remains the prepare/inspect interface. Schema v2 and `navref solve` are the operational navigation-run interface. Other keys in this document remain design until a later schema accepts them.
 
 ## Purpose
 
@@ -50,9 +50,9 @@ Implemented commands:
 - navref inspect --config FILE: report role, size, and SHA-256. Measurement contents are not decoded.
 - navref prepare --config FILE: write experiment metadata. No solver runs.
 - navref sensor-audit --input FILE --output-dir DIR: export native GNSS/IMU timing diagnostics. See [sensor timing assessment](sensor-timing-assessment.md).
+- navref solve --config FILE: execute one Schema v2 estimation pipeline and write trajectory, quality and provenance outputs.
 
 Design commands:
-- navref solve --config FILE: execute one configured estimation pipeline.
 - navref evaluate --run RUN_DIR --reference REF: evaluate an existing run without altering its estimator outputs. Decoded inspection of coverage, time alignment, and signal counts belongs with this later integration, not with the current inspect command.
 
 Python analysis scripts consume versioned output files. Start with a single CLI and individual commands rather than building a workflow engine. Separate input inspection from solution evaluation. A solve may include smoothing when explicitly configured. Default output directories are unique or explicitly specified; refuse accidental overwrite. Use an in-progress directory or run status and mark complete only after required output files are finalized. Failed runs retain diagnostic logs and a failed manifest, not a misleading successful trajectory.
@@ -129,6 +129,16 @@ Schema v1 keys, the implemented CLI commands, PicoSHA2 input hashing, manifest c
 - Future solve/evaluate, decoded inspection, full schema, globally unique run IDs and full source provenance remain deferred. Tests use synthetic small files, not receiver logs.
 
 Phase 1.1 adds reusable UBX framing independently of experiment inspection. The inspect CLI continues to identify files by hash until decoded inspection is integrated. No format or navigation validity is implied by preparation.
+
+## Phase 2.4 Schema v2 and solve
+
+- Schema v2 requires `schema_version: 2`, `input.rover`, `input.navigation` and `output.directory`. Optional inputs are `input.ionex` and `input.clock_calibration`. Unknown or duplicate keys fail.
+- `gnss.product_mode` accepts `broadcast`. `precise` is rejected until the experiment runner wires session-locked SP3/CLK/Bias-SINEX products.
+- `clock_calibration.mode` is `run` or `load`. Load requires a successful `time_calibration_summary.json` with `PhysicalOffsetCalibrated`.
+- `fusion.mode` is `gnss_only`, `loosely_coupled_eskf` or `loosely_coupled_rts`.
+- `navref solve` refuses an existing output directory, writes `trajectory.csv`, `quality.csv`, `solve_summary.json`, `config.yaml`, `manifest.json` and `run.log`, and marks the manifest `failed` without a success trajectory when the solve cannot complete.
+- Optional `evaluation.reference: nav_pvt` writes `evaluation/comparison.csv` and `evaluation/benchmark_report.md`. NAV-PVT remains an engineering baseline, not independent ground truth.
+- Optional `evaluation.gnss_outage_windows` masks GNSS updates for configured relative-time intervals.
 
 ## Offline product provenance and comparisons
 
