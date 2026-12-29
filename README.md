@@ -4,7 +4,7 @@
 
 NavRef aims to generate ground-truth-grade reference trajectories from native GNSS and inertial measurements recorded by the u-blox ZED-F9K module, using off-receiver sensor fusion, carrier-phase positioning, and offline smoothing.
 
-Phase 0, Phase 1, and Phase 2 through the offline RTS smoother are implemented in the library. The libraries decode mixed UBX/NMEA and multi-constellation RINEX/IONEX/SP3/CLK/Bias-SINEX inputs, solve multi-constellation (`GPS + Galileo + BeiDou`) code SPP, Huber-IRLS Doppler velocity, and nonlinear Time-Differenced Carrier Phase (TDCP) displacement, track IMU-to-GNSS relative clock rate via `ChronosClockTracker`, and calibrate physical IMU-to-GNSS time offset via a 21-state Delayed-State TDCP-ESKF (`calibrate_tdcp_time_offset`). Native ECEF strapdown mechanization, a loosely coupled GNSS/INS ESKF with two-stage yaw alignment and body-to-vehicle mounting calibration, and a fixed-interval manifold RTS smoother are available as library entry points. Experiment CLI commands prepare runs, run native timing audits (`sensor-audit`), execute bounded-memory long-duration clock diagnostics (`clock-assess`), and calibrate time (`calibrate-time`). Tight coupling, ambiguity resolution, trajectory export, and a navigation `solve` CLI command remain later work. Reference trajectory accuracy must be validated against an independent reference system before a result can be treated as ground truth.
+Phase 0, Phase 1, and Phase 2 through the Schema v2 `navref solve` runner are implemented. The Dec 18 benchmark suite remains. The libraries decode mixed UBX/NMEA and multi-constellation RINEX/IONEX/SP3/CLK/Bias-SINEX inputs, solve multi-constellation (`GPS + Galileo + BeiDou`) code SPP, Huber-IRLS Doppler velocity, and nonlinear Time-Differenced Carrier Phase (TDCP) displacement, track IMU-to-GNSS relative clock rate via `ChronosClockTracker`, and calibrate physical IMU-to-GNSS time offset via a 21-state Delayed-State TDCP-ESKF (`calibrate_tdcp_time_offset`). Native ECEF strapdown mechanization, a loosely coupled GNSS/INS ESKF with two-stage yaw alignment and body-to-vehicle mounting calibration, and a fixed-interval manifold RTS smoother are available as library entry points and through `navref solve`. Experiment CLI commands prepare runs, run native timing audits (`sensor-audit`), execute bounded-memory long-duration clock diagnostics (`clock-assess`), calibrate time (`calibrate-time`), and execute a configured solve. Tight coupling and ambiguity resolution remain later work. Reference trajectory accuracy must be validated against an independent reference system before a result can be treated as ground truth.
 
 ## Programming language and tooling
 
@@ -13,7 +13,7 @@ Phase 0, Phase 1, and Phase 2 through the offline RTS smoother are implemented i
 - Build: CMake and CMakePresets. Pin dependency versions through FetchContent to ensure consistent dependencies on WSL and macOS. Common dependencies include Eigen, fmt, CLI11, yaml-cpp, nlohmann/json, and GoogleTest.
 - Math:
   - Eigen 3.4: use fixed-size matrices for the 15–21 dimensional INS error-state blocks and dynamic matrices for blocks whose size varies with satellite count or ambiguity states.
-  - Attitude representation and error: in-house SO(3) primitives using Eigen Hamilton quaternions. Native ECEF INS mechanization, the loosely coupled ESKF, and the manifold RTS smoother are implemented; remaining Phase 2 work is the `solve` CLI and real-data benchmark suite in [Phase 2 INS design](docs/phase2-ins-design.md).
+  - Attitude representation and error: in-house SO(3) primitives using Eigen Hamilton quaternions. Native ECEF INS mechanization, the loosely coupled ESKF, the manifold RTS smoother, and the Schema v2 `navref solve` runner are implemented; remaining Phase 2 work is the real-data benchmark suite in [Phase 2 INS design](docs/phase2-ins-design.md).
   - Integer ambiguity resolution: refer to the mLAMBDA implementation in RTKLIB. It is not implemented in this tree.
   - Ceres Solver or GTSAM: candidates for batch smoothing and factor graph optimization.
 - Python: NumPy, SciPy, and Matplotlib for validation, visualization, and comparison against reference solutions.
@@ -46,14 +46,15 @@ Static libraries:
 
 ## Command line
 
-`navref` exposes help, version, `validate`, `inspect`, `prepare`, `sensor-audit`, `clock-assess`, and `calibrate-time`.
+`navref` exposes help, version, `validate`, `inspect`, `prepare`, `sensor-audit`, `clock-assess`, `calibrate-time`, and `solve`.
 
 - `validate` checks the schema and that configured inputs exist and are readable. `inspect` reports role, size, and SHA-256. `prepare` creates a new output directory with `config.yaml`, `manifest.json`, and `run.log`. Status `prepared` means metadata only. These three commands leave the file bytes undecoded and do not call the solvers.
 - `sensor-audit` decodes one mixed UBX/NMEA recording into native GNSS and IMU timing diagnostics (including `NAV-CLOCK`, `NMEA` RMC/GGA, and receiver configuration exports). See [sensor timing assessment](docs/sensor-timing-assessment.md).
 - `clock-assess` runs bounded-memory long-duration clock diagnostics (e.g., 24 h multi-GB logs), exporting native counter segments, per-axis MEAS sequence stats, file-order rate windows, frozen-training/held-out uptime fits, and optional timebase CSVs without asserting absolute sensor synchronization.
 - `calibrate-time` executes the end-to-end Phase 1.8 (`G+E+C` `ReceiverLocalTag` SPP + Huber-IRLS TDCP) + Phase 1.9b (`ChronosClockTracker`) + Phase 1.9c (21-state Delayed-State TDCP-ESKF) dynamic physical time-offset calibration from a UBX log and RINEX navigation file, supporting both wire-order (`--anchor-mode wire`) and `ESF-MEAS.calibTtag`/`NAV-STATUS.msss` latency-de-embedded (`--anchor-mode calib-tag`) anchor modes and exporting `time_calibration_summary.json` plus profile/residual/anchor CSVs.
+- `solve` executes a Schema v2 configured pipeline: broadcast SPP/Doppler/TDCP, optional loosely coupled ESKF, optional RTS smoothing, trajectory/quality export, and an optional NAV-PVT engineering comparison. Precise product mode is rejected until a later schema wires SP3/CLK/Bias-SINEX into the experiment runner.
 
-Library entry points `solve_pseudorange_position_epoch`, `solve_doppler_velocity_epoch`, `solve_position_velocity_epoch`, `solve_tdcp_displacement`, `ChronosClockTracker`, and `calibrate_tdcp_time_offset` are covered by unit tests and validated offline on real F9K road tests (see [Issue #30](https://github.com/shenqislx/NavRef/issues/30)). The experiment CLI does not yet expose `solve`.
+Library entry points `solve_pseudorange_position_epoch`, `solve_doppler_velocity_epoch`, `solve_position_velocity_epoch`, `solve_tdcp_displacement`, `ChronosClockTracker`, and `calibrate_tdcp_time_offset` are covered by unit tests and validated offline on real F9K road tests (see [Issue #30](https://github.com/shenqislx/NavRef/issues/30)).
 
 ## Implemented through Phase 1.9c
 
@@ -102,7 +103,7 @@ Offline post-processing and backward RTS smoothing
 Reference trajectory, quality metrics, and analysis
 ```
 
-This is the intended offline pipeline. The current tree implements decoding, product models, multi-constellation single-epoch SPP/Doppler/TDCP, clock tracking, dynamic time-offset calibration, native ECEF INS mechanization, loosely coupled ESKF, and offline RTS smoothing. The `navref solve` CLI and Schema v2 benchmark suite remain the next experiment integration step ([Phase 2 INS design](docs/phase2-ins-design.md)).
+This is the intended offline pipeline. The current tree implements decoding, product models, multi-constellation single-epoch SPP/Doppler/TDCP, clock tracking, dynamic time-offset calibration, native ECEF INS mechanization, loosely coupled ESKF, offline RTS smoothing, and the Schema v2 `navref solve` runner. The Dec 18 benchmark suite remains ([Phase 2 INS design](docs/phase2-ins-design.md)).
 
 ## Rules
 
@@ -119,7 +120,7 @@ This is the intended offline pipeline. The current tree implements decoding, pro
 Phase 1 remaining hygiene / optional extensions:
 
 - [x] Harden RINEX 3.05 reader for non-binary unhealthy BeiDou health codes (`SatH1 > 1`) and real-time Galileo unknown `t_tm` sentinels (`9.999e8`), plus CLI `calibrate-time` subcommand and `ESF-MEAS.calibTtag`/`NAV-STATUS.msss` stream-latency de-embedding.
-- [ ] Schema v2 and CLI for session-locked Broadcast/Precise runs (`solve` and trajectory/quality export).
+- [x] Schema v2 and CLI for session-locked Broadcast runs (`solve` and trajectory/quality export). Precise product mode and the Dec 18 benchmark suite remain.
 - [ ] Decoded `inspect` and dataset timeline. File identification today is hash and size.
 - [ ] ANTEX, satellite attitude, antenna phase-center variation, wind-up, and receiver antenna calibration.
 - [x] GPS Klobuchar ionosphere model and RINEX GPSA/GPSB coefficient parsing.
@@ -132,6 +133,7 @@ Phase 2 and later (see [Phase 2 INS design](docs/phase2-ins-design.md)):
 - [x] Phase 2.1: Native ECEF strapdown INS mechanization (coning/sculling + WGS-84 gravity) and 15-state error-state propagation model.
 - [x] Phase 2.2: Loosely coupled GNSS/INS ESKF (SPP + Doppler + Delayed-State TDCP + ZUPT/NHC) and real-data benchmark against F9K RTK/DR.
 - [x] Phase 2.3: Offline backward RTS smoother (`Mnemosyne` history + `Penelope` smoother).
+- [ ] Phase 2.4: Schema v2 `navref solve` CLI is present; Dec 18 benchmark gates remain.
 - [ ] Phase 3: Tightly coupled GNSS/INS integration (pseudorange, Doppler, and carrier-phase differences).
 - [ ] Phase 4: Differential GNSS and RTK, including carrier-phase ambiguity resolution.
 - [ ] Phase 6: Batch estimation / factor graph optimization.
@@ -139,7 +141,7 @@ Phase 2 and later (see [Phase 2 INS design](docs/phase2-ins-design.md)):
 
 ## Design documentation
 
-- [Software architecture](docs/architecture.md) (v0.9)
+- [Software architecture](docs/architecture.md) (v0.11)
 - [Phase 2 INS & loosely coupled ESKF/RTS design](docs/phase2-ins-design.md)
 - [RAW-based native time-domain INS direction](docs/native-ins-design.md)
 - [Data pipeline and time synchronization](docs/data-pipeline.md)

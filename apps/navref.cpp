@@ -4,6 +4,7 @@
 #include "navref/experiment/sensor_audit.hpp"
 #include "navref/experiment/clock_assessment.hpp"
 #include "navref/experiment/time_calibration.hpp"
+#include "navref/experiment/solve.hpp"
 #include <fstream>
 #include <stdexcept>
 
@@ -15,14 +16,14 @@
 #include <string>
 
 /**
- * @brief Run the infrastructure CLI without claiming navigation estimation.
+ * @brief Run the NavRef command-line interface.
  * @param argc Number of command-line arguments.
  * @param argv Command-line argument vector.
  * @return Zero on success, nonzero on argument, input or execution failure.
  */
 int main(int argc, char** argv) {
     using namespace navref::experiment;
-    CLI::App app{"Offline GNSS/INS reference navigation (infrastructure only)"};
+    CLI::App app{"Offline GNSS/INS reference navigation"};
     app.set_version_flag("--version", [] { return fmt::format("NavRef {}", navref::version()); });
     app.require_subcommand(0, 1);
 
@@ -76,6 +77,14 @@ int main(int argc, char** argv) {
     calibrate->add_option("--bootstrap-samples",cal_bootstrap,"Stationary 5 s block-bootstrap sample count");
     auto* cal_eval_start_opt=calibrate->add_option("--eval-start-s",cal_eval_start,"Optional evaluation window start relative to first SPP epoch (s)");
     auto* cal_eval_end_opt=calibrate->add_option("--eval-end-s",cal_eval_end,"Optional evaluation window end relative to first SPP epoch (s)");
+
+    std::string solve_path;
+    std::string solve_output_override;
+    std::string solve_log_override;
+    auto* solve = app.add_subcommand("solve", "Run a Schema v2 GNSS/INS solve and write a trajectory");
+    solve->add_option("--config", solve_path)->required();
+    auto* solve_output_option = solve->add_option("--output-dir", solve_output_override);
+    auto* solve_log_option = solve->add_option("--log-level", solve_log_override);
 
     CLI11_PARSE(app, argc, argv);
     try {
@@ -225,6 +234,24 @@ int main(int argc, char** argv) {
                 return 0;
             }
             return 2;
+        } else if (*solve) {
+            ConfigOverrides overrides;
+            if (solve_output_option->count()) {
+                overrides.output_directory = std::filesystem::path(solve_output_override);
+            }
+            if (solve_log_option->count()) {
+                overrides.log_level = parse_log_level(solve_log_override);
+            }
+            const auto config = load_solve_config(solve_path, overrides);
+            const auto result = solve_experiment(config);
+            fmt::print("Solve status={} fusion={} RAWX={} SPP={}/{} trajectory={} sha256={}\n",
+                       solve_status_name(result.status),
+                       fusion_solve_mode_name(config.fusion_mode),
+                       result.rawx_epochs, result.spp_solved_epochs, result.spp_failed_epochs,
+                       result.trajectory_epochs, result.trajectory_sha256);
+            if (result.status != SolveStatus::Success) {
+                return 2;
+            }
         } else {
             fmt::print("{}", app.help());
         }

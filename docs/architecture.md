@@ -1,6 +1,6 @@
 # NavRef Software Architecture
 
-Status: accepted architecture (v0.10). Phase 0, Phase 1, and Phase 2 through the offline RTS smoother are implemented as described below. Phase 2.4 and Phases 3–7 remain design.
+Status: accepted architecture (v0.11). Phase 0, Phase 1, Phase 2.0–2.3, and the Schema v2 `navref solve` runner are implemented as described below. Phase 2.4 benchmark gates and Phases 3–7 remain.
 
 ## Purpose
 
@@ -55,7 +55,7 @@ NavRef/
   CMakePresets.json
 ```
 
-`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_ins` holds native ECEF mechanization and the 15-state error model. `navref_fusion` holds the multi-constellation (`G+E+C`) single-epoch SPP, Huber-IRLS Doppler, sequential position/velocity, nonlinear TDCP displacement, 21-state Delayed-State TDCP-ESKF dynamic time-offset calibrator, loosely coupled GNSS/INS ESKF with two-stage yaw and mounting calibration, and offline manifold RTS smoother. `navref_experiment` holds configuration, manifests, `sensor-audit`, and bounded-memory `clock-assess`. Quality classification and the `navref solve` CLI remain later work ([Phase 2 INS design](phase2-ins-design.md)).
+`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_ins` holds native ECEF mechanization and the 15-state error model. `navref_fusion` holds the multi-constellation (`G+E+C`) single-epoch SPP, Huber-IRLS Doppler, sequential position/velocity, nonlinear TDCP displacement, 21-state Delayed-State TDCP-ESKF dynamic time-offset calibrator, loosely coupled GNSS/INS ESKF with two-stage yaw and mounting calibration, and offline manifold RTS smoother. `navref_experiment` holds configuration, manifests, `sensor-audit`, bounded-memory `clock-assess`, time calibration, and the Schema v2 `solve` runner. Quality classification against an independent reference remains later work ([Phase 2 INS design](phase2-ins-design.md)).
 
 ## Common data types
 
@@ -135,7 +135,7 @@ Phase 1 includes the following ordered workstreams after the broadcast observati
 - 1.9b: `ChronosClockTracker` two-state bias-drift KF with optional linear thermal feedforward, `BiasOnly` reset, multi-anchor averaging, and explicit `ClockSyncStatus`.
 - 1.9c: 21-state Delayed-State (Stochastic-Cloning) TDCP-ESKF dynamic time-offset calibrator (`calibrate_tdcp_time_offset`) with everywhere-$C^\infty$ Student-t / Smooth Pseudo-Huber profile likelihood and 5 s block-bootstrap.
 
-Phase 0, Phase 1, and Phase 2 through 2.3 are in the tree. Independent cross-day validation exists for the time-offset calibrator on two real ZED-F9K dynamic road tests (Dec 15 and Dec 18, 2026; [Issue #30](https://github.com/shenqislx/NavRef/issues/30)). Remaining Phase 1 hygiene items (`solve` CLI, ANTEX) and Phase 2.4–7 work are tracked in [Phase 2 INS design](phase2-ins-design.md).
+Phase 0, Phase 1, Phase 2.0–2.3, and the Schema v2 solve runner are in the tree. Independent cross-day validation exists for the time-offset calibrator on two real ZED-F9K dynamic road tests (Dec 15 and Dec 18, 2026; [Issue #30](https://github.com/shenqislx/NavRef/issues/30)). Remaining Phase 1 hygiene items (ANTEX), Phase 2.4 benchmark gates, and Phase 3–7 work are tracked in [Phase 2 INS design](phase2-ins-design.md).
 
 Phase 1.5.3a implements native orbit/clock input and interpolation; 1.5.3b adds GPS Bias-SINEX and code bias resolution against an explicitly bound IF clock datum. Phase 1.5.3c1 shares the physical geometry/observation equations between the existing broadcast API and a native precise adapter; it requires explicit compatible frame, orbit reference, clock datum and periodic relativity convention. CoM-to-signal-APC offset and offset rate are supplied by an external calibrated antenna/attitude evaluator; no ANTEX reader or satellite attitude model is implemented yet. Phase 1.5.3c2 adds an owning per-receiver epoch product selector, frozen local model plans, partial observation coverage checks and same-mode outage/continuity diagnostics. This is a model-layer selector, not an estimator or experiment/CLI adapter. Provide exactly two user-facing product modes: Broadcast (LNAV-first with CNAV TGD/ISC metadata) and Precise Orbit & Clock (SP3 + CLK + compatible OSB/DCB). Choose one mode and compatible datum before estimator initialization and keep it for the entire processing session. Missing coverage excludes affected rows; no epoch plan is produced only if no usable rows remain. A later epoch may resume only the same mode. A different mode requires a separate estimator session. Do not substitute or mix incompatible products. See GNSS conventions and experiment protocol.
 

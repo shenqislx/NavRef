@@ -38,14 +38,61 @@ Json build_identity() {
  * @return JSON object (also valid YAML 1.2).
  */
 Json effective_config(const ExperimentConfig& config) {
-    return {{"schema_version", config.schema_version},
-            {"input", {{"rover", config.rover.string()}, {"navigation", config.navigation.string()}}},
-            {"gnss", {{"systems", Json::array({"GPS"})}, {"signals", Json::array({"GPS_L1_CA"})},
-                      {"observations", Json::array({"pseudorange", "doppler"})},
-                      {"elevation_mask_deg", config.elevation_mask_deg}}},
-            {"estimator", {{"mode", "spp"}, {"backend", "wls"}}},
-            {"output", {{"directory", config.output_directory.string()}, {"reference_point", "antenna"},
-                        {"log_level", log_level_name(config.log_level)}}}};
+    Json input{{"rover", config.rover.string()}, {"navigation", config.navigation.string()}};
+    if (config.ionex) {
+        input["ionex"] = config.ionex->string();
+    }
+    if (config.clock_calibration) {
+        input["clock_calibration"] = config.clock_calibration->string();
+    }
+    Json value{{"schema_version", config.schema_version},
+               {"input", input},
+               {"output", {{"directory", config.output_directory.string()},
+                           {"reference_point", "antenna"},
+                           {"log_level", log_level_name(config.log_level)}}}};
+    if (config.schema_version == 1) {
+        value["gnss"] = {{"systems", Json::array({"GPS"})},
+                         {"signals", Json::array({"GPS_L1_CA"})},
+                         {"observations", Json::array({"pseudorange", "doppler"})},
+                         {"elevation_mask_deg", config.elevation_mask_deg}};
+        value["estimator"] = {{"mode", "spp"}, {"backend", "wls"}};
+        return value;
+    }
+    Json windows = Json::array();
+    for (const auto& window : config.gnss_outage_windows) {
+        windows.push_back({{"start_rel_s", window.start_rel_s}, {"duration_s", window.duration_s}});
+    }
+    Json gnss{{"product_mode", product_mode_name(config.product_mode)},
+              {"elevation_mask_deg", config.elevation_mask_deg},
+              {"ionosphere", ionosphere_model_name(config.ionosphere)},
+              {"weather",
+               {{"pressure_hpa", config.weather.pressure_hpa},
+                {"temperature_k", config.weather.temperature_k},
+                {"relative_humidity", config.weather.relative_humidity}}},
+              {"enable_huber", config.enable_huber},
+              {"enable_raim", config.enable_raim},
+              {"max_pdop", config.max_pdop},
+              {"max_residual_rms_m", config.max_residual_rms_m},
+              {"min_degrees_of_freedom", config.min_degrees_of_freedom},
+              {"reception_time", config.physical_gpst ? "physical_gpst" : "receiver_local_tag"},
+              {"receiver_id", config.receiver_id}};
+    if (config.gps_minus_utc_s) {
+        gnss["gps_minus_utc_s"] = *config.gps_minus_utc_s;
+    }
+    value["gnss"] = gnss;
+    value["clock_calibration"] = {{"mode", clock_calibration_mode_name(config.clock_mode)}};
+    value["ins"] = {{"accel_noise_mps2_per_sqrt_hz", config.ins_noise.accel_noise_mps2_per_sqrt_hz},
+                    {"gyro_noise_radps_per_sqrt_hz", config.ins_noise.gyro_noise_radps_per_sqrt_hz},
+                    {"gyro_bias_rw_radps_per_sqrt_s", config.ins_noise.gyro_bias_rw_radps_per_sqrt_s},
+                    {"accel_bias_rw_mps2_per_sqrt_s",
+                     config.ins_noise.accel_bias_rw_mps2_per_sqrt_s},
+                    {"estimate_lever_arm", config.estimate_lever_arm},
+                    {"two_stage_alignment", config.two_stage_alignment},
+                    {"enable_nhc", config.enable_nhc}};
+    value["fusion"] = {{"mode", fusion_solve_mode_name(config.fusion_mode)}};
+    value["evaluation"] = {{"reference", evaluation_reference_name(config.evaluation_reference)},
+                           {"gnss_outage_windows", windows}};
+    return value;
 }
 
 /**
@@ -136,8 +183,15 @@ InputIdentity identify_input(std::string role, std::string format,
  */
 std::vector<InputIdentity> inspect_inputs(const ExperimentConfig& config) {
     validate_inputs(config);
-    return {identify_input("rover", "UBX", config.rover),
-            identify_input("navigation", "RINEX_NAV", config.navigation)};
+    std::vector<InputIdentity> inputs{identify_input("rover", "UBX", config.rover),
+                                      identify_input("navigation", "RINEX_NAV", config.navigation)};
+    if (config.ionex) {
+        inputs.push_back(identify_input("ionex", "IONEX", *config.ionex));
+    }
+    if (config.clock_calibration) {
+        inputs.push_back(identify_input("clock_calibration", "JSON", *config.clock_calibration));
+    }
+    return inputs;
 }
 
 /**

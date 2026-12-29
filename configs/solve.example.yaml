@@ -1,0 +1,35 @@
+schema_version: 2
+input:
+  rover: ../data/rover.ubx
+  navigation: ../data/brdc.rnx
+  ionex: ../data/gim.inx
+gnss:
+  product_mode: broadcast
+  elevation_mask_deg: 10
+  ionosphere: gim
+  gps_minus_utc_s: 18
+  weather:
+    pressure_hpa: 1013.25
+    temperature_k: 288.15
+    relative_humidity: 0.50
+  enable_huber: true
+  enable_raim: true
+  max_pdop: 6
+  max_residual_rms_m: 8
+  min_degrees_of_freedom: 3
+  reception_time: physical_gpst
+  receiver_id: f9k
+clock_calibration:
+  mode: run
+ins:
+  estimate_lever_arm: true
+  two_stage_alignment: true
+  enable_nhc: true
+fusion:
+  mode: loosely_coupled_rts
+output:
+  directory: ../results/solve_baseline
+  reference_point: antenna
+  log_level: info
+evaluation:
+  reference: nav_pvt
