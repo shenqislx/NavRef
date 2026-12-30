@@ -1,0 +1,95 @@
+{
+  "suite_id": "dec18_261218",
+  "dataset": {
+    "name": "261218_dynamic",
+    "rover_sha256": "ce26163726291425331b7078d8e5d139198a3ed345d99bc0c05d6f95c287d831",
+    "navigation_sha256": "4bd2d40dafb5d1c25691a8a144ad69cb4b5d15114f878ba302317b735bc8ad2c",
+    "ionex_sha256": "8940aa2b4d5198d1eac1c981a38f2e34a0b6260f14c0402ec78478ffc6a9a11f",
+    "session_utc": "2026-12-18 07:31:44-07:55:26",
+    "first_rawx_tow_s": 459129.001
+  },
+  "solve": {
+    "elevation_mask_deg": 10,
+    "ionosphere": "gim",
+    "gps_minus_utc_s": 18,
+    "weather": {
+      "pressure_hpa": 1022.0,
+      "temperature_k": 281.15,
+      "relative_humidity": 0.65
+    },
+    "enable_huber": true,
+    "enable_raim": true,
+    "max_pdop": 6,
+    "max_residual_rms_m": 8,
+    "min_degrees_of_freedom": 3,
+    "reception_time": "physical_gpst",
+    "receiver_id": "f9k",
+    "estimate_lever_arm": true,
+    "two_stage_alignment": true
+  },
+  "evaluation": {
+    "rtk_min_t_rel_s": 10.0,
+    "pvt_glitch_t_rel_s": [316.0, 318.0],
+    "segments": {
+      "static": {"start_rel_s": 10.0, "end_rel_s": 300.0, "carr_soln": 2},
+      "departure": {"start_rel_s": 300.0, "end_rel_s": 400.0, "carr_soln": 2},
+      "drive": {"start_rel_s": 500.0, "end_rel_s": 1310.0, "carr_soln": 2},
+      "garage": {"start_rel_s": 1331.0, "end_rel_s": 1416.0, "fix_type": 1}
+    },
+    "outage_windows": [
+      {"id": "outage_30", "start_rel_s": 740.0, "duration_s": 30.0},
+      {"id": "outage_60", "start_rel_s": 715.0, "duration_s": 60.0},
+      {"id": "outage_120", "start_rel_s": 705.0, "duration_s": 120.0}
+    ]
+  },
+  "ablation": [
+    {
+      "id": "gnss_only",
+      "fusion_mode": "gnss_only",
+      "enable_tdcp": false,
+      "enable_zupt": false,
+      "enable_zaru": false,
+      "enable_nhc": false
+    },
+    {
+      "id": "eskf",
+      "fusion_mode": "loosely_coupled_eskf",
+      "enable_tdcp": false,
+      "enable_zupt": false,
+      "enable_zaru": false,
+      "enable_nhc": false
+    },
+    {
+      "id": "eskf_tdcp",
+      "fusion_mode": "loosely_coupled_eskf",
+      "enable_tdcp": true,
+      "enable_zupt": false,
+      "enable_zaru": false,
+      "enable_nhc": false
+    },
+    {
+      "id": "eskf_tdcp_zupt",
+      "fusion_mode": "loosely_coupled_eskf",
+      "enable_tdcp": true,
+      "enable_zupt": true,
+      "enable_zaru": true,
+      "enable_nhc": false
+    },
+    {
+      "id": "eskf_full",
+      "fusion_mode": "loosely_coupled_eskf",
+      "enable_tdcp": true,
+      "enable_zupt": true,
+      "enable_zaru": true,
+      "enable_nhc": true
+    },
+    {
+      "id": "rts_full",
+      "fusion_mode": "loosely_coupled_rts",
+      "enable_tdcp": true,
+      "enable_zupt": true,
+      "enable_zaru": true,
+      "enable_nhc": true
+    }
+  ]
+}

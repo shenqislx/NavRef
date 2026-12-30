@@ -63,6 +63,9 @@ struct ExperimentConfig {
     bool estimate_lever_arm{true};
     bool two_stage_alignment{true};
     bool enable_nhc{true};
+    bool enable_tdcp{true};
+    bool enable_zupt{true};
+    bool enable_zaru{true};
     FusionSolveMode fusion_mode{FusionSolveMode::LooselyCoupledRts};
     EvaluationReference evaluation_reference{EvaluationReference::None};
     std::vector<GnssOutageWindow> gnss_outage_windows;
@@ -86,6 +89,9 @@ struct SolveConfig {
     bool estimate_lever_arm{true};
     bool two_stage_alignment{true};
     bool enable_nhc{true};
+    bool enable_tdcp{true};
+    bool enable_zupt{true};
+    bool enable_zaru{true};
     FusionSolveMode fusion_mode{FusionSolveMode::LooselyCoupledRts};
     EvaluationReference evaluation_reference{EvaluationReference::None};
     std::vector<GnssOutageWindow> gnss_outage_windows;

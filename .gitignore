@@ -3,6 +3,7 @@
 /build-*/
 /cmake-build-*/
 /out/
+/output/
 /install/
 CMakeUserPresets.json
 CMakeCache.txt

@@ -136,9 +136,12 @@ Phase 1.1 adds reusable UBX framing independently of experiment inspection. The 
 - `gnss.product_mode` accepts `broadcast`. `precise` is rejected until the experiment runner wires session-locked SP3/CLK/Bias-SINEX products.
 - `clock_calibration.mode` is `run` or `load`. Load requires a successful `time_calibration_summary.json` with `PhysicalOffsetCalibrated`.
 - `fusion.mode` is `gnss_only`, `loosely_coupled_eskf` or `loosely_coupled_rts`.
+- Optional `fusion.enable_tdcp`, `fusion.enable_zupt` and `fusion.enable_zaru` default to true and support feature ablation. `ins.enable_nhc` remains the NHC switch.
 - `navref solve` refuses an existing output directory, writes `trajectory.csv`, `quality.csv`, `solve_summary.json`, `config.yaml`, `manifest.json` and `run.log`, and marks the manifest `failed` without a success trajectory when the solve cannot complete.
-- Optional `evaluation.reference: nav_pvt` writes `evaluation/comparison.csv` and `evaluation/benchmark_report.md`. NAV-PVT remains an engineering baseline, not independent ground truth.
+- Optional `evaluation.reference: nav_pvt` writes `evaluation/comparison.csv` and `evaluation/benchmark_report.md`. RTS runs also write `evaluation/forward_comparison.csv`. Comparison rows keep the original columns and append `t_rel_s` and `heading_err_deg`. NAV-PVT remains an engineering baseline, not independent ground truth.
 - Optional `evaluation.gnss_outage_windows` masks GNSS updates for configured relative-time intervals.
+- The Dec 18 ablation and outage suite is documented in [Dec 18 benchmark suite](dec18-benchmark.md).
+- `tools/run_ablation.py` runs the same feature ladder on a new UBX log. It is not bound to the Dec 18 hashes. INS cases load one shared `calibrate-time` result.
 
 ## Offline product provenance and comparisons
 
