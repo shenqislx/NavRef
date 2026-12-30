@@ -51,3 +51,5 @@ jobs:
       - run: python3 -m venv .venv && .venv/bin/pip install -r tools/requirements-clock-analysis.txt
       - run: .venv/bin/python -m unittest discover -s tests/tools -p 'test_*clock*.py'
       - run: .venv/bin/python -m unittest discover -s tests/tools -p test_receiver_timebase.py
+      - run: .venv/bin/python -m unittest discover -s tests/tools -p test_dec18_benchmark.py
+      - run: .venv/bin/python -m unittest discover -s tests/tools -p test_ablation.py

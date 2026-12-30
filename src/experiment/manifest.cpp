@@ -89,7 +89,10 @@ Json effective_config(const ExperimentConfig& config) {
                     {"estimate_lever_arm", config.estimate_lever_arm},
                     {"two_stage_alignment", config.two_stage_alignment},
                     {"enable_nhc", config.enable_nhc}};
-    value["fusion"] = {{"mode", fusion_solve_mode_name(config.fusion_mode)}};
+    value["fusion"] = {{"mode", fusion_solve_mode_name(config.fusion_mode)},
+                       {"enable_tdcp", config.enable_tdcp},
+                       {"enable_zupt", config.enable_zupt},
+                       {"enable_zaru", config.enable_zaru}};
     value["evaluation"] = {{"reference", evaluation_reference_name(config.evaluation_reference)},
                            {"gnss_outage_windows", windows}};
     return value;

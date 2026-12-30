@@ -591,7 +591,11 @@ Json effective_solve_config(const SolveConfig& config) {
               {"estimate_lever_arm", config.estimate_lever_arm},
               {"two_stage_alignment", config.two_stage_alignment},
               {"enable_nhc", config.enable_nhc}}},
-            {"fusion", {{"mode", fusion_solve_mode_name(config.fusion_mode)}}},
+            {"fusion",
+             {{"mode", fusion_solve_mode_name(config.fusion_mode)},
+              {"enable_tdcp", config.enable_tdcp},
+              {"enable_zupt", config.enable_zupt},
+              {"enable_zaru", config.enable_zaru}}},
             {"output",
              {{"directory", config.experiment.output_directory.string()},
               {"reference_point", "antenna"},
@@ -654,16 +658,18 @@ void write_trajectory_files(const std::filesystem::path& directory,
  * @param directory Run directory.
  * @param rows Trajectory epochs.
  * @param pvt NAV-PVT engineering baseline.
+ * @param t0 First RAWX receiver time used as the relative-time origin.
  */
 void write_evaluation(const std::filesystem::path& directory, const std::vector<TrajectoryRow>& rows,
-                      const std::vector<PvtSample>& pvt) {
+                      const std::vector<PvtSample>& pvt, GnssTime t0) {
     const auto eval_dir = directory / "evaluation";
     std::filesystem::create_directories(eval_dir);
     std::ofstream comparison(eval_dir / "comparison.csv");
     if (!comparison) {
         throw std::runtime_error("Cannot create evaluation comparison");
     }
-    comparison << "gpst_ns,stream,carr_soln,fix_type,horizontal_m,vertical_m,speed_err_mps\n";
+    comparison << "gpst_ns,stream,carr_soln,fix_type,horizontal_m,vertical_m,speed_err_mps,"
+                  "t_rel_s,heading_err_deg\n";
     comparison << std::setprecision(17);
     std::vector<double> horiz_all;
     std::vector<double> horiz_rtk;
@@ -682,9 +688,25 @@ void write_evaluation(const std::filesystem::path& directory, const std::vector<
         const double horizontal = std::hypot(enu.x(), enu.y());
         const double vertical = enu.z();
         const double speed_err = (row.velocity_ecef_mps - ref->velocity_ecef_mps).norm();
+        const Eigen::Matrix3d rotation = atlas::rotation_ecef_to_enu(origin);
+        const Eigen::Vector3d est_enu = rotation * row.velocity_ecef_mps;
+        const Eigen::Vector3d ref_enu = rotation * ref->velocity_ecef_mps;
         comparison << row.time.gpst_ns() << ',' << row.stream << ',' << ref->carrier_solution << ','
-                   << ref->fix_type << ',' << horizontal << ',' << vertical << ',' << speed_err
-                   << '\n';
+                   << ref->fix_type << ',' << horizontal << ',' << vertical << ',' << speed_err << ','
+                   << row.time.difference_seconds(t0) << ',';
+        if (est_enu.head<2>().norm() > 1.5 && ref_enu.head<2>().norm() > 1.5) {
+            double heading = (std::atan2(est_enu.y(), est_enu.x()) -
+                              std::atan2(ref_enu.y(), ref_enu.x())) *
+                             180.0 / kPi;
+            while (heading > 180.0) {
+                heading -= 360.0;
+            }
+            while (heading < -180.0) {
+                heading += 360.0;
+            }
+            comparison << std::abs(heading);
+        }
+        comparison << '\n';
         horiz_all.push_back(horizontal);
         if (ref->carrier_solution == 2) {
             horiz_rtk.push_back(horizontal);
@@ -1076,7 +1098,7 @@ SolveResult solve_experiment(const SolveConfig& config) {
 
             std::optional<fusion::TdcpSolution> tdcp_sol;
             std::optional<gnss::EpochProductContext> tdcp_ctx;
-            if (!masked && !phase_reqs.empty()) {
+            if (config.enable_tdcp && !masked && !phase_reqs.empty()) {
                 auto selection =
                     tdcp_selector.begin_epoch(epoch_phys, epoch_phys, seed, phase_reqs);
                 if (selection.context) {
@@ -1188,7 +1210,7 @@ SolveResult solve_experiment(const SolveConfig& config) {
                         ++result.history_failures;
                     }
                 }
-                if (tdcp_sol && tdcp_clone_ready) {
+                if (config.enable_tdcp && tdcp_sol && tdcp_clone_ready) {
                     if (auto meas = fusion::make_tdcp_displacement_measurement(*tdcp_sol)) {
                         (void)eskf.update_tdcp_displacement(*meas, true);
                     } else {
@@ -1227,14 +1249,18 @@ SolveResult solve_experiment(const SolveConfig& config) {
                 const auto stat = fusion::detect_static_window(
                     window, eskf.state().position_ecef_m, gnss_speed);
                 if (stat.is_static) {
-                    fusion::ZuptMeasurement zupt;
-                    zupt.physical_time = eskf.current_time();
-                    (void)eskf.update_zupt(zupt);
-                    fusion::ZaruMeasurement zaru;
-                    zaru.physical_time = eskf.current_time();
-                    zaru.raw_gyro_radps = stat.mean_gyro_radps;
-                    (void)eskf.update_zaru(zaru);
-                    row.zupt = true;
+                    if (config.enable_zupt) {
+                        fusion::ZuptMeasurement zupt;
+                        zupt.physical_time = eskf.current_time();
+                        (void)eskf.update_zupt(zupt);
+                        row.zupt = true;
+                    }
+                    if (config.enable_zaru) {
+                        fusion::ZaruMeasurement zaru;
+                        zaru.physical_time = eskf.current_time();
+                        zaru.raw_gyro_radps = stat.mean_gyro_radps;
+                        (void)eskf.update_zaru(zaru);
+                    }
                 }
                 if (config.two_stage_alignment && yaw_aligned && !calib_unlocked) {
                     const auto yaw_sigma = eskf.heading_sigma_rad();
@@ -1289,7 +1315,7 @@ SolveResult solve_experiment(const SolveConfig& config) {
                         ++result.history_failures;
                     }
                 }
-                if (tdcp_ctx && spp_sol) {
+                if (config.enable_tdcp && tdcp_ctx && spp_sol) {
                     tdcp_clone_ready = eskf.clone_tdcp_anchor();
                 }
                 row.time = eskf.current_time();
@@ -1373,7 +1399,15 @@ SolveResult solve_experiment(const SolveConfig& config) {
         }
 
         if (config.evaluation_reference == EvaluationReference::NavPvt) {
-            write_evaluation(directory, output_rows, pvt);
+            write_evaluation(directory, output_rows, pvt, t_start);
+            if (config.fusion_mode == FusionSolveMode::LooselyCoupledRts) {
+                write_evaluation(directory / "forward", forward_rows, pvt, t_start);
+                std::filesystem::rename(directory / "forward" / "evaluation" / "comparison.csv",
+                                        directory / "evaluation" / "forward_comparison.csv");
+                std::filesystem::rename(directory / "forward" / "evaluation" / "benchmark_report.md",
+                                        directory / "evaluation" / "forward_benchmark_report.md");
+                std::filesystem::remove_all(directory / "forward");
+            }
         }
 
         const auto inputs_after = inspect_inputs(config.experiment);
@@ -1396,6 +1430,10 @@ SolveResult solve_experiment(const SolveConfig& config) {
         Json summary{{"schema_version", 2},
                      {"solve_status", solve_status_name(result.status)},
                      {"fusion_mode", fusion_solve_mode_name(config.fusion_mode)},
+                     {"enable_tdcp", config.enable_tdcp},
+                     {"enable_zupt", config.enable_zupt},
+                     {"enable_zaru", config.enable_zaru},
+                     {"enable_nhc", config.enable_nhc},
                      {"rawx_epochs", result.rawx_epochs},
                      {"imu_samples", result.imu_samples},
                      {"pvt_samples", result.pvt_samples},
@@ -1412,6 +1450,7 @@ SolveResult solve_experiment(const SolveConfig& config) {
                      {"rts_contract_failures", result.rts_contract_failures},
                      {"trajectory_epochs", result.trajectory_epochs},
                      {"trajectory_sha256", result.trajectory_sha256},
+                     {"first_rawx_gpst_ns", t_start.gpst_ns()},
                      {"clock_rate_ticks_per_s", result.clock_rate_ticks_per_s},
                      {"clock_offset_s", result.clock_offset_s},
                      {"sync_status", result.sync_status},

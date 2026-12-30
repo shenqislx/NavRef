@@ -411,7 +411,7 @@ SolveConfig parse_schema_v2(const YAML::Node& root, const std::filesystem::path&
     }
 
     if (root["fusion"]) {
-        check_keys(root["fusion"], {"mode"}, "fusion");
+        check_keys(root["fusion"], {"mode", "enable_tdcp", "enable_zupt", "enable_zaru"}, "fusion");
         if (root["fusion"]["mode"]) {
             const auto mode = required_string(root["fusion"]["mode"], "fusion.mode");
             if (mode == "gnss_only") {
@@ -425,6 +425,9 @@ SolveConfig parse_schema_v2(const YAML::Node& root, const std::filesystem::path&
                     "fusion.mode must be gnss_only, loosely_coupled_eskf or loosely_coupled_rts");
             }
         }
+        config.enable_tdcp = optional_bool(root["fusion"]["enable_tdcp"], "fusion.enable_tdcp", true);
+        config.enable_zupt = optional_bool(root["fusion"]["enable_zupt"], "fusion.enable_zupt", true);
+        config.enable_zaru = optional_bool(root["fusion"]["enable_zaru"], "fusion.enable_zaru", true);
     }
 
     if (root["evaluation"]) {
@@ -476,6 +479,9 @@ SolveConfig parse_schema_v2(const YAML::Node& root, const std::filesystem::path&
     config.experiment.estimate_lever_arm = config.estimate_lever_arm;
     config.experiment.two_stage_alignment = config.two_stage_alignment;
     config.experiment.enable_nhc = config.enable_nhc;
+    config.experiment.enable_tdcp = config.enable_tdcp;
+    config.experiment.enable_zupt = config.enable_zupt;
+    config.experiment.enable_zaru = config.enable_zaru;
     config.experiment.fusion_mode = config.fusion_mode;
     config.experiment.evaluation_reference = config.evaluation_reference;
     config.experiment.gnss_outage_windows = config.gnss_outage_windows;

@@ -27,6 +27,9 @@ ins:
   enable_nhc: true
 fusion:
   mode: loosely_coupled_rts
+  enable_tdcp: true
+  enable_zupt: true
+  enable_zaru: true
 output:
   directory: ../results/solve_baseline
   reference_point: antenna

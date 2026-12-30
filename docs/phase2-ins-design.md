@@ -1,6 +1,6 @@
 # Phase 2 Design — Native ECEF INS Mechanization, Loosely Coupled GNSS/INS ESKF, and Offline RTS Smoother
 
-Status: Phase 2.0–2.3 library modules and the Schema v2 `navref solve` runner are implemented. Phase 2.4 real-data benchmark gates on Dec 18, including simulated outages, remain. Dec 15 is not a Phase 2.4 gate. Original text is the proposed design (v0.1), prepared after Phase 1.9c (`1e76652`) and cross-day ZED-F9K dynamic time-offset validation ([Issue #30](https://github.com/shenqislx/NavRef/issues/30)).
+Status: Phase 2.0–2.3 library modules, the Schema v2 `navref solve` runner, and the Dec 18 NAV-PVT benchmark suite are implemented. Independent accuracy validation remains Phase 7. The suite is defined in [Dec 18 benchmark suite](dec18-benchmark.md). Dec 15 is not a Phase 2.4 gate. Original text is the proposed design (v0.1), prepared after Phase 1.9c (`1e76652`) and cross-day ZED-F9K dynamic time-offset validation ([Issue #30](https://github.com/shenqislx/NavRef/issues/30)).
 
 Mathematical derivations, sign conventions, and perturbation definitions live in [Mathematical Reference](mathematical-reference.md) §§2–8. This document specifies module boundaries, public C++17 interfaces, state/update architecture, sub-phase sequencing, and verification gates.
 
@@ -130,19 +130,20 @@ Since NavRef's core objective is an **offline reference trajectory engine**, for
   $$\mathbf{P}_{k|N} = \mathbf{P}_{k|k} + \mathbf{C}_k\big(\mathbf{P}_{k+1|N} - \mathbf{P}_{k+1|k}\big)\mathbf{C}_k^T,$$
   evaluated with stable Cholesky/LDLT linear solves (no explicit matrix inversion), plus Joseph-equivalent / symmetry-verified covariance checks (`covariance_diagnostics`) and `SO(3)` tangent-space transport across large attitude corrections.
 - **Validation**: Verify smoothed covariance $\mathbf{P}_{k|N} \preceq \mathbf{P}_{k|k}$ (Loewner order) at every epoch, exact agreement with batch WLS on linear-Gaussian synthetic problems, and marked drift reduction across simulated GNSS outages.
-- **Implemented library**: `MnemosyneFilterHistory` and `PenelopeRtsSmoother` in `include/navref/fusion/rts_smoother.hpp`. The first implementation smooths a consistent 15D or 18D persistent state. Predicted snapshots may be taken while a TDCP clone is active; filtered snapshots require the clone to be marginalized. Synthetic tests cover batch-MAP agreement, covariance contraction, and a 60 s outage. The Dec 18 real-data RTS gate remains for the later benchmark suite.
+- **Implemented library**: `MnemosyneFilterHistory` and `PenelopeRtsSmoother` in `include/navref/fusion/rts_smoother.hpp`. The first implementation smooths a consistent 15D or 18D persistent state. Predicted snapshots may be taken while a TDCP clone is active; filtered snapshots require the clone to be marginalized. Synthetic tests cover batch-MAP agreement, covariance contraction, and a 60 s outage. The Dec 18 real-data RTS comparison is part of the [Dec 18 benchmark suite](dec18-benchmark.md).
 
 ---
 
 ### Phase 2.4 — Experiment CLI (`navref solve`) & Real-Data Benchmark Suite
 
 - **Config Schema v2**: `navref_experiment` YAML config with explicit `product_mode` (`broadcast`; `precise` is rejected until a later runner wires SP3/CLK/Bias-SINEX), `clock_calibration` (load calibrated JSON or run `calibrate_tdcp_time_offset`), `ins` noise parameters, `fusion` mode (`gnss_only` / `loosely_coupled_eskf` / `loosely_coupled_rts`), and `output` trajectory export (ECEF PVA, 1-sigma uncertainty, satellite counts, NIS, outage duration, sync status, input SHA-256).
-- **Implemented runner**: `navref solve --config FILE` writes `trajectory.csv`, `quality.csv`, `solve_summary.json`, and an optional `evaluation/` NAV-PVT comparison. Simulated outages are configured with `evaluation.gnss_outage_windows`.
+- **Implemented runner**: `navref solve --config FILE` writes `trajectory.csv`, `quality.csv`, `solve_summary.json`, and an optional `evaluation/` NAV-PVT comparison. Simulated outages are configured with `evaluation.gnss_outage_windows`. Feature ablation uses `fusion.enable_tdcp`, `fusion.enable_zupt`, `fusion.enable_zaru` and `ins.enable_nhc`.
 - **Real-data benchmarks on the `261218` road test**:
   1. **Urban driving comparison vs F9K RTK Fixed (`carrSoln = 2`, 90% of Dec 18)**: Evaluate horizontal/vertical RMS, velocity accuracy, and attitude consistency (noting RTK Fixed is a cm-level engineering baseline, not certified ground truth).
   2. **Simulated GNSS outage stress tests (30 s / 60 s / 120 s masked during RTK-Fixed urban driving)**: Quantify Forward ESKF vs Backward RTS position/heading drift.
   3. **Natural 90 s underground garage outage (`t = 1331.5–1421.3 s` in Dec 18)**: Compare NavRef ESKF + ZUPT vs F9K internal DR (`fixType = 1`).
-  Dec 15 is not used for these Phase 2.4 gates.
+  4. **Feature ablation**: GNSS-only, ESKF, +TDCP, +ZUPT/ZARU, +NHC, +RTS on the same log.
+  The operational suite, windows and frozen reference metrics are in [Dec 18 benchmark suite](dec18-benchmark.md). Dec 15 is not used for these Phase 2.4 gates.
 
 ---
 
@@ -154,7 +155,7 @@ Since NavRef's core objective is an **offline reference trajectory engine**, for
 | **2.1** | Gravity vs Somigliana & FD gradient (`< 1e-11 s⁻²`); 1 h stationary ECEF drift `< 1e-6 m`; coning test; 15D `F/Φ/Q_d` vs Van Loan & central FD (`boxplus`/`boxminus`). | Pure open-loop INS propagation over 10 s segments of Dec 18 matches TDCP displacement to `< 5 cm` once seeded. |
 | **2.2** | Synthetic closed-loop 3D driving trajectory with SPP + Doppler + TDCP + ZUPT + lever arm + injected outliers; NEES/NIS consistency (`χ²` bounds); PSD covariance check at every step. | Stable convergence on Dec 15 & Dec 18 drives (no filter divergence, smooth outlier suppression at `t = 693, 809, 1315 s`, coherent trajectory through Dec 18 garage). |
 | **2.3** | Exact equivalence to batch WLS on linear-Gaussian fixture; $\mathbf{P}_{k|N} \preceq \mathbf{P}_{k|k}$ at all epochs; synthetic 60 s outage bridge test showing >5× peak error reduction vs forward ESKF. | Significant reduction of initial yaw transient and simulated 60 s urban outage drift on Dec 18 RTK-Fixed reference segments. |
-| **2.4** | Schema v2 config validation, manifest provenance, deterministic re-run hash check. | Single-command `navref solve` produces a reproducible trajectory and benchmark report on Dec 18. |
+| **2.4** | Schema v2 config validation, manifest provenance, deterministic re-run hash check. | `tools/run_dec18_benchmark.py` produces the Dec 18 ablation, outage and garage reference report. |
 
 ---
 

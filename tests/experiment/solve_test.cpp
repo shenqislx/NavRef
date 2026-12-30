@@ -93,6 +93,9 @@ TEST_F(SolveTest, SchemaV2DefaultsAndOverrides) {
     EXPECT_EQ(config.fusion_mode, FusionSolveMode::GnssOnly);
     EXPECT_EQ(config.clock_mode, ClockCalibrationMode::Run);
     EXPECT_TRUE(config.enable_raim);
+    EXPECT_TRUE(config.enable_tdcp);
+    EXPECT_TRUE(config.enable_zupt);
+    EXPECT_TRUE(config.enable_zaru);
     EXPECT_EQ(config.ionosphere, SolveIonosphereModel::None);
     ConfigOverrides overrides;
     overrides.output_directory = directory / "other";
@@ -134,6 +137,9 @@ TEST_F(SolveTest, SchemaV2FingerprintUsesHashedInputs) {
     config.fusion_mode = FusionSolveMode::LooselyCoupledRts;
     EXPECT_NE(experiment_fingerprint(config, inputs), first);
     config.fusion_mode = FusionSolveMode::GnssOnly;
+    config.enable_tdcp = false;
+    EXPECT_NE(experiment_fingerprint(config, inputs), first);
+    config.enable_tdcp = true;
     write_fixture(config.rover, "abd");
     EXPECT_NE(experiment_fingerprint(config, inspect_inputs(config)), first);
 }
@@ -147,6 +153,27 @@ TEST_F(SolveTest, PrepareSchemaV2KeepsSolveKeys) {
     EXPECT_EQ(effective.fusion_mode, FusionSolveMode::GnssOnly);
     EXPECT_EQ(effective.clock_mode, ClockCalibrationMode::Run);
     EXPECT_DOUBLE_EQ(effective.elevation_mask_deg, 10.0);
+    EXPECT_TRUE(effective.enable_tdcp);
+    EXPECT_TRUE(effective.enable_zupt);
+    EXPECT_TRUE(effective.enable_zaru);
+}
+
+/** @brief Parse independent TDCP, ZUPT and ZARU ablation flags. */
+TEST_F(SolveTest, SchemaV2ParsesFusionAblationFlags) {
+    write_fixture(directory / "config.yaml",
+                  "schema_version: 2\n"
+                  "input:\n  rover: rover.ubx\n  navigation: nav.rnx\n"
+                  "fusion:\n  mode: loosely_coupled_eskf\n"
+                  "  enable_tdcp: false\n  enable_zupt: false\n"
+                  "  enable_zaru: false\n"
+                  "clock_calibration:\n  mode: run\n"
+                  "output:\n  directory: result\n");
+    const auto config = load_solve_config(directory / "config.yaml");
+    EXPECT_EQ(config.fusion_mode, FusionSolveMode::LooselyCoupledEskf);
+    EXPECT_FALSE(config.enable_tdcp);
+    EXPECT_FALSE(config.enable_zupt);
+    EXPECT_FALSE(config.enable_zaru);
+    EXPECT_TRUE(config.enable_nhc);
 }
 
 /** @brief Empty synthetic logs fail solve without writing a successful trajectory. */

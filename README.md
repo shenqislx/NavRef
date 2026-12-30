@@ -4,7 +4,7 @@
 
 NavRef aims to generate ground-truth-grade reference trajectories from native GNSS and inertial measurements recorded by the u-blox ZED-F9K module, using off-receiver sensor fusion, carrier-phase positioning, and offline smoothing.
 
-Phase 0, Phase 1, and Phase 2 through the Schema v2 `navref solve` runner are implemented. The Dec 18 benchmark suite remains. The libraries decode mixed UBX/NMEA and multi-constellation RINEX/IONEX/SP3/CLK/Bias-SINEX inputs, solve multi-constellation (`GPS + Galileo + BeiDou`) code SPP, Huber-IRLS Doppler velocity, and nonlinear Time-Differenced Carrier Phase (TDCP) displacement, track IMU-to-GNSS relative clock rate via `ChronosClockTracker`, and calibrate physical IMU-to-GNSS time offset via a 21-state Delayed-State TDCP-ESKF (`calibrate_tdcp_time_offset`). Native ECEF strapdown mechanization, a loosely coupled GNSS/INS ESKF with two-stage yaw alignment and body-to-vehicle mounting calibration, and a fixed-interval manifold RTS smoother are available as library entry points and through `navref solve`. Experiment CLI commands prepare runs, run native timing audits (`sensor-audit`), execute bounded-memory long-duration clock diagnostics (`clock-assess`), calibrate time (`calibrate-time`), and execute a configured solve. Tight coupling and ambiguity resolution remain later work. Reference trajectory accuracy must be validated against an independent reference system before a result can be treated as ground truth.
+Phase 0, Phase 1, and Phase 2 through the Schema v2 `navref solve` runner and the Dec 18 NAV-PVT benchmark suite are implemented. Independent accuracy validation remains Phase 7. The suite is defined in [Dec 18 benchmark suite](docs/dec18-benchmark.md). The libraries decode mixed UBX/NMEA and multi-constellation RINEX/IONEX/SP3/CLK/Bias-SINEX inputs, solve multi-constellation (`GPS + Galileo + BeiDou`) code SPP, Huber-IRLS Doppler velocity, and nonlinear Time-Differenced Carrier Phase (TDCP) displacement, track IMU-to-GNSS relative clock rate via `ChronosClockTracker`, and calibrate physical IMU-to-GNSS time offset via a 21-state Delayed-State TDCP-ESKF (`calibrate_tdcp_time_offset`). Native ECEF strapdown mechanization, a loosely coupled GNSS/INS ESKF with two-stage yaw alignment and body-to-vehicle mounting calibration, and a fixed-interval manifold RTS smoother are available as library entry points and through `navref solve`. Experiment CLI commands prepare runs, run native timing audits (`sensor-audit`), execute bounded-memory long-duration clock diagnostics (`clock-assess`), calibrate time (`calibrate-time`), and execute a configured solve. Tight coupling and ambiguity resolution remain later work. Reference trajectory accuracy must be validated against an independent reference system before a result can be treated as ground truth.
 
 ## Programming language and tooling
 
@@ -13,7 +13,7 @@ Phase 0, Phase 1, and Phase 2 through the Schema v2 `navref solve` runner are im
 - Build: CMake and CMakePresets. Pin dependency versions through FetchContent to ensure consistent dependencies on WSL and macOS. Common dependencies include Eigen, fmt, CLI11, yaml-cpp, nlohmann/json, and GoogleTest.
 - Math:
   - Eigen 3.4: use fixed-size matrices for the 15–21 dimensional INS error-state blocks and dynamic matrices for blocks whose size varies with satellite count or ambiguity states.
-  - Attitude representation and error: in-house SO(3) primitives using Eigen Hamilton quaternions. Native ECEF INS mechanization, the loosely coupled ESKF, the manifold RTS smoother, and the Schema v2 `navref solve` runner are implemented; remaining Phase 2 work is the real-data benchmark suite in [Phase 2 INS design](docs/phase2-ins-design.md).
+  - Attitude representation and error: in-house SO(3) primitives using Eigen Hamilton quaternions. Native ECEF INS mechanization, the loosely coupled ESKF, the manifold RTS smoother, the Schema v2 `navref solve` runner, and the Dec 18 benchmark suite are implemented.
   - Integer ambiguity resolution: refer to the mLAMBDA implementation in RTKLIB. It is not implemented in this tree.
   - Ceres Solver or GTSAM: candidates for batch smoothing and factor graph optimization.
 - Python: NumPy, SciPy, and Matplotlib for validation, visualization, and comparison against reference solutions.
@@ -86,6 +86,55 @@ Run native timing audit or bounded-memory long-duration clock assessment on a re
 ./build/release/navref clock-assess --input recording.ubx --output-dir clock-full
 ```
 
+## Run the Dec 18 benchmark suite
+
+The Dec 18 road-test suite is the frozen real-data reference for later algorithm work. It runs the same log through GNSS-only, ESKF, TDCP, ZUPT/ZARU, NHC and RTS, then repeats the full stack through simulated 30/60/120 s GNSS outages. NAV-PVT is an engineering comparison baseline, not independent ground truth.
+
+Required local inputs, which stay outside Git:
+
+- rover: `data/261218_dynamic/P4NAV-20261218073144-A.log`
+- broadcast navigation and CODE GIM for 2026-12-18, with SHA-256 values listed in `benchmarks/dec18/suite.json`
+
+Build the release solver, then run the suite into a new output directory:
+
+```bash
+cmake --preset release
+cmake --build --preset release
+python3 tools/run_dec18_benchmark.py \
+  --navref build/release/navref \
+  --rover data/261218_dynamic/P4NAV-20261218073144-A.log \
+  --navigation /path/to/BRD4.rnx \
+  --ionex /path/to/COD0OPSFIN_20263520000_01D_01H_GIM.INX \
+  --output-dir output/261218_benchmark
+```
+
+`--navigation` and `--ionex` are required. The runner does not search `/tmp` for those products.
+
+If `--clock-calibration` is omitted, the runner executes `navref calibrate-time` into `output/261218_benchmark/calibrate-time`. The runner refuses an existing case directory, so delete or rename a previous `output/261218_benchmark` before a full re-run. `--skip-solve` recomputes metrics from an existing suite directory.
+
+Outputs:
+
+- `output/261218_benchmark/<case>/` : one Schema v2 solve per ablation or outage case
+- `output/261218_benchmark/suite_metrics.json`
+- `output/261218_benchmark/suite_report.md`
+
+A later algorithm is compared with `benchmarks/dec18/reference_metrics.json`. A change in RTK, garage or outage sample count, a horizontal change larger than 0.05 m, or an outage heading change larger than 0.2 deg, makes the runner exit with status 2. `--write-reference` replaces that frozen file after an intentional baseline change. See [Dec 18 benchmark suite](docs/dec18-benchmark.md) for the ablation ladder, outage windows and current reference numbers.
+
+## Run an ablation on a new UBX log
+
+`tools/run_dec18_benchmark.py` accepts only the frozen Dec 18 hashes. For a newly collected log, use the generic runner. It calls `navref calibrate-time` once, then `navref solve` for GNSS-only, ESKF, +TDCP, +ZUPT/ZARU, +NHC and RTS.
+
+```bash
+python3 tools/run_ablation.py \
+  --navref build/release/navref \
+  --rover /path/to/new.ubx \
+  --navigation /path/to/brdc.rnx \
+  --ionex /path/to/gim.inx \
+  --output-dir output/new_run_ablation
+```
+
+`--ionex` is optional. Without it the runner sets `gnss.ionosphere` to `none`. The output directory must not already contain the case folders. Results are `ablation_metrics.json` and `ablation_report.md`. Do not compare a new log with `benchmarks/dec18/reference_metrics.json`.
+
 ## Target data flow
 
 ```text
@@ -103,7 +152,7 @@ Offline post-processing and backward RTS smoothing
 Reference trajectory, quality metrics, and analysis
 ```
 
-This is the intended offline pipeline. The current tree implements decoding, product models, multi-constellation single-epoch SPP/Doppler/TDCP, clock tracking, dynamic time-offset calibration, native ECEF INS mechanization, loosely coupled ESKF, offline RTS smoothing, and the Schema v2 `navref solve` runner. The Dec 18 benchmark suite remains ([Phase 2 INS design](docs/phase2-ins-design.md)).
+This is the intended offline pipeline. The current tree implements decoding, product models, multi-constellation single-epoch SPP/Doppler/TDCP, clock tracking, dynamic time-offset calibration, native ECEF INS mechanization, loosely coupled ESKF, offline RTS smoothing, the Schema v2 `navref solve` runner, and the Dec 18 benchmark suite ([Dec 18 benchmark suite](docs/dec18-benchmark.md)).
 
 ## Rules
 
@@ -120,7 +169,8 @@ This is the intended offline pipeline. The current tree implements decoding, pro
 Phase 1 remaining hygiene / optional extensions:
 
 - [x] Harden RINEX 3.05 reader for non-binary unhealthy BeiDou health codes (`SatH1 > 1`) and real-time Galileo unknown `t_tm` sentinels (`9.999e8`), plus CLI `calibrate-time` subcommand and `ESF-MEAS.calibTtag`/`NAV-STATUS.msss` stream-latency de-embedding.
-- [x] Schema v2 and CLI for session-locked Broadcast runs (`solve` and trajectory/quality export). Precise product mode and the Dec 18 benchmark suite remain.
+- [x] Schema v2 and CLI for session-locked Broadcast runs (`solve` and trajectory/quality export). Precise product mode remains.
+- [x] Dec 18 road-test benchmark suite with feature ablation and GNSS-outage cases.
 - [ ] Decoded `inspect` and dataset timeline. File identification today is hash and size.
 - [ ] ANTEX, satellite attitude, antenna phase-center variation, wind-up, and receiver antenna calibration.
 - [x] GPS Klobuchar ionosphere model and RINEX GPSA/GPSB coefficient parsing.
@@ -133,7 +183,7 @@ Phase 2 and later (see [Phase 2 INS design](docs/phase2-ins-design.md)):
 - [x] Phase 2.1: Native ECEF strapdown INS mechanization (coning/sculling + WGS-84 gravity) and 15-state error-state propagation model.
 - [x] Phase 2.2: Loosely coupled GNSS/INS ESKF (SPP + Doppler + Delayed-State TDCP + ZUPT/NHC) and real-data benchmark against F9K RTK/DR.
 - [x] Phase 2.3: Offline backward RTS smoother (`Mnemosyne` history + `Penelope` smoother).
-- [ ] Phase 2.4: Schema v2 `navref solve` CLI is present; Dec 18 benchmark gates remain.
+- [x] Phase 2.4: Schema v2 `navref solve` CLI and Dec 18 NAV-PVT benchmark suite. Independent accuracy validation remains Phase 7.
 - [ ] Phase 3: Tightly coupled GNSS/INS integration (pseudorange, Doppler, and carrier-phase differences).
 - [ ] Phase 4: Differential GNSS and RTK, including carrier-phase ambiguity resolution.
 - [ ] Phase 6: Batch estimation / factor graph optimization.
@@ -143,6 +193,7 @@ Phase 2 and later (see [Phase 2 INS design](docs/phase2-ins-design.md)):
 
 - [Software architecture](docs/architecture.md) (v0.11)
 - [Phase 2 INS & loosely coupled ESKF/RTS design](docs/phase2-ins-design.md)
+- [Dec 18 road-test benchmark suite](docs/dec18-benchmark.md)
 - [RAW-based native time-domain INS direction](docs/native-ins-design.md)
 - [Data pipeline and time synchronization](docs/data-pipeline.md)
 - [Navigation conventions](docs/navigation-conventions.md)
