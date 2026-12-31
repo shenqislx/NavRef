@@ -94,12 +94,27 @@ TEST(NavPvtExport, WritesDecodableShanghaiEpoch) {
     EXPECT_NEAR(pvt.velocity_ned_mps.x(), 3.0, 1e-3);
     EXPECT_NEAR(pvt.velocity_ned_mps.y(), 4.0, 1e-3);
     EXPECT_NEAR(pvt.ground_speed_mps, 5.0, 1e-3);
+    EXPECT_NEAR(pvt.speed_accuracy_mps, 99.999, 1e-6);
     EXPECT_TRUE(pvt.usable_3d_position());
     EXPECT_FALSE(reader.next());
     EXPECT_THROW(static_cast<void>(export_trajectory_nav_pvt(
                      directory / "trajectory.csv", directory / "navref_rts.ubx",
                      directory / "quality.csv")),
                  std::runtime_error);
+    write_fixture(directory / "broken.csv",
+                  "gpst_ns,stream,valid,reference_point,x_m,y_m,z_m,vx_mps,vy_mps,vz_mps,"
+                  "qw,qx,qy,qz,attitude_valid,sigma_x_m,sigma_y_m,sigma_z_m,solution_type\n" +
+                      std::to_string(time.gpst_ns()) + ",rts,1,antenna," +
+                      std::to_string(position.x()) + "," + std::to_string(position.y()) + "," +
+                      std::to_string(position.z()) + "," + std::to_string(velocity_ecef.x()) + "," +
+                      std::to_string(velocity_ecef.y()) + "," + std::to_string(velocity_ecef.z()) +
+                      ",1,0,0,0,1,0.30,0.40,0.50,loosely_coupled_rts\n"
+                      "not-a-valid-row\n");
+    EXPECT_THROW(static_cast<void>(export_trajectory_nav_pvt(directory / "broken.csv",
+                                                            directory / "broken.ubx")),
+                 std::runtime_error);
+    EXPECT_FALSE(fs::exists(directory / "broken.ubx"));
+    EXPECT_FALSE(fs::exists(directory / "broken.ubx.tmp"));
     fs::remove_all(directory);
 }
 

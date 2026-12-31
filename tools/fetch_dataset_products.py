@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Download and cache broadcast ephemeris and ionosphere products for one dataset.
 
-Products are stored under the dataset directory, usually `data/<dataset>/products`.
-A covering GIM is preferred. If no GIM covers the rover session, the cached
-navigation file is prepared for Klobuchar. The first successful fetch is reused
-until `--refresh` is given.
+Products are stored under the dataset directory, usually
+`data/<dataset>/products/<rover-file>/`. A covering GIM is preferred. If no GIM
+covers the rover session, the cached navigation file is prepared for Klobuchar.
+A later run reuses the cache only when the rover hash and session UTC span still
+match. A Klobuchar cache retries GIM on the next use.
 """
 from __future__ import annotations
 
@@ -65,9 +66,35 @@ def dataset_dir_for_rover(rover: Path) -> Path:
     return rover.resolve().parent
 
 
-def gps_week(day: date) -> int:
-    """Return the GPS week number of a UTC calendar date."""
-    return (day - GPS_EPOCH).days // 7
+def products_dir_for_rover(rover: Path) -> Path:
+    """Return the per-rover product cache directory."""
+    rover = rover.resolve()
+    return rover.parent / "products" / rover.name
+
+
+def gpst_from_utc(utc: datetime) -> datetime:
+    """Return GPST for a UTC instant using the current constant leap offset."""
+    return utc + timedelta(seconds=GPS_MINUS_UTC_S)
+
+
+def gps_week_from_utc(utc: datetime) -> int:
+    """Return the GPS week of the GPST instant that matches a UTC time."""
+    return (gpst_from_utc(utc).date() - GPS_EPOCH).days // 7
+
+
+def gps_weeks_for_utc_day(day: date) -> list[int]:
+    """Return GPS weeks touched by one UTC calendar day, including the leap shift."""
+    stamps = (
+        datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=timezone.utc),
+        datetime(day.year, day.month, day.day, 12, 0, 0, tzinfo=timezone.utc),
+        datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=timezone.utc),
+    )
+    weeks: list[int] = []
+    for stamp in stamps:
+        week = gps_week_from_utc(stamp)
+        if week not in weeks:
+            weeks.append(week)
+    return weeks
 
 
 def day_of_year(day: date) -> int:
@@ -103,38 +130,89 @@ def decompress_if_needed(payload: bytes) -> bytes:
     return payload
 
 
-def scan_rover_session(rover: Path) -> tuple[datetime, datetime]:
-    """Return the UTC session start and end from NAV-PVT or NMEA RMC."""
-    data = rover.read_bytes()
-    times: list[datetime] = []
+def ubx_checksum_ok(frame: bytes) -> bool:
+    """Return true when a complete UBX frame has a matching CK_A/CK_B pair."""
+    if len(frame) < 8:
+        return False
+    ck_a = 0
+    ck_b = 0
+    for value in frame[2:-2]:
+        ck_a = (ck_a + value) & 0xFF
+        ck_b = (ck_b + ck_a) & 0xFF
+    return ck_a == frame[-2] and ck_b == frame[-1]
+
+
+def append_nav_pvt_utc(payload: bytes, times: list[datetime]) -> None:
+    """Append a NAV-PVT UTC stamp when the payload carries a usable calendar."""
+    if len(payload) < 92:
+        return
+    year, month, day, hour, minute, second = struct.unpack_from("<HBBBBB", payload, 4)
+    valid = payload[11]
+    if (valid & 0x03) != 0x03 or year < 1980 or not (1 <= month <= 12 and 1 <= day <= 31):
+        return
+    try:
+        times.append(datetime(year, month, day, hour, minute, min(second, 59), tzinfo=timezone.utc))
+    except ValueError:
+        return
+
+
+def consume_scan_buffer(buffer: bytearray, times: list[datetime], final: bool) -> None:
+    """Parse complete UBX/NMEA records from a scan buffer and drop consumed bytes."""
     index = 0
-    size = len(data)
+    size = len(buffer)
     while index < size:
-        if data[index] == 0xB5 and index + 1 < size and data[index + 1] == 0x62 and index + 6 <= size:
-            length = data[index + 4] | (data[index + 5] << 8)
+        if buffer[index] == 0xB5:
+            if index + 1 >= size:
+                break
+            if buffer[index + 1] != 0x62:
+                index += 1
+                continue
+            if index + 6 > size:
+                break
+            length = buffer[index + 4] | (buffer[index + 5] << 8)
             end = index + 6 + length + 2
-            if end <= size and data[index + 2] == 0x01 and data[index + 3] == 0x07 and length >= 92:
-                payload = data[index + 6 : index + 6 + length]
-                year, month, day, hour, minute, second = struct.unpack_from("<HBBBBB", payload, 4)
-                valid = payload[11]
-                if (valid & 0x03) == 0x03 and year >= 1980 and 1 <= month <= 12 and 1 <= day <= 31:
-                    try:
-                        times.append(datetime(year, month, day, hour, minute, min(second, 59), tzinfo=timezone.utc))
-                    except ValueError:
-                        pass
-            if end <= size:
-                index = end
+            if end > size:
+                if final:
+                    index += 1
+                    continue
+                break
+            frame = bytes(buffer[index:end])
+            if not ubx_checksum_ok(frame):
+                index += 1
                 continue
-        if data[index] == 0x24:
-            newline = data.find(b"\n", index, min(size, index + 120))
-            if newline != -1:
-                line = data[index:newline].decode("ascii", "replace").strip()
-                parsed = parse_rmc_utc(line)
-                if parsed is not None:
-                    times.append(parsed)
-                index = newline + 1
-                continue
+            if buffer[index + 2] in (0x01, 0x29) and buffer[index + 3] == 0x07:
+                append_nav_pvt_utc(frame[6 : 6 + length], times)
+            index = end
+            continue
+        if buffer[index] == 0x24:
+            newline = buffer.find(b"\n", index, min(size, index + 120))
+            if newline == -1:
+                if final or size - index >= 120:
+                    index += 1
+                    continue
+                break
+            parsed = parse_rmc_utc(bytes(buffer[index:newline]).decode("ascii", "replace").strip())
+            if parsed is not None:
+                times.append(parsed)
+            index = newline + 1
+            continue
         index += 1
+    del buffer[:index]
+
+
+def scan_rover_session(rover: Path) -> tuple[datetime, datetime]:
+    """Return the UTC session start and end from checksum-valid NAV-PVT or NMEA RMC."""
+    times: list[datetime] = []
+    buffer = bytearray()
+    with rover.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if chunk:
+                buffer.extend(chunk)
+                consume_scan_buffer(buffer, times, final=False)
+                continue
+            consume_scan_buffer(buffer, times, final=True)
+            break
     if not times:
         raise RuntimeError(f"no UTC session time found in {rover}")
     return min(times), max(times)
@@ -358,18 +436,27 @@ def gim_urls(day: date) -> list[str]:
     """Return candidate GIM URLs for one UTC date, best product first."""
     year = day.year
     doy = day_of_year(day)
-    week = gps_week(day)
     stamp = f"{year}{doy:03d}0000"
-    return [
+    urls = [
         f"https://zhw-b.s3.cloud.switch.ch/aiub/CODE/{year}/COD0OPSFIN_{stamp}_01D_01H_GIM.INX.gz",
         f"https://www.aiub.unibe.ch/download/CODE/{year}/COD0OPSFIN_{stamp}_01D_01H_GIM.INX.gz",
-        f"http://navigation-office.esa.int/products/gnss-products/{week}/ESA0OPSRAP_{stamp}_01D_01H_GIM.INX.gz",
-        f"http://navigation-office.esa.int/products/gnss-products/{week}/ESA0OPSRAP_{stamp}_01D_02H_GIM.INX.gz",
-        f"https://zhw-b.s3.cloud.switch.ch/aiub/CODE/{year}/COD0OPSRAP_{stamp}_01D_01H_GIM.INX.gz",
-        f"https://www.aiub.unibe.ch/download/CODE/{year}/COD0OPSRAP_{stamp}_01D_01H_GIM.INX.gz",
-        f"https://zhw-b.s3.cloud.switch.ch/aiub/CODE/{year}/COD0OPSPRD_{stamp}_01D_01H_GIM.INX.gz",
-        f"https://www.aiub.unibe.ch/download/CODE/{year}/COD0OPSPRD_{stamp}_01D_01H_GIM.INX.gz",
     ]
+    for week in gps_weeks_for_utc_day(day):
+        urls.append(
+            f"http://navigation-office.esa.int/products/gnss-products/{week}/ESA0OPSRAP_{stamp}_01D_01H_GIM.INX.gz"
+        )
+        urls.append(
+            f"http://navigation-office.esa.int/products/gnss-products/{week}/ESA0OPSRAP_{stamp}_01D_02H_GIM.INX.gz"
+        )
+    urls.extend(
+        [
+            f"https://zhw-b.s3.cloud.switch.ch/aiub/CODE/{year}/COD0OPSRAP_{stamp}_01D_01H_GIM.INX.gz",
+            f"https://www.aiub.unibe.ch/download/CODE/{year}/COD0OPSRAP_{stamp}_01D_01H_GIM.INX.gz",
+            f"https://zhw-b.s3.cloud.switch.ch/aiub/CODE/{year}/COD0OPSPRD_{stamp}_01D_01H_GIM.INX.gz",
+            f"https://www.aiub.unibe.ch/download/CODE/{year}/COD0OPSPRD_{stamp}_01D_01H_GIM.INX.gz",
+        ]
+    )
+    return urls
 
 
 def fetch_first_text(urls: list[str], downloader) -> tuple[str, str] | None:
@@ -406,25 +493,85 @@ def find_klobuchar(days: list[date], nav_texts: list[str], downloader) -> tuple[
     raise RuntimeError("Klobuchar coefficients were not found in available navigation products")
 
 
-def load_cached_products(dataset_dir: Path) -> DatasetProducts | None:
-    """Return cached products when the manifest and files are intact."""
-    manifest_path = dataset_dir / "products" / "manifest.json"
+def load_cached_products(rover: Path) -> DatasetProducts | None:
+    """Return cached products when the rover hash, session span and files match."""
+    rover = rover.resolve()
+    products_dir = products_dir_for_rover(rover)
+    manifest_path = products_dir / "manifest.json"
     if not manifest_path.is_file():
         return None
     manifest = json.loads(manifest_path.read_text())
-    navigation = dataset_dir / "products" / manifest["navigation"]
+    if manifest.get("rover_sha256") != sha256_file(rover):
+        return None
+    start, end = scan_rover_session(rover)
+    if manifest.get("utc_start") != start.isoformat() or manifest.get("utc_end") != end.isoformat():
+        return None
+    navigation = products_dir / manifest["navigation"]
     if not navigation.is_file() or sha256_file(navigation) != manifest["navigation_sha256"]:
         return None
     ionex = None
     if manifest.get("ionex"):
-        ionex = dataset_dir / "products" / manifest["ionex"]
+        ionex = products_dir / manifest["ionex"]
         if not ionex.is_file() or sha256_file(ionex) != manifest.get("ionex_sha256"):
             return None
     return DatasetProducts(
-        dataset_dir=dataset_dir,
+        dataset_dir=rover.parent,
         navigation=navigation,
         ionex=ionex,
         ionosphere=manifest["ionosphere"],
+        manifest=manifest_path,
+    )
+
+
+def fetch_covering_gim(
+    days: list[date], start: datetime, end: datetime, downloader
+) -> tuple[str, list[str]] | None:
+    """Download daily GIM files and return merged text when they cover the session."""
+    gim_texts = []
+    gim_sources = []
+    for day in days:
+        fetched = fetch_first_text(gim_urls(day), downloader)
+        if fetched is None:
+            return None
+        gim_sources.append(fetched[0])
+        gim_texts.append(fetched[1])
+    merged_gim = merge_ionex_texts(gim_texts)
+    if not gim_covers_session(merged_gim, start, end):
+        return None
+    return merged_gim, gim_sources
+
+
+def write_manifest(products_dir: Path, manifest: dict) -> Path:
+    """Write the product cache manifest."""
+    manifest_path = products_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest_path
+
+
+def upgrade_cached_gim(
+    rover: Path, cached: DatasetProducts, downloader
+) -> DatasetProducts | None:
+    """Replace a Klobuchar cache with a covering GIM when one is now available."""
+    start, end = scan_rover_session(rover)
+    fetched = fetch_covering_gim(utc_dates(start, end), start, end, downloader)
+    if fetched is None:
+        return None
+    merged_gim, gim_sources = fetched
+    products_dir = products_dir_for_rover(rover)
+    ionex_path = products_dir / "gim.inx"
+    ionex_path.write_text(merged_gim)
+    manifest = json.loads(cached.manifest.read_text())
+    manifest["ionosphere"] = "gim"
+    manifest["ionex"] = ionex_path.name
+    manifest["ionex_sha256"] = sha256_file(ionex_path)
+    manifest["ionex_sources"] = gim_sources
+    manifest["klobuchar_source"] = None
+    manifest_path = write_manifest(products_dir, manifest)
+    return DatasetProducts(
+        dataset_dir=rover.parent,
+        navigation=cached.navigation,
+        ionex=ionex_path,
+        ionosphere="gim",
         manifest=manifest_path,
     )
 
@@ -433,18 +580,21 @@ def ensure_dataset_products(
     rover: Path,
     refresh: bool = False,
     downloader=download_bytes,
-    retry_gim: bool = False,
+    retry_gim: bool = True,
 ) -> DatasetProducts:
     """Download or reuse dataset products, falling back from GIM to Klobuchar."""
     rover = rover.resolve()
     dataset_dir = dataset_dir_for_rover(rover)
-    cached = None if refresh else load_cached_products(dataset_dir)
-    if cached is not None and (cached.ionosphere == "gim" or not retry_gim):
-        return cached
+    cached = None if refresh else load_cached_products(rover)
+    if cached is not None:
+        if cached.ionosphere == "gim" or not retry_gim:
+            return cached
+        upgraded = upgrade_cached_gim(rover, cached, downloader)
+        return upgraded if upgraded is not None else cached
 
     start, end = scan_rover_session(rover)
     days = utc_dates(start, end)
-    products_dir = dataset_dir / "products"
+    products_dir = products_dir_for_rover(rover)
     products_dir.mkdir(parents=True, exist_ok=True)
 
     nav_texts = []
@@ -457,27 +607,16 @@ def ensure_dataset_products(
         nav_texts.append(fetched[1])
     merged_nav = merge_navigation_texts(nav_texts)
 
-    gim_texts = []
-    gim_sources = []
-    gim_ok = True
-    for day in days:
-        fetched = fetch_first_text(gim_urls(day), downloader)
-        if fetched is None:
-            gim_ok = False
-            break
-        gim_sources.append(fetched[0])
-        gim_texts.append(fetched[1])
     ionex_path = None
     ionosphere = "klobuchar"
     klobuchar_source = None
-    if gim_ok:
-        merged_gim = merge_ionex_texts(gim_texts)
-        if gim_covers_session(merged_gim, start, end):
-            ionex_path = products_dir / "gim.inx"
-            ionex_path.write_text(merged_gim)
-            ionosphere = "gim"
-        else:
-            gim_ok = False
+    gim_sources: list[str] = []
+    covering_gim = fetch_covering_gim(days, start, end, downloader)
+    if covering_gim is not None:
+        merged_gim, gim_sources = covering_gim
+        ionex_path = products_dir / "gim.inx"
+        ionex_path.write_text(merged_gim)
+        ionosphere = "gim"
     coefficients = None
     if ionosphere == "klobuchar":
         coefficients, klobuchar_source = find_klobuchar(days, nav_texts, downloader)
@@ -489,7 +628,8 @@ def ensure_dataset_products(
     navigation.write_text(prepared)
 
     manifest = {
-        "rover": str(rover),
+        "rover": rover.name,
+        "rover_sha256": sha256_file(rover),
         "utc_start": start.isoformat(),
         "utc_end": end.isoformat(),
         "navigation": navigation.name,
@@ -502,8 +642,7 @@ def ensure_dataset_products(
         "klobuchar_source": klobuchar_source,
         "gps_minus_utc_s": GPS_MINUS_UTC_S,
     }
-    manifest_path = products_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest_path = write_manifest(products_dir, manifest)
     return DatasetProducts(
         dataset_dir=dataset_dir,
         navigation=navigation,

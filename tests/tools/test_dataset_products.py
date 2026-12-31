@@ -2,6 +2,7 @@
 """Unit tests for dataset ephemeris and ionosphere product caching."""
 import gzip
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -127,7 +128,84 @@ class DatasetProductTest(unittest.TestCase):
             second = PRODUCTS.ensure_dataset_products(rover, downloader=downloader, retry_gim=False)
             self.assertEqual(second.navigation, first.navigation)
             self.assertEqual(downloads["count"], cached_count)
-            self.assertTrue((Path(directory) / "products" / "manifest.json").is_file())
+            self.assertTrue(
+                (Path(directory) / "products" / "rover.ubx" / "manifest.json").is_file()
+            )
+
+    def test_scan_rejects_bad_ubx_checksum(self):
+        good = make_pvt_frame(2026, 12, 30, 7, 15, 51)
+        bad = bytearray(make_pvt_frame(2026, 12, 15, 8, 0, 0))
+        bad[-1] ^= 0xFF
+        with tempfile.TemporaryDirectory() as directory:
+            rover = Path(directory) / "rover.ubx"
+            rover.write_bytes(bytes(bad) + good + make_pvt_frame(2026, 12, 30, 7, 49, 34))
+            start, end = PRODUCTS.scan_rover_session(rover)
+        self.assertEqual(start, datetime(2026, 12, 30, 7, 15, 51, tzinfo=timezone.utc))
+        self.assertEqual(end, datetime(2026, 12, 30, 7, 49, 34, tzinfo=timezone.utc))
+
+    def test_gps_week_uses_gpst_across_utc_saturday(self):
+        stamp = datetime(2026, 12, 26, 23, 59, 50, tzinfo=timezone.utc)
+        self.assertEqual(PRODUCTS.gps_week_from_utc(stamp), 2451)
+        urls = PRODUCTS.gim_urls(stamp.date())
+        self.assertTrue(any("/gnss-products/2450/" in url for url in urls))
+        self.assertTrue(any("/gnss-products/2451/" in url for url in urls))
+
+    def test_cache_is_bound_to_each_rover_in_one_directory(self):
+        def downloader(url):
+            if "GIM" in url:
+                return None
+            if "BRD400DLR" in url and "2026363" in url:
+                return gzip.compress(ION_NAV.encode("ascii"))
+            if "BRDC00WRD_S" in url and "2026364" in url:
+                return gzip.compress(NAV_TEXT.encode("ascii"))
+            if "BRD400DLR" in url and "2026348" in url:
+                return gzip.compress(ION_NAV.encode("ascii"))
+            if "BRDC00WRD_S" in url and "2026349" in url:
+                return gzip.compress(
+                    NAV_TEXT.replace("2026 12 30", "2026 12 15").encode("ascii")
+                )
+            return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            first_rover = Path(directory) / "day364.ubx"
+            second_rover = Path(directory) / "day349.ubx"
+            first_rover.write_bytes(make_pvt_frame(2026, 12, 30, 7, 15, 51))
+            second_rover.write_bytes(make_pvt_frame(2026, 12, 15, 8, 32, 1))
+            first = PRODUCTS.ensure_dataset_products(
+                first_rover, downloader=downloader, retry_gim=False
+            )
+            second = PRODUCTS.ensure_dataset_products(
+                second_rover, downloader=downloader, retry_gim=False
+            )
+            self.assertNotEqual(first.navigation, second.navigation)
+            first_manifest = json.loads(first.manifest.read_text())
+            second_manifest = json.loads(second.manifest.read_text())
+            self.assertEqual(first_manifest["utc_start"], "2026-12-30T07:15:51+00:00")
+            self.assertEqual(second_manifest["utc_start"], "2026-12-15T08:32:01+00:00")
+            self.assertNotEqual(first_manifest["rover_sha256"], second_manifest["rover_sha256"])
+
+    def test_klobuchar_cache_retries_gim(self):
+        state = {"gim": False}
+
+        def downloader(url):
+            if "GIM" in url:
+                return gzip.compress(GIM_TEXT.encode("ascii")) if state["gim"] else None
+            if "BRD400DLR" in url and "2026363" in url:
+                return gzip.compress(ION_NAV.encode("ascii"))
+            if "BRDC00WRD_S" in url and "2026364" in url:
+                return gzip.compress(NAV_TEXT.encode("ascii"))
+            return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            rover = Path(directory) / "rover.ubx"
+            rover.write_bytes(make_pvt_frame(2026, 12, 30, 7, 15, 51))
+            first = PRODUCTS.ensure_dataset_products(rover, downloader=downloader, retry_gim=True)
+            self.assertEqual(first.ionosphere, "klobuchar")
+            state["gim"] = True
+            second = PRODUCTS.ensure_dataset_products(rover, downloader=downloader, retry_gim=True)
+            self.assertEqual(second.ionosphere, "gim")
+            self.assertIsNotNone(second.ionex)
+            self.assertTrue(second.ionex.is_file())
 
     def test_ensure_products_keeps_covering_gim(self):
         def downloader(url):
@@ -140,7 +218,9 @@ class DatasetProductTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             rover = Path(directory) / "rover.ubx"
             rover.write_bytes(make_pvt_frame(2026, 12, 30, 7, 15, 51))
-            products = PRODUCTS.ensure_dataset_products(rover, downloader=downloader, retry_gim=False)
+            products = PRODUCTS.ensure_dataset_products(
+                rover, downloader=downloader, retry_gim=False
+            )
             self.assertEqual(products.ionosphere, "gim")
             self.assertIsNotNone(products.ionex)
             self.assertTrue(products.ionex.is_file())

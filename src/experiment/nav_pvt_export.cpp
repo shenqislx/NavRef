@@ -21,6 +21,7 @@ namespace {
 constexpr double kRadToDeg = 57.295779513082320876;
 constexpr double kHeadingValidSpeedMps = 0.5;
 constexpr double kUnknownPdop = 99.99;
+constexpr double kUnknownSpeedAccuracyMps = 99.999;
 constexpr std::int64_t kNanosecondsPerDay = 86400LL * kNanosecondsPerSecond;
 constexpr int kUnixDaysAtGpsEpoch = 3657;
 
@@ -223,7 +224,7 @@ io::NavPvtResult make_nav_pvt(GnssTime time, const Eigen::Vector3d& position_ece
     pvt.motion_heading_deg = heading_deg;
     pvt.vehicle_heading_deg = heading_deg;
     pvt.vehicle_heading_valid = pvt.ground_speed_mps >= kHeadingValidSpeedMps;
-    pvt.speed_accuracy_mps = 0.0;
+    pvt.speed_accuracy_mps = kUnknownSpeedAccuracyMps;
     pvt.heading_accuracy_deg = pvt.vehicle_heading_valid ? 0.0 : 180.0;
     pvt.pdop = kUnknownPdop;
     return pvt;
@@ -262,54 +263,64 @@ NavPvtExportResult export_trajectory_nav_pvt(const std::filesystem::path& trajec
     if (output_ubx.has_parent_path()) {
         std::filesystem::create_directories(output_ubx.parent_path());
     }
-    std::ofstream output(output_ubx, std::ios::binary);
-    if (!output) {
-        throw std::runtime_error("Cannot create NAV-PVT UBX output");
-    }
-
-    NavPvtExportResult result;
-    std::string line;
-    while (std::getline(trajectory, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        const auto fields = split_csv(line);
-        if (fields.size() < 19) {
-            throw std::runtime_error("trajectory CSV row has too few fields");
-        }
-        if (fields[2] != "1") {
-            ++result.epochs_skipped;
-            continue;
-        }
-        const auto gpst_ns = std::stoll(fields[0]);
-        const Eigen::Vector3d position(parse_required_double(fields[4], "x_m"),
-                                       parse_required_double(fields[5], "y_m"),
-                                       parse_required_double(fields[6], "z_m"));
-        const Eigen::Vector3d velocity(parse_required_double(fields[7], "vx_mps"),
-                                       parse_required_double(fields[8], "vy_mps"),
-                                       parse_required_double(fields[9], "vz_mps"));
-        const Eigen::Vector3d sigma(parse_required_double(fields[15], "sigma_x_m"),
-                                    parse_required_double(fields[16], "sigma_y_m"),
-                                    parse_required_double(fields[17], "sigma_z_m"));
-        std::uint8_t num_sv = 0;
-        const auto found = satellites.find(gpst_ns);
-        if (found != satellites.end()) {
-            num_sv = found->second;
-        }
-        const auto pvt = make_nav_pvt(GnssTime::from_gpst_ns(gpst_ns), position, velocity, sigma,
-                                      fields[18], num_sv, gps_minus_utc_s);
-        const auto frame = io::encode_ubx_frame(0x01, 0x07, io::encode_nav_pvt_payload(pvt));
-        output.write(reinterpret_cast<const char*>(frame.data()),
-                     static_cast<std::streamsize>(frame.size()));
+    const auto temporary = output_ubx.string() + ".tmp";
+    std::filesystem::remove(temporary);
+    try {
+        std::ofstream output(temporary, std::ios::binary);
         if (!output) {
-            throw std::runtime_error("Failed to write NAV-PVT UBX output");
+            throw std::runtime_error("Cannot create NAV-PVT UBX output");
         }
-        ++result.epochs_written;
+
+        NavPvtExportResult result;
+        std::string line;
+        while (std::getline(trajectory, line)) {
+            if (line.empty()) {
+                continue;
+            }
+            const auto fields = split_csv(line);
+            if (fields.size() < 19) {
+                throw std::runtime_error("trajectory CSV row has too few fields");
+            }
+            if (fields[2] != "1") {
+                ++result.epochs_skipped;
+                continue;
+            }
+            const auto gpst_ns = std::stoll(fields[0]);
+            const Eigen::Vector3d position(parse_required_double(fields[4], "x_m"),
+                                           parse_required_double(fields[5], "y_m"),
+                                           parse_required_double(fields[6], "z_m"));
+            const Eigen::Vector3d velocity(parse_required_double(fields[7], "vx_mps"),
+                                           parse_required_double(fields[8], "vy_mps"),
+                                           parse_required_double(fields[9], "vz_mps"));
+            const Eigen::Vector3d sigma(parse_required_double(fields[15], "sigma_x_m"),
+                                        parse_required_double(fields[16], "sigma_y_m"),
+                                        parse_required_double(fields[17], "sigma_z_m"));
+            std::uint8_t num_sv = 0;
+            const auto found = satellites.find(gpst_ns);
+            if (found != satellites.end()) {
+                num_sv = found->second;
+            }
+            const auto pvt = make_nav_pvt(GnssTime::from_gpst_ns(gpst_ns), position, velocity, sigma,
+                                          fields[18], num_sv, gps_minus_utc_s);
+            const auto frame = io::encode_ubx_frame(0x01, 0x07, io::encode_nav_pvt_payload(pvt));
+            output.write(reinterpret_cast<const char*>(frame.data()),
+                         static_cast<std::streamsize>(frame.size()));
+            if (!output) {
+                throw std::runtime_error("Failed to write NAV-PVT UBX output");
+            }
+            ++result.epochs_written;
+        }
+        output.close();
+        if (result.epochs_written == 0) {
+            throw std::runtime_error("trajectory CSV has no valid epochs");
+        }
+        std::filesystem::rename(temporary, output_ubx);
+        return result;
+    } catch (...) {
+        std::filesystem::remove(temporary);
+        std::filesystem::remove(output_ubx);
+        throw;
     }
-    if (result.epochs_written == 0) {
-        throw std::runtime_error("trajectory CSV has no valid epochs");
-    }
-    return result;
 }
 
 }  /* namespace navref::experiment */

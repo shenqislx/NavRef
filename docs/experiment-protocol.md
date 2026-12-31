@@ -139,11 +139,11 @@ Phase 1.1 adds reusable UBX framing independently of experiment inspection. The 
 - Optional `fusion.enable_tdcp`, `fusion.enable_zupt` and `fusion.enable_zaru` default to true and support feature ablation. `ins.enable_nhc` remains the NHC switch.
 - `navref solve` refuses an existing output directory, writes `trajectory.csv`, `quality.csv`, `solve_summary.json`, `config.yaml`, `manifest.json` and `run.log`, and marks the manifest `failed` without a success trajectory when the solve cannot complete.
 - Optional `evaluation.reference: nav_pvt` writes `evaluation/comparison.csv` and `evaluation/benchmark_report.md`. RTS runs also write `evaluation/forward_comparison.csv`. Comparison rows keep the original columns and append `t_rel_s` and `heading_err_deg`. NAV-PVT remains an engineering baseline, not independent ground truth.
-- `navref export-nav-pvt --trajectory trajectory.csv --output reference.ubx` writes one UBX-NAV-PVT frame per valid trajectory epoch. `--quality quality.csv` fills `numSV`. UTC uses the configured GPST-minus-UTC offset. Carrier solution is left unset, mean-sea-level height repeats the ellipsoidal height, and the file is an interchange encoding rather than a receiver solution or certified ground truth.
+- `navref export-nav-pvt --trajectory trajectory.csv --output reference.ubx` writes one UBX-NAV-PVT frame per valid trajectory epoch. `--quality quality.csv` fills `numSV`. UTC uses the configured GPST-minus-UTC offset. Carrier solution is left unset, mean-sea-level height repeats the ellipsoidal height, and speed accuracy is written as 99.999 m/s because the trajectory file has no velocity covariance. The file is an interchange encoding rather than a receiver solution or certified ground truth. A failed export removes the temporary output.
 - Optional `evaluation.gnss_outage_windows` masks GNSS updates for configured relative-time intervals.
 - The Dec 18 ablation and outage suite is documented in [Dec 18 benchmark suite](dec18-benchmark.md).
 - `tools/run_ablation.py` runs the same feature ladder on a new UBX log. It is not bound to the Dec 18 hashes. INS cases load one shared `calibrate-time` result.
-- On first use, `tools/fetch_dataset_products.py` caches broadcast navigation and a covering GIM under the dataset `products/` directory. If no covering GIM is available, the cached navigation file is prepared for Klobuchar.
+- On first use, `tools/fetch_dataset_products.py` caches broadcast navigation and a covering GIM under `products/<rover-file>/`. The cache is reused only when the rover hash and session UTC span still match. If no covering GIM is available, the cached navigation file is prepared for Klobuchar, and a later run retries GIM.
 
 ## Offline product provenance and comparisons
 

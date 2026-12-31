@@ -132,7 +132,7 @@ python3 tools/run_ablation.py \
   --output-dir output/new_run_ablation
 ```
 
-If `--navigation` or `--ionex` is omitted, the runner downloads broadcast navigation and a covering GIM on first use and caches them in `<dataset>/products/`. A later run reuses that cache. If no GIM covers the session, the cached navigation file is prepared for Klobuchar. `--navigation` and `--ionex` still override the cache. `--refresh-products` downloads again. The same cache can be filled without solving:
+If `--navigation` or `--ionex` is omitted, the runner downloads broadcast navigation and a covering GIM on first use and caches them in `<dataset>/products/<rover-file>/`. A later run reuses that cache only when the rover hash and session UTC span still match. If no GIM covers the session, the cached navigation file is prepared for Klobuchar, and a later run retries GIM. `--navigation` and `--ionex` still override the cache. `--refresh-products` downloads again. The same cache can be filled without solving:
 
 ```bash
 python3 tools/fetch_dataset_products.py --rover data/new_dataset/rover.ubx

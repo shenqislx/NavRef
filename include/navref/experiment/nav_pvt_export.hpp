@@ -24,7 +24,9 @@ struct NavPvtExportResult {
  * @note The UBX file is an interchange encoding of a NavRef trajectory. It is not a
  * receiver solution and not independently certified ground truth. Carrier solution
  * is left unset. Mean-sea-level height repeats the ellipsoidal height because no
- * geoid model is applied.
+ * geoid model is applied. Speed accuracy is written as 99.999 m/s because the
+ * trajectory file has no velocity covariance. A failed export removes the
+ * temporary output.
  */
 [[nodiscard]] NavPvtExportResult export_trajectory_nav_pvt(
     const std::filesystem::path& trajectory_csv, const std::filesystem::path& output_ubx,
