@@ -229,3 +229,7 @@ Base-station MSM7 decoding produces the same `GnssObservation` units as RAWX: ps
 Modern RTCM MSM signal identifiers are used. Galileo E5aQ is MSM signal 23, not 19. BeiDou B1I is MSM signal 2 and B2a pilot is MSM signal 23. GPS L1 C/A is MSM signal 2 and GPS L5Q is MSM signal 23. Signals absent from the NavRef catalog remain `SignalId::Unknown` with the native MSM identifier preserved. GLONASS extended satellite information supplies the FDMA channel as transmitted value minus 7 when the value is in 0–13.
 
 The decoder does not form single or double differences, match rover and base epochs, or estimate a baseline. Those steps remain later Phase 4 work.
+
+## Phase 4.2 differential composition
+
+Epoch matching uses resolved GPST only and never interpolates carrier phase. Same-time constellation fragments are merged before matching. Single differences are rover minus base. Double differences are target minus reference within one constellation and signal. GLONASS pairs must share the same frequency channel, including the double-difference reference. Phase differences require both half-cycles to be free of an unresolved flag and both sides free of a reported cycle slip. Shared reference observations produce the expected off-diagonal covariance. Missing receiver sigmas use an illustrative fallback noise model. Reference-satellite changes and integer ambiguity bases remain later estimator work.
