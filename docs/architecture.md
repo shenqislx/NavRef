@@ -1,6 +1,6 @@
 # NavRef Software Architecture
 
-Status: accepted architecture (v0.11). Phase 0, Phase 1, Phase 2.0–2.4, including the Dec 18 NAV-PVT benchmark suite, are implemented as described below. Independent accuracy validation remains Phase 7. Phases 3–7 remain.
+Status: accepted architecture (v0.11). Phase 0, Phase 1, Phase 2.0–2.4, including the Dec 18 NAV-PVT benchmark suite, are implemented as described below. Phase 4.1 mixed NMEA/RTCM3 MSM7 base-station decoding is implemented. Independent accuracy validation remains Phase 7. Phases 3–7 remain.
 
 ## Purpose
 
@@ -55,7 +55,7 @@ NavRef/
   CMakePresets.json
 ```
 
-`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_ins` holds native ECEF mechanization and the 15-state error model. `navref_fusion` holds the multi-constellation (`G+E+C`) single-epoch SPP, Huber-IRLS Doppler, sequential position/velocity, nonlinear TDCP displacement, 21-state Delayed-State TDCP-ESKF dynamic time-offset calibrator, loosely coupled GNSS/INS ESKF with two-stage yaw and mounting calibration, and offline manifold RTS smoother. `navref_experiment` holds configuration, manifests, `sensor-audit`, bounded-memory `clock-assess`, time calibration, the Schema v2 `solve` runner, and NAV-PVT interchange export of a solved trajectory. Quality classification against an independent reference remains later work ([Phase 2 INS design](phase2-ins-design.md)).
+`navref_estimation` is the generic whitened weighted-least-squares kernel. `navref_ins` holds native ECEF mechanization and the 15-state error model. `navref_fusion` holds the multi-constellation (`G+E+C`) single-epoch SPP, Huber-IRLS Doppler, sequential position/velocity, nonlinear TDCP displacement, 21-state Delayed-State TDCP-ESKF dynamic time-offset calibrator, loosely coupled GNSS/INS ESKF with two-stage yaw and mounting calibration, and offline manifold RTS smoother. `navref_io` also frames mixed NMEA/RTCM3 streams and decodes MT1005/1006 station coordinates plus MSM7 GPS/GLONASS/Galileo/BeiDou observations. `navref_experiment` holds configuration, manifests, `sensor-audit`, bounded-memory `clock-assess`, time calibration, the Schema v2 `solve` runner, and NAV-PVT interchange export of a solved trajectory. Quality classification against an independent reference remains later work ([Phase 2 INS design](phase2-ins-design.md)).
 
 ## Common data types
 
@@ -182,3 +182,5 @@ Phase 1.9a adds opt-in continuous Huber-IRLS weighting (`RobustWeightingPolicy`)
 Phase 1.9b adds `ChronosClockTracker` to `navref_core`: a two-state bias-drift Kalman tracker with integrated-Wiener process noise, optional linear thermal feedforward, `BiasOnly` reset, multi-anchor averaging, Joseph-form updates, and explicit `ClockSyncStatus::{Unresolved, RelativeRateTracked, PhysicalOffsetCalibrated}`.
 
 Phase 1.9c adds `calibrate_tdcp_time_offset` to `navref_fusion`: a 21-state Delayed-State (Stochastic-Cloning) TDCP-ESKF dynamic time-offset calibrator in local NED using everywhere-$C^\infty$ Student-t and Smooth Pseudo-Huber profile log-likelihood, 5 s stationary block-bootstrap, dynamic excitation/curvature identifiability gates, and conservative `PhysicalOffsetCalibration` handoff to `ChronosClockTracker`. Cross-day validation on Dec 15 and Dec 18 road tests satisfies the entry gate for Phase 2 ([Phase 2 INS design](phase2-ins-design.md)).
+
+Phase 4.1 adds `RtcmReader` and MSM7 decoding in `navref_io`. Mixed NMEA/RTCM3 base files are framed with CRC-24Q, MT1005/1006 supply the station ARP, and 1077/1087/1097/1127 observations are normalized to `GnssEpoch`. Differencing, float RTK and integer ambiguity resolution remain later Phase 4 work.
