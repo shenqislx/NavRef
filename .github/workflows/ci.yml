@@ -53,3 +53,4 @@ jobs:
       - run: .venv/bin/python -m unittest discover -s tests/tools -p test_receiver_timebase.py
       - run: .venv/bin/python -m unittest discover -s tests/tools -p test_dec18_benchmark.py
       - run: .venv/bin/python -m unittest discover -s tests/tools -p test_ablation.py
+      - run: .venv/bin/python -m unittest discover -s tests/tools -p test_dataset_products.py

@@ -127,13 +127,17 @@ A later algorithm is compared with `benchmarks/dec18/reference_metrics.json`. A 
 ```bash
 python3 tools/run_ablation.py \
   --navref build/release/navref \
-  --rover /path/to/new.ubx \
-  --navigation /path/to/brdc.rnx \
-  --ionex /path/to/gim.inx \
+  --rover data/new_dataset/rover.ubx \
   --output-dir output/new_run_ablation
 ```
 
-`--ionex` is optional. Without it the runner sets `gnss.ionosphere` to `none`. The output directory must not already contain the case folders. Results are `ablation_metrics.json` and `ablation_report.md`. Do not compare a new log with `benchmarks/dec18/reference_metrics.json`.
+If `--navigation` or `--ionex` is omitted, the runner downloads broadcast navigation and a covering GIM on first use and caches them in `<dataset>/products/`. A later run reuses that cache. If no GIM covers the session, the cached navigation file is prepared for Klobuchar. `--navigation` and `--ionex` still override the cache. `--refresh-products` downloads again. The same cache can be filled without solving:
+
+```bash
+python3 tools/fetch_dataset_products.py --rover data/new_dataset/rover.ubx
+```
+
+The output directory must not already contain the case folders. Results are `ablation_metrics.json` and `ablation_report.md`. Do not compare a new log with `benchmarks/dec18/reference_metrics.json`.
 
 ## Target data flow
 

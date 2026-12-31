@@ -17,6 +17,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from fetch_dataset_products import ensure_dataset_products
+
 
 ROOT = Path(__file__).resolve().parents[1]
 ABLATION = [
@@ -301,6 +307,8 @@ def write_report(path: Path, metrics):
     ]
     if metrics["inputs"].get("ionex_sha256"):
         lines.append(f"- IONEX SHA-256: `{metrics['inputs']['ionex_sha256']}`")
+    if metrics["inputs"].get("ionosphere"):
+        lines.append(f"- Ionosphere: {metrics['inputs']['ionosphere']}")
     if metrics.get("clock_offset_s") is not None:
         lines.append(f"- Shared clock offset: {metrics['clock_offset_s']:.6f} s")
     lines.extend(
@@ -336,11 +344,12 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--navref", type=Path, default=ROOT / "build" / "release" / "navref")
     parser.add_argument("--rover", type=Path, required=True)
-    parser.add_argument("--navigation", type=Path, required=True)
+    parser.add_argument("--navigation", type=Path)
     parser.add_argument("--ionex", type=Path)
     parser.add_argument("--clock-calibration", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--ionosphere", choices=("none", "klobuchar", "gim"), default=None)
+    parser.add_argument("--refresh-products", action="store_true")
     parser.add_argument("--gps-minus-utc-s", type=int, default=18)
     parser.add_argument("--elevation-mask-deg", type=float, default=10.0)
     parser.add_argument("--pressure-hpa", type=float, default=1013.25)
@@ -355,8 +364,16 @@ def main():
     """Calibrate once, run the ablation ladder, and write a report."""
     args = parse_args()
     args.rover = resolve_cli_path(args.rover)
-    args.navigation = resolve_cli_path(args.navigation)
     args.navref = resolve_cli_path(args.navref)
+    if args.navigation is None or (args.ionex is None and args.ionosphere != "none"):
+        products = ensure_dataset_products(args.rover, refresh=args.refresh_products)
+        if args.navigation is None:
+            args.navigation = products.navigation
+        if args.ionex is None and products.ionex is not None and args.ionosphere in (None, "gim"):
+            args.ionex = products.ionex
+        if args.ionosphere is None:
+            args.ionosphere = products.ionosphere if args.ionex is None else "gim"
+    args.navigation = resolve_cli_path(args.navigation)
     if args.ionex:
         args.ionex = resolve_cli_path(args.ionex)
     if args.clock_calibration:
@@ -376,6 +393,7 @@ def main():
     inputs = {
         "rover_sha256": sha256_file(args.rover),
         "navigation_sha256": sha256_file(args.navigation),
+        "ionosphere": args.ionosphere,
     }
     if args.ionex:
         inputs["ionex_sha256"] = sha256_file(args.ionex)

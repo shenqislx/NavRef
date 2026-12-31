@@ -142,6 +142,7 @@ Phase 1.1 adds reusable UBX framing independently of experiment inspection. The 
 - Optional `evaluation.gnss_outage_windows` masks GNSS updates for configured relative-time intervals.
 - The Dec 18 ablation and outage suite is documented in [Dec 18 benchmark suite](dec18-benchmark.md).
 - `tools/run_ablation.py` runs the same feature ladder on a new UBX log. It is not bound to the Dec 18 hashes. INS cases load one shared `calibrate-time` result.
+- On first use, `tools/fetch_dataset_products.py` caches broadcast navigation and a covering GIM under the dataset `products/` directory. If no covering GIM is available, the cached navigation file is prepared for Klobuchar.
 
 ## Offline product provenance and comparisons
 
