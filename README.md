@@ -190,7 +190,7 @@ Phase 2 and later (see [Phase 2 INS design](docs/phase2-ins-design.md)):
 - [x] Phase 2.3: Offline backward RTS smoother (`Mnemosyne` history + `Penelope` smoother).
 - [x] Phase 2.4: Schema v2 `navref solve` CLI and Dec 18 NAV-PVT benchmark suite. Independent accuracy validation remains Phase 7.
 - [ ] Phase 3: Tightly coupled GNSS/INS integration (pseudorange, Doppler, and carrier-phase differences).
-- [ ] Phase 4: Differential GNSS and RTK, including carrier-phase ambiguity resolution. Phase 4.1 mixed NMEA/RTCM3 MSM7 base-station decoding is in the tree; differencing, float RTK and integer fixing remain.
+- [ ] Phase 4: Differential GNSS and RTK, including carrier-phase ambiguity resolution. Phase 4.1 MSM7 decoding and Phase 4.2 epoch matching plus single/double differences are in the tree; float RTK and integer fixing remain.
 - [ ] Phase 6: Batch estimation / factor graph optimization.
 - [ ] Phase 7: Independent accuracy and uncertainty validation.
 
