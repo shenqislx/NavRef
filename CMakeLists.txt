@@ -120,6 +120,7 @@ add_library(navref_fusion STATIC
     src/fusion/tdcp_time_offset_calibrator.cpp
     src/fusion/loosely_coupled_eskf.cpp
     src/fusion/rts_smoother.cpp
+    src/fusion/float_rtk.cpp
 )
 target_link_libraries(navref_fusion PUBLIC navref_estimation navref_gnss navref_ins)
 target_link_libraries(navref_experiment PRIVATE navref_fusion)
@@ -178,6 +179,7 @@ if(BUILD_TESTING)
         tests/fusion/tdcp_time_offset_calibrator_test.cpp
         tests/fusion/loosely_coupled_eskf_test.cpp
         tests/fusion/rts_smoother_test.cpp
+        tests/fusion/float_rtk_test.cpp
     )
     target_link_libraries(navref_tests PRIVATE navref_fusion navref_ins navref_gnss navref_io navref_experiment GTest::gtest_main fmt::fmt yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json)
     include(GoogleTest)

@@ -1,6 +1,6 @@
 # NavRef Mathematical Reference
 
-Living theoretical reference — v0.46. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
+Living theoretical reference — v0.47. INS, manifold, GNSS and state lifecycle conventions are accepted. This document is the source of truth for equations, assumptions, signs, derivations, and mathematical explanations. Update it alongside algorithm code, including changes to approximations and validation. Engineering documents describe responsibilities and interfaces and link here rather than duplicating equations.
 
 ## 1. Notation and time
 
@@ -378,6 +378,8 @@ Differencing is an observation-composition operation; the shared physical predic
 For independent equal-variance undifferenced measurements with variance $\sigma^2$ at both receivers, same-reference double differences have diagonal $4\sigma^2$ and off-diagonal $2\sigma^2$. In general use the full covariance. For correlated observations or rank-deficient transformations use a rank-aware factorization; do not invert a singular covariance.
 
 A phase double-difference ambiguity is integer only under compatible signals, continuous arcs and appropriate hardware bias handling. GLONASS FDMA wavelength/inter-frequency biases require dedicated treatment; exclude unsupported cases from the initial fixing baseline. Changing the reference satellite requires a consistent ambiguity basis transformation and covariance/cross-covariance mapping, or explicit reinitialization.
+
+The Phase 4.3 float RTK epoch solver predicts each undifferenced range as geometric range minus the satellite-clock correction, then forms the same double differences on predictions and observations. Code residuals are observed minus predicted double-difference range. Phase residuals are observed double-difference phase in metres minus predicted range minus a float ambiguity state in metres. The state is rover ECEF position and one float ambiguity per retained double-difference phase. The known base position is held fixed. Atmosphere and hardware biases are neglected in this first slice. A signal group prefers a reference satellite that has every enabled observable, and falls back to a code-only or phase-only reference when no complete reference exists, so unresolved half-cycles do not discard usable code rows. If the selected reference changes between iterations, float ambiguities are remapped by $n_i^{(q)}=n_i^{(r)}-n_q^{(r)}$ when the new reference was present in the previous basis; otherwise that group is reinitialized. The solve succeeds only when the position increment meets the configured tolerance; exhausted iterations return non-convergence.
 
 ### RAWX decoding scales (Phase 1.2)
 

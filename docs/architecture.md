@@ -1,6 +1,6 @@
 # NavRef Software Architecture
 
-Status: accepted architecture (v0.11). Phase 0, Phase 1, Phase 2.0–2.4, including the Dec 18 NAV-PVT benchmark suite, are implemented as described below. Phase 4.1 mixed NMEA/RTCM3 MSM7 base-station decoding and Phase 4.2 epoch matching plus single/double differences are implemented. Independent accuracy validation remains Phase 7. Phases 3–7 remain.
+Status: accepted architecture (v0.11). Phase 0, Phase 1, Phase 2.0–2.4, including the Dec 18 NAV-PVT benchmark suite, are implemented as described below. Phase 4.1 mixed NMEA/RTCM3 MSM7 base-station decoding, Phase 4.2 epoch matching plus single/double differences, and Phase 4.3 GNSS-only float RTK are implemented. Independent accuracy validation remains Phase 7. Phases 3–7 remain.
 
 ## Purpose
 
@@ -183,4 +183,4 @@ Phase 1.9b adds `ChronosClockTracker` to `navref_core`: a two-state bias-drift K
 
 Phase 1.9c adds `calibrate_tdcp_time_offset` to `navref_fusion`: a 21-state Delayed-State (Stochastic-Cloning) TDCP-ESKF dynamic time-offset calibrator in local NED using everywhere-$C^\infty$ Student-t and Smooth Pseudo-Huber profile log-likelihood, 5 s stationary block-bootstrap, dynamic excitation/curvature identifiability gates, and conservative `PhysicalOffsetCalibration` handoff to `ChronosClockTracker`. Cross-day validation on Dec 15 and Dec 18 road tests satisfies the entry gate for Phase 2 ([Phase 2 INS design](phase2-ins-design.md)).
 
-Phase 4.1 adds `RtcmReader` and MSM7 decoding in `navref_io`. Mixed NMEA/RTCM3 base files are framed with CRC-24Q, MT1005/1006 supply the station ARP, and 1077/1087/1097/1127 observations are normalized to `GnssEpoch`. Phase 4.2 adds same-time epoch merging, nearest-epoch matching and rover-minus-base / target-minus-reference differencing in `navref_gnss`. Float RTK and integer ambiguity resolution remain later Phase 4 work.
+Phase 4.1 adds `RtcmReader` and MSM7 decoding in `navref_io`. Mixed NMEA/RTCM3 base files are framed with CRC-24Q, MT1005/1006 supply the station ARP, and 1077/1087/1097/1127 observations are normalized to `GnssEpoch`. Phase 4.2 adds same-time epoch merging, nearest-epoch matching and rover-minus-base / target-minus-reference differencing in `navref_gnss`. Phase 4.3 adds a GNSS-only float RTK epoch solver in `navref_fusion`. Integer ambiguity resolution remains later Phase 4 work.

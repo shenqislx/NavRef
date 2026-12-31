@@ -233,3 +233,7 @@ The decoder does not form single or double differences, match rover and base epo
 ## Phase 4.2 differential composition
 
 Epoch matching uses resolved GPST only and never interpolates carrier phase. Same-time constellation fragments are merged before matching. Single differences are rover minus base. Double differences are target minus reference within one constellation and signal. GLONASS pairs must share the same frequency channel, including the double-difference reference. Phase differences require both half-cycles to be free of an unresolved flag and both sides free of a reported cycle slip. Shared reference observations produce the expected off-diagonal covariance. Missing receiver sigmas use an illustrative fallback noise model. Reference-satellite changes and integer ambiguity bases remain later estimator work.
+
+## Phase 4.3 float RTK
+
+Float RTK estimates rover position and float double-difference ambiguities from matched rover and base observations. The base ARP is known and fixed. Receiver clocks cancel in the double differences. Unresolved half-cycles drop the affected phase rows and keep usable code rows. A reference-satellite change remaps the float ambiguities of that signal group. The first solver is single-epoch and does not yet carry ambiguities across epochs or fix integers.
