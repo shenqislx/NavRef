@@ -70,6 +70,7 @@ add_library(navref_experiment STATIC
     src/experiment/clock_assessment.cpp
     src/experiment/time_calibration.cpp
     src/experiment/solve.cpp
+    src/experiment/nav_pvt_export.cpp
 )
 target_link_libraries(navref_experiment PUBLIC navref_core
     PRIVATE yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json navref_picosha2)
@@ -145,6 +146,7 @@ if(BUILD_TESTING)
         tests/experiment/clock_assessment_test.cpp
         tests/experiment/time_calibration_test.cpp
         tests/experiment/solve_test.cpp
+        tests/experiment/nav_pvt_export_test.cpp
         tests/io/ubx_reader_test.cpp
         tests/io/ubx_rawx_test.cpp
         tests/io/ubx_nav_pvt_test.cpp
@@ -185,6 +187,7 @@ if(BUILD_TESTING)
     add_test(NAME cli_clock_assess_help COMMAND navref clock-assess --help)
     add_test(NAME cli_calibrate_time_help COMMAND navref calibrate-time --help)
     add_test(NAME cli_solve_help COMMAND navref solve --help)
+    add_test(NAME cli_export_nav_pvt_help COMMAND navref export-nav-pvt --help)
     add_test(NAME cli_clock_assess_empty COMMAND ${CMAKE_COMMAND}
         -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/clock-assess-cli-test
         -P ${PROJECT_SOURCE_DIR}/tests/experiment/clock_assessment_cli.cmake)
@@ -197,4 +200,7 @@ if(BUILD_TESTING)
     add_test(NAME cli_solve_empty COMMAND ${CMAKE_COMMAND}
         -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/solve-cli-test
         -P ${PROJECT_SOURCE_DIR}/tests/experiment/solve_cli.cmake)
+    add_test(NAME cli_export_nav_pvt_empty COMMAND ${CMAKE_COMMAND}
+        -DNAVREF=$<TARGET_FILE:navref> -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/export-nav-pvt-cli-test
+        -P ${PROJECT_SOURCE_DIR}/tests/experiment/nav_pvt_export_cli.cmake)
 endif()

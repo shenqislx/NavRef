@@ -2,8 +2,10 @@
 #include "navref/io/ubx_payload.hpp"
 #include "navref/math/atlas.hpp"
 
+#include <algorithm>
 #include <bitset>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -334,6 +336,207 @@ std::optional<NavPvtEcef> nav_pvt_wgs84_ecef(const NavPvtResult& pvt) {
         atlas::rotation_ecef_to_ned(llh).transpose()*pvt.velocity_ned_mps};
     if(!out.position_ecef_m.allFinite() || !out.velocity_ecef_mps.allFinite()) return std::nullopt;
     return out;
+}
+
+namespace {
+
+/**
+ * @brief Write one little-endian unsigned field into a payload.
+ * @param payload Destination payload.
+ * @param offset Byte offset.
+ * @param value Unsigned bits.
+ * @param width Field width in bytes.
+ */
+void put_unsigned(std::vector<std::uint8_t>& payload, std::size_t offset, std::uint64_t value,
+                  std::size_t width) {
+    for (std::size_t i = 0; i < width; ++i) {
+        payload.at(offset + i) = static_cast<std::uint8_t>(value >> (8 * i));
+    }
+}
+
+/**
+ * @brief Quantize a finite scaled integer, rejecting overflow.
+ * @param value Physical value.
+ * @param lsb Protocol least-significant-bit scale.
+ * @param minimum Inclusive lower bound.
+ * @param maximum Inclusive upper bound.
+ * @return Rounded integer.
+ * @throws std::invalid_argument If the value is non-finite or outside the integer range.
+ */
+std::int64_t quantize(double value, double lsb, std::int64_t minimum, std::int64_t maximum) {
+    if (!std::isfinite(value) || !(lsb > 0.0)) {
+        throw std::invalid_argument("NAV-PVT field is non-finite");
+    }
+    const double scaled = std::round(value / lsb);
+    if (scaled < static_cast<double>(minimum) || scaled > static_cast<double>(maximum)) {
+        throw std::invalid_argument("NAV-PVT field exceeds the protocol integer range");
+    }
+    return static_cast<std::int64_t>(scaled);
+}
+
+}
+
+/**
+ * @brief Encode one F9 LAP 92-byte NAV-PVT payload from scaled fields.
+ * @param pvt Solution fields to pack.
+ * @return Little-endian payload.
+ */
+std::vector<std::uint8_t> encode_nav_pvt_payload(const NavPvtResult& pvt) {
+    std::vector<std::uint8_t> payload(kPayloadBytes, 0);
+    put_unsigned(payload, 0, pvt.itow_ms, 4);
+    put_unsigned(payload, 4, pvt.utc.year, 2);
+    payload[6] = pvt.utc.month;
+    payload[7] = pvt.utc.day;
+    payload[8] = pvt.utc.hour;
+    payload[9] = pvt.utc.minute;
+    payload[10] = pvt.utc.second;
+    std::uint8_t valid = 0;
+    if (pvt.utc.valid_date) {
+        valid = static_cast<std::uint8_t>(valid | 0x01);
+    }
+    if (pvt.utc.valid_time) {
+        valid = static_cast<std::uint8_t>(valid | 0x02);
+    }
+    if (pvt.utc.fully_resolved) {
+        valid = static_cast<std::uint8_t>(valid | 0x04);
+    }
+    if (pvt.magnetic_declination_valid) {
+        valid = static_cast<std::uint8_t>(valid | 0x08);
+    }
+    payload[11] = valid;
+    put_unsigned(payload, 12, pvt.utc.accuracy_ns, 4);
+    put_unsigned(payload, 16, static_cast<std::uint32_t>(pvt.utc.nano), 4);
+    payload[20] = pvt.native_fix_type;
+    std::uint8_t flags = 0;
+    if (pvt.fix_ok) {
+        flags = static_cast<std::uint8_t>(flags | 0x01);
+    }
+    if (pvt.differential_solution) {
+        flags = static_cast<std::uint8_t>(flags | 0x02);
+    }
+    if (pvt.vehicle_heading_valid) {
+        flags = static_cast<std::uint8_t>(flags | 0x20);
+    }
+    flags = static_cast<std::uint8_t>(
+        flags | (static_cast<std::uint8_t>(pvt.carrier_solution) & 0x03) << 6);
+    payload[21] = flags;
+    payload[22] = pvt.flags2;
+    payload[23] = pvt.num_sv;
+    put_unsigned(
+        payload, 24,
+        static_cast<std::uint32_t>(quantize(pvt.longitude_deg, 1e-7, -1800000000, 1800000000)), 4);
+    put_unsigned(payload, 28,
+                 static_cast<std::uint32_t>(quantize(pvt.latitude_deg, 1e-7, -900000000, 900000000)),
+                 4);
+    put_unsigned(payload, 32,
+                 static_cast<std::uint32_t>(quantize(pvt.ellipsoidal_height_m, 1e-3,
+                                                     std::numeric_limits<std::int32_t>::min(),
+                                                     std::numeric_limits<std::int32_t>::max())),
+                 4);
+    put_unsigned(payload, 36,
+                 static_cast<std::uint32_t>(quantize(pvt.msl_height_m, 1e-3,
+                                                     std::numeric_limits<std::int32_t>::min(),
+                                                     std::numeric_limits<std::int32_t>::max())),
+                 4);
+    put_unsigned(payload, 40,
+                 static_cast<std::uint32_t>(quantize(pvt.horizontal_accuracy_m, 1e-3, 0,
+                                                     std::numeric_limits<std::uint32_t>::max())),
+                 4);
+    put_unsigned(payload, 44,
+                 static_cast<std::uint32_t>(quantize(pvt.vertical_accuracy_m, 1e-3, 0,
+                                                     std::numeric_limits<std::uint32_t>::max())),
+                 4);
+    put_unsigned(payload, 48,
+                 static_cast<std::uint32_t>(quantize(pvt.velocity_ned_mps.x(), 1e-3,
+                                                     std::numeric_limits<std::int32_t>::min(),
+                                                     std::numeric_limits<std::int32_t>::max())),
+                 4);
+    put_unsigned(payload, 52,
+                 static_cast<std::uint32_t>(quantize(pvt.velocity_ned_mps.y(), 1e-3,
+                                                     std::numeric_limits<std::int32_t>::min(),
+                                                     std::numeric_limits<std::int32_t>::max())),
+                 4);
+    put_unsigned(payload, 56,
+                 static_cast<std::uint32_t>(quantize(pvt.velocity_ned_mps.z(), 1e-3,
+                                                     std::numeric_limits<std::int32_t>::min(),
+                                                     std::numeric_limits<std::int32_t>::max())),
+                 4);
+    put_unsigned(payload, 60,
+                 static_cast<std::uint32_t>(quantize(pvt.ground_speed_mps, 1e-3,
+                                                     std::numeric_limits<std::int32_t>::min(),
+                                                     std::numeric_limits<std::int32_t>::max())),
+                 4);
+    put_unsigned(payload, 64,
+                 static_cast<std::uint32_t>(quantize(pvt.motion_heading_deg, 1e-5,
+                                                     std::numeric_limits<std::int32_t>::min(),
+                                                     std::numeric_limits<std::int32_t>::max())),
+                 4);
+    put_unsigned(payload, 68,
+                 static_cast<std::uint32_t>(quantize(pvt.speed_accuracy_mps, 1e-3, 0,
+                                                     std::numeric_limits<std::uint32_t>::max())),
+                 4);
+    put_unsigned(payload, 72,
+                 static_cast<std::uint32_t>(quantize(pvt.heading_accuracy_deg, 1e-5, 0,
+                                                     std::numeric_limits<std::uint32_t>::max())),
+                 4);
+    put_unsigned(payload, 76,
+                 static_cast<std::uint32_t>(quantize(pvt.pdop, 1e-2, 0,
+                                                     std::numeric_limits<std::uint16_t>::max())),
+                 2);
+    std::uint16_t flags3 = pvt.flags3;
+    if (pvt.invalid_llh) {
+        flags3 = static_cast<std::uint16_t>(flags3 | 0x0001);
+    } else {
+        flags3 = static_cast<std::uint16_t>(flags3 & ~0x0001);
+    }
+    put_unsigned(payload, 78, flags3, 2);
+    put_unsigned(payload, 84,
+                 static_cast<std::uint32_t>(quantize(pvt.vehicle_heading_deg, 1e-5,
+                                                     std::numeric_limits<std::int32_t>::min(),
+                                                     std::numeric_limits<std::int32_t>::max())),
+                 4);
+    put_unsigned(payload, 88,
+                 static_cast<std::uint32_t>(static_cast<std::int16_t>(
+                     quantize(pvt.magnetic_declination_deg, 1e-2,
+                              std::numeric_limits<std::int16_t>::min(),
+                              std::numeric_limits<std::int16_t>::max()))),
+                 2);
+    put_unsigned(payload, 90,
+                 static_cast<std::uint32_t>(quantize(pvt.magnetic_accuracy_deg, 1e-2, 0,
+                                                     std::numeric_limits<std::uint16_t>::max())),
+                 2);
+    return payload;
+}
+
+/**
+ * @brief Wrap a payload in a checksum-valid UBX frame.
+ * @param message_class UBX class byte.
+ * @param message_id UBX identifier byte.
+ * @param payload Message payload.
+ * @return Complete frame.
+ */
+std::vector<std::uint8_t> encode_ubx_frame(std::uint8_t message_class, std::uint8_t message_id,
+                                           const std::vector<std::uint8_t>& payload) {
+    if (payload.size() > 65535) {
+        throw std::invalid_argument("UBX payload exceeds uint16 length");
+    }
+    std::vector<std::uint8_t> frame(8 + payload.size());
+    frame[0] = 0xb5;
+    frame[1] = 0x62;
+    frame[2] = message_class;
+    frame[3] = message_id;
+    frame[4] = static_cast<std::uint8_t>(payload.size() & 0xff);
+    frame[5] = static_cast<std::uint8_t>((payload.size() >> 8) & 0xff);
+    std::copy(payload.begin(), payload.end(), frame.begin() + 6);
+    std::uint8_t ck_a = 0;
+    std::uint8_t ck_b = 0;
+    for (std::size_t i = 2; i < frame.size() - 2; ++i) {
+        ck_a = static_cast<std::uint8_t>(ck_a + frame[i]);
+        ck_b = static_cast<std::uint8_t>(ck_b + ck_a);
+    }
+    frame[frame.size() - 2] = ck_a;
+    frame[frame.size() - 1] = ck_b;
+    return frame;
 }
 
 // NAV-ATT / NAV-STATUS

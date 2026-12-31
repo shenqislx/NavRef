@@ -160,6 +160,29 @@ struct NavPvtEcef {
  */
 [[nodiscard]] std::optional<NavPvtEcef> nav_pvt_wgs84_ecef(const NavPvtResult& pvt);
 
+/**
+ * @brief Encode one F9 LAP 92-byte NAV-PVT payload from scaled fields.
+ * @param pvt Solution fields to pack. Source identities are ignored.
+ * @return Little-endian 92-byte payload.
+ * @throws std::invalid_argument If a packed field is non-finite or outside the protocol range.
+ * @note Longitude, latitude, height, velocity and heading are rounded to the NAV-PVT LSBs.
+ * Raw flag bytes are rebuilt from the decoded semantic flags. This writes an interchange
+ * payload; it does not claim that the source was a receiver NAV-PVT solution.
+ */
+[[nodiscard]] std::vector<std::uint8_t> encode_nav_pvt_payload(const NavPvtResult& pvt);
+
+/**
+ * @brief Wrap a payload in a checksum-valid UBX frame.
+ * @param message_class UBX class byte.
+ * @param message_id UBX identifier byte.
+ * @param payload Message payload, at most 65535 bytes.
+ * @return Complete frame including sync bytes and CK_A/CK_B.
+ * @throws std::invalid_argument If the payload exceeds the protocol length.
+ */
+[[nodiscard]] std::vector<std::uint8_t> encode_ubx_frame(
+    std::uint8_t message_class, std::uint8_t message_id,
+    const std::vector<std::uint8_t>& payload);
+
 // NAV-ATT / NAV-STATUS
 
 struct NavAttResult {

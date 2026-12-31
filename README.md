@@ -46,13 +46,14 @@ Static libraries:
 
 ## Command line
 
-`navref` exposes help, version, `validate`, `inspect`, `prepare`, `sensor-audit`, `clock-assess`, `calibrate-time`, and `solve`.
+`navref` exposes help, version, `validate`, `inspect`, `prepare`, `sensor-audit`, `clock-assess`, `calibrate-time`, `solve`, and `export-nav-pvt`.
 
 - `validate` checks the schema and that configured inputs exist and are readable. `inspect` reports role, size, and SHA-256. `prepare` creates a new output directory with `config.yaml`, `manifest.json`, and `run.log`. Status `prepared` means metadata only. These three commands leave the file bytes undecoded and do not call the solvers.
 - `sensor-audit` decodes one mixed UBX/NMEA recording into native GNSS and IMU timing diagnostics (including `NAV-CLOCK`, `NMEA` RMC/GGA, and receiver configuration exports). See [sensor timing assessment](docs/sensor-timing-assessment.md).
 - `clock-assess` runs bounded-memory long-duration clock diagnostics (e.g., 24 h multi-GB logs), exporting native counter segments, per-axis MEAS sequence stats, file-order rate windows, frozen-training/held-out uptime fits, and optional timebase CSVs without asserting absolute sensor synchronization.
 - `calibrate-time` executes the end-to-end Phase 1.8 (`G+E+C` `ReceiverLocalTag` SPP + Huber-IRLS TDCP) + Phase 1.9b (`ChronosClockTracker`) + Phase 1.9c (21-state Delayed-State TDCP-ESKF) dynamic physical time-offset calibration from a UBX log and RINEX navigation file, supporting both wire-order (`--anchor-mode wire`) and `ESF-MEAS.calibTtag`/`NAV-STATUS.msss` latency-de-embedded (`--anchor-mode calib-tag`) anchor modes and exporting `time_calibration_summary.json` plus profile/residual/anchor CSVs.
 - `solve` executes a Schema v2 configured pipeline: broadcast SPP/Doppler/TDCP, optional loosely coupled ESKF, optional RTS smoothing, trajectory/quality export, and an optional NAV-PVT engineering comparison. Precise product mode is rejected until a later schema wires SP3/CLK/Bias-SINEX into the experiment runner.
+- `export-nav-pvt` converts a Schema v2 `trajectory.csv` into checksum-valid UBX-NAV-PVT frames. Optional `--quality` fills `numSV`. The file is an interchange encoding of the NavRef trajectory so existing NAV-PVT readers can consume it as a reference. It is not a receiver solution and not independently certified ground truth.
 
 Library entry points `solve_pseudorange_position_epoch`, `solve_doppler_velocity_epoch`, `solve_position_velocity_epoch`, `solve_tdcp_displacement`, `ChronosClockTracker`, and `calibrate_tdcp_time_offset` are covered by unit tests and validated offline on real F9K road tests (see [Issue #30](https://github.com/shenqislx/NavRef/issues/30)).
 
@@ -127,13 +128,17 @@ A later algorithm is compared with `benchmarks/dec18/reference_metrics.json`. A 
 ```bash
 python3 tools/run_ablation.py \
   --navref build/release/navref \
-  --rover /path/to/new.ubx \
-  --navigation /path/to/brdc.rnx \
-  --ionex /path/to/gim.inx \
+  --rover data/new_dataset/rover.ubx \
   --output-dir output/new_run_ablation
 ```
 
-`--ionex` is optional. Without it the runner sets `gnss.ionosphere` to `none`. The output directory must not already contain the case folders. Results are `ablation_metrics.json` and `ablation_report.md`. Do not compare a new log with `benchmarks/dec18/reference_metrics.json`.
+If `--navigation` or `--ionex` is omitted, the runner downloads broadcast navigation and a covering GIM on first use and caches them in `<dataset>/products/<rover-file>/`. A later run reuses that cache only when the rover hash and session UTC span still match. If no GIM covers the session, the cached navigation file is prepared for Klobuchar, and a later run retries GIM. `--navigation` and `--ionex` still override the cache. `--refresh-products` downloads again. The same cache can be filled without solving:
+
+```bash
+python3 tools/fetch_dataset_products.py --rover data/new_dataset/rover.ubx
+```
+
+The output directory must not already contain the case folders. Results are `ablation_metrics.json` and `ablation_report.md`. Do not compare a new log with `benchmarks/dec18/reference_metrics.json`.
 
 ## Target data flow
 

@@ -4,6 +4,7 @@
 #include "navref/experiment/sensor_audit.hpp"
 #include "navref/experiment/clock_assessment.hpp"
 #include "navref/experiment/time_calibration.hpp"
+#include "navref/experiment/nav_pvt_export.hpp"
 #include "navref/experiment/solve.hpp"
 #include <fstream>
 #include <stdexcept>
@@ -85,6 +86,19 @@ int main(int argc, char** argv) {
     solve->add_option("--config", solve_path)->required();
     auto* solve_output_option = solve->add_option("--output-dir", solve_output_override);
     auto* solve_log_option = solve->add_option("--log-level", solve_log_override);
+
+    std::string export_trajectory;
+    std::string export_quality;
+    std::string export_output;
+    int export_gps_minus_utc_s = 18;
+    auto* export_pvt = app.add_subcommand(
+        "export-nav-pvt", "Convert a solve trajectory into UBX-NAV-PVT interchange frames");
+    export_pvt->add_option("--trajectory", export_trajectory, "Schema v2 trajectory.csv")
+        ->required();
+    export_pvt->add_option("--output", export_output, "Destination UBX file")->required();
+    export_pvt->add_option("--quality", export_quality, "Optional quality.csv for satellite counts");
+    export_pvt->add_option("--gps-minus-utc-s", export_gps_minus_utc_s, "GPST minus UTC in seconds")
+        ->check(CLI::Range(0, 64));
 
     CLI11_PARSE(app, argc, argv);
     try {
@@ -252,6 +266,11 @@ int main(int argc, char** argv) {
             if (result.status != SolveStatus::Success) {
                 return 2;
             }
+        } else if (*export_pvt) {
+            const auto result = export_trajectory_nav_pvt(
+                export_trajectory, export_output, export_quality, export_gps_minus_utc_s);
+            fmt::print("Wrote {} NAV-PVT epochs to {} (skipped {})\n", result.epochs_written,
+                       export_output, result.epochs_skipped);
         } else {
             fmt::print("{}", app.help());
         }
