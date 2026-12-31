@@ -85,7 +85,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(navref_experiment PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(navref_io STATIC src/io/ubx_reader.cpp src/io/ubx_payload.cpp src/io/ubx_protocol.cpp src/io/nmea_protocol.cpp src/io/rinex_nav.cpp src/io/ionex_reader.cpp src/io/precise_products_reader.cpp src/io/bias_sinex_reader.cpp)
+add_library(navref_io STATIC src/io/ubx_reader.cpp src/io/ubx_payload.cpp src/io/ubx_protocol.cpp src/io/nmea_protocol.cpp src/io/rtcm_reader.cpp src/io/rtcm_protocol.cpp src/io/rinex_nav.cpp src/io/ionex_reader.cpp src/io/precise_products_reader.cpp src/io/bias_sinex_reader.cpp)
 target_link_libraries(navref_io PUBLIC navref_core)
 target_link_libraries(navref_experiment PRIVATE navref_io)
 target_include_directories(navref_io PUBLIC "${PROJECT_SOURCE_DIR}/include")
@@ -151,6 +151,8 @@ if(BUILD_TESTING)
         tests/io/ubx_rawx_test.cpp
         tests/io/ubx_nav_pvt_test.cpp
         tests/io/ubx_esf_test.cpp
+        tests/io/rtcm_reader_test.cpp
+        tests/io/rtcm_msm_test.cpp
         tests/io/rinex_nav_test.cpp
         tests/gnss/oracle_test.cpp
         tests/gnss/observation_model_test.cpp

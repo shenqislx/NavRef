@@ -4,7 +4,7 @@
 
 NavRef aims to generate ground-truth-grade reference trajectories from native GNSS and inertial measurements recorded by the u-blox ZED-F9K module, using off-receiver sensor fusion, carrier-phase positioning, and offline smoothing.
 
-Phase 0, Phase 1, and Phase 2 through the Schema v2 `navref solve` runner and the Dec 18 NAV-PVT benchmark suite are implemented. Independent accuracy validation remains Phase 7. The suite is defined in [Dec 18 benchmark suite](docs/dec18-benchmark.md). The libraries decode mixed UBX/NMEA and multi-constellation RINEX/IONEX/SP3/CLK/Bias-SINEX inputs, solve multi-constellation (`GPS + Galileo + BeiDou`) code SPP, Huber-IRLS Doppler velocity, and nonlinear Time-Differenced Carrier Phase (TDCP) displacement, track IMU-to-GNSS relative clock rate via `ChronosClockTracker`, and calibrate physical IMU-to-GNSS time offset via a 21-state Delayed-State TDCP-ESKF (`calibrate_tdcp_time_offset`). Native ECEF strapdown mechanization, a loosely coupled GNSS/INS ESKF with two-stage yaw alignment and body-to-vehicle mounting calibration, and a fixed-interval manifold RTS smoother are available as library entry points and through `navref solve`. Experiment CLI commands prepare runs, run native timing audits (`sensor-audit`), execute bounded-memory long-duration clock diagnostics (`clock-assess`), calibrate time (`calibrate-time`), and execute a configured solve. Tight coupling and ambiguity resolution remain later work. Reference trajectory accuracy must be validated against an independent reference system before a result can be treated as ground truth.
+Phase 0, Phase 1, and Phase 2 through the Schema v2 `navref solve` runner and the Dec 18 NAV-PVT benchmark suite are implemented. Independent accuracy validation remains Phase 7. The suite is defined in [Dec 18 benchmark suite](docs/dec18-benchmark.md). The libraries decode mixed UBX/NMEA, mixed NMEA/RTCM3 MSM7 base observations, and multi-constellation RINEX/IONEX/SP3/CLK/Bias-SINEX inputs, solve multi-constellation (`GPS + Galileo + BeiDou`) code SPP, Huber-IRLS Doppler velocity, and nonlinear Time-Differenced Carrier Phase (TDCP) displacement, track IMU-to-GNSS relative clock rate via `ChronosClockTracker`, and calibrate physical IMU-to-GNSS time offset via a 21-state Delayed-State TDCP-ESKF (`calibrate_tdcp_time_offset`). Native ECEF strapdown mechanization, a loosely coupled GNSS/INS ESKF with two-stage yaw alignment and body-to-vehicle mounting calibration, and a fixed-interval manifold RTS smoother are available as library entry points and through `navref solve`. Experiment CLI commands prepare runs, run native timing audits (`sensor-audit`), execute bounded-memory long-duration clock diagnostics (`clock-assess`), calibrate time (`calibrate-time`), and execute a configured solve. Tight coupling and ambiguity resolution remain later work. Reference trajectory accuracy must be validated against an independent reference system before a result can be treated as ground truth.
 
 ## Programming language and tooling
 
@@ -37,7 +37,7 @@ Static libraries:
 | Target | Role |
 | --- | --- |
 | `navref_core` | Time, identities, `ChronosClockMapper`, `ChronosClockTracker`, Atlas, SO(3), 15D manifold, numerical checks |
-| `navref_io` | UBX/NMEA framing and payload decoders, RINEX 3.04/3.05/4.00–4.02 (`G+E+C`) navigation, IONEX, SP3/CLK, Bias-SINEX |
+| `navref_io` | UBX/NMEA framing and payload decoders, mixed NMEA/RTCM3 MSM7 base-station decoding, RINEX 3.04/3.05/4.00–4.02 (`G+E+C`) navigation, IONEX, SP3/CLK, Bias-SINEX |
 | `navref_gnss` | Multi-constellation (`G+E+C`) broadcast oracle, geometry, atmosphere, precise products, epoch selection, code and Doppler noise |
 | `navref_estimation` | Generic whitened SVD weighted least squares |
 | `navref_ins` | WGS-84 J2 ECEF gravity/gradient, IMU increment assembly, two-sample coning/sculling ECEF strapdown mechanization, and 15-state Van Loan / fast error-state propagation |
@@ -190,7 +190,7 @@ Phase 2 and later (see [Phase 2 INS design](docs/phase2-ins-design.md)):
 - [x] Phase 2.3: Offline backward RTS smoother (`Mnemosyne` history + `Penelope` smoother).
 - [x] Phase 2.4: Schema v2 `navref solve` CLI and Dec 18 NAV-PVT benchmark suite. Independent accuracy validation remains Phase 7.
 - [ ] Phase 3: Tightly coupled GNSS/INS integration (pseudorange, Doppler, and carrier-phase differences).
-- [ ] Phase 4: Differential GNSS and RTK, including carrier-phase ambiguity resolution.
+- [ ] Phase 4: Differential GNSS and RTK, including carrier-phase ambiguity resolution. Phase 4.1 mixed NMEA/RTCM3 MSM7 base-station decoding is in the tree; differencing, float RTK and integer fixing remain.
 - [ ] Phase 6: Batch estimation / factor graph optimization.
 - [ ] Phase 7: Independent accuracy and uncertainty validation.
 
