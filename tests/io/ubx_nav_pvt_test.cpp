@@ -282,5 +282,33 @@ TEST(NavPvt, EcefAtGeneralPosition) {
     EXPECT_TRUE(other->velocity_ecef_mps.isApprox(e->velocity_ecef_mps,1e-14));
 }
 
+/**
+ * @brief Encode a decoded NAV-PVT payload and recover the scaled fields.
+ */
+TEST(NavPvt, EncodeRoundTrip) {
+    const auto original = decode_nav_pvt(sample(), "r", "s");
+    const auto payload = encode_nav_pvt_payload(original);
+    ASSERT_EQ(payload.size(), 92u);
+    UbxFrame frame{{1, 7}, 0, payload};
+    const auto decoded = decode_nav_pvt(frame, "r", "s");
+    EXPECT_EQ(decoded.itow_ms, original.itow_ms);
+    EXPECT_EQ(decoded.utc.year, original.utc.year);
+    EXPECT_EQ(decoded.utc.nano, original.utc.nano);
+    EXPECT_EQ(decoded.native_fix_type, original.native_fix_type);
+    EXPECT_EQ(decoded.carrier_solution, original.carrier_solution);
+    EXPECT_TRUE(decoded.fix_ok && decoded.differential_solution && decoded.vehicle_heading_valid);
+    EXPECT_NEAR(decoded.longitude_deg, original.longitude_deg, 1e-10);
+    EXPECT_NEAR(decoded.latitude_deg, original.latitude_deg, 1e-10);
+    EXPECT_NEAR(decoded.ellipsoidal_height_m, original.ellipsoidal_height_m, 1e-12);
+    EXPECT_TRUE(decoded.velocity_ned_mps.isApprox(original.velocity_ned_mps, 1e-12));
+    EXPECT_NEAR(decoded.motion_heading_deg, original.motion_heading_deg, 1e-10);
+    const auto bytes = encode_ubx_frame(0x01, 0x07, payload);
+    ASSERT_EQ(bytes.size(), 100u);
+    EXPECT_EQ(bytes[0], 0xb5);
+    EXPECT_EQ(bytes[1], 0x62);
+    EXPECT_EQ(bytes[2], 0x01);
+    EXPECT_EQ(bytes[3], 0x07);
+}
+
 }
 }

@@ -1,0 +1,12 @@
+if(EXISTS "${WORK_DIR}")
+    file(REMOVE_RECURSE "${WORK_DIR}")
+endif()
+file(MAKE_DIRECTORY "${WORK_DIR}")
+execute_process(COMMAND "${NAVREF}" export-nav-pvt --trajectory "${WORK_DIR}/missing.csv"
+    --output "${WORK_DIR}/out.ubx" RESULT_VARIABLE export_result)
+if(export_result EQUAL 0)
+    message(FATAL_ERROR "export-nav-pvt unexpectedly succeeded without a trajectory")
+endif()
+if(EXISTS "${WORK_DIR}/out.ubx")
+    message(FATAL_ERROR "export-nav-pvt wrote an output file after a missing input")
+endif()
